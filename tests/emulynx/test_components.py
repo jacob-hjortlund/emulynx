@@ -647,6 +647,429 @@ def test_component_table_select(
     with pytest.raises(KeyError):
         ct.select([0, 99])
 
+    # Empty ComponentTable.select(non_empty) must raise KeyError, never IndexError
+    with pytest.raises(KeyError):
+        build_component_table({}).select([0])
+    with pytest.raises(KeyError):
+        empty_sub.select([0])
+
+
+def test_component_table_uint64_overflow_rejected(make_nested_frame: Callable[..., NestedFrame]) -> None:
+    """Out-of-range uint64 (native and non-native endian) raises OverflowError/ValueError."""
+    nf = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            }
+        ],
+        params={"sn.z": [0.2]},
+    )
+    ct = build_component_table({"SNIa": nf}, survey_idx=0, params={"SNIa": ("sn.z",)})
+
+    for dtype_str in ("<u8", ">u8"):
+        bad_ids = np.array([1 << 63], dtype=dtype_str)
+        with pytest.raises(OverflowError):
+            ct.select(bad_ids)
+        with pytest.raises(OverflowError):
+            extract_params_columns(nf, ["sn.z"], row_indices=bad_ids)
+
+    bad_id_frame = nf.copy()
+    bad_id_frame["id"] = pd.Series(np.array([1 << 63], dtype=">u8"))
+    with pytest.raises(ValueError, match="int64"):
+        build_component_table({"SNIa": bad_id_frame}, survey_idx=0)
+
+
+def test_dict_params_lossless_int64_cross_part_compatibility_and_mutation_isolation(
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Dict params preserve exact >2**53 ints with None, check logical kinds, and isolate mutations."""
+    # Exact >2**53 integers alongside None must NOT coerce to float64 and collapse in invariant check
+    nf_big_int = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            },
+            {
+                "id": 1,
+                "ra": 10.1,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 6.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            },
+            {
+                "id": 2,
+                "ra": 10.2,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 7.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            },
+        ],
+        params={
+            "lens.system_id": [1, 1, 2],
+            "lens.big_key": [1 << 53, (1 << 53) + 1, None],
+        },
+        params_as_dict=True,
+    )
+    with pytest.raises(ValueError, match="lens.big_key"):
+        build_component_table(
+            {"glSNIa": nf_big_int},
+            survey_idx=0,
+            group_cols={"glSNIa": "lens.system_id"},
+            group_invariant_params={"glSNIa": ("lens.big_key",)},
+        )
+
+    # Matching >2**53 integers + None across parts preserve exact Int64Dtype values
+    nf_int_p0 = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            }
+        ],
+        params={"sn.big": [(1 << 53) + 1], "sn.val": [1.5]},
+        params_as_dict=True,
+    )
+    nf_int_p1 = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 11.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60001.0, "filter": "r", "flux_perfect": 6.0, "survey_idx": 0, "obs_idx": 1}
+                ],
+            }
+        ],
+        params={"sn.big": [None], "sn.val": [None]},
+        params_as_dict=True,
+    )
+    ct_null = build_component_table(
+        {"SNIa": [ClassRound((nf_int_p0, nf_int_p1))]},
+        survey_idx=0,
+        params={"SNIa": ("sn.big", "sn.val")},
+    )
+    assert ct_null.params["SNIa"]["sn.big"].iloc[0] == (1 << 53) + 1
+    assert pd.isna(ct_null.params["SNIa"]["sn.big"].iloc[1])
+    assert ct_null.params["SNIa"]["sn.val"].iloc[0] == 1.5
+    assert pd.isna(ct_null.params["SNIa"]["sn.val"].iloc[1])
+
+    # Numeric part + pd.NA-only part succeeds cleanly
+    nf_na_p1 = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 11.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60001.0, "filter": "r", "flux_perfect": 6.0, "survey_idx": 0, "obs_idx": 1}
+                ],
+            }
+        ],
+        params={"sn.val": [pd.NA]},
+        params_as_dict=True,
+    )
+    ct_na = build_component_table(
+        {"SNIa": [ClassRound((nf_int_p0, nf_na_p1))]},
+        survey_idx=0,
+        params={"SNIa": ("sn.val",)},
+    )
+    assert ct_na.params["SNIa"]["sn.val"].iloc[0] == 1.5
+    assert pd.isna(ct_na.params["SNIa"]["sn.val"].iloc[1])
+
+    # Cross-part vector vs string and vector vs float mismatches must raise ValueError
+    nf_vec = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            }
+        ],
+        params={"host.vec": [[1.0, 2.0]]},
+        params_as_dict=True,
+    )
+    nf_str = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 11.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60001.0, "filter": "r", "flux_perfect": 6.0, "survey_idx": 0, "obs_idx": 1}
+                ],
+            }
+        ],
+        params={"host.vec": ["not_a_vector"]},
+        params_as_dict=True,
+    )
+    nf_flt = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 12.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60002.0, "filter": "r", "flux_perfect": 7.0, "survey_idx": 0, "obs_idx": 2}
+                ],
+            }
+        ],
+        params={"host.vec": [3.5]},
+        params_as_dict=True,
+    )
+    with pytest.raises(ValueError, match="Incompatible"):
+        build_component_table(
+            {"SNIa": [ClassRound((nf_vec, nf_str))]},
+            survey_idx=0,
+            params={"SNIa": ("host.vec",)},
+        )
+    with pytest.raises(ValueError, match="Incompatible"):
+        build_component_table(
+            {"SNIa": [ClassRound((nf_vec, nf_flt))]},
+            survey_idx=0,
+            params={"SNIa": ("host.vec",)},
+        )
+
+    # Mutation isolation: mutating select() or original input list must not mutate parent ComponentTable
+    orig_list = [10.0, 20.0]
+    nf_mut = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            }
+        ],
+        params=[{"host.vec": orig_list}],
+        params_as_dict=True,
+    )
+    ct_mut = build_component_table({"SNIa": nf_mut}, survey_idx=0, params={"SNIa": ("host.vec",)})
+    orig_list[0] = -999.0
+    assert ct_mut.params["SNIa"]["host.vec"].iloc[0] == [10.0, 20.0]
+
+    sub_mut = ct_mut.select([0])
+    sub_mut.params["SNIa"]["host.vec"].iloc[0][0] = 777.0
+    assert ct_mut.params["SNIa"]["host.vec"].iloc[0] == [10.0, 20.0]
+
+
+def test_other_survey_obs_idx_na_and_zero_row_plain_dataframe(
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """pd.NA in another survey's obs_idx raises ValueError; 0-row plain DataFrames skip cleanly."""
+    nf_other_na = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0},
+                    {"mjd": 60001.0, "filter": "g", "flux_perfect": 6.0, "survey_idx": 1, "obs_idx": pd.NA},
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="obs_idx"):
+        build_component_table({"SNIa": nf_other_na}, survey_idx=0)
+
+    # Plain 0-row DataFrame with required outer columns skips cleanly and increments part index
+    empty_plain = pd.DataFrame(columns=["id", "ra", "dec", "lightcurve"])
+    ct_empty = build_component_table({"SNIa": empty_plain}, survey_idx=0)
+    assert len(ct_empty) == 0
+
+    nf_nonempty = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            }
+        ]
+    )
+    ct_after_empty = build_component_table(
+        {"SNIa": [ClassRound((empty_plain, nf_nonempty))]},
+        survey_idx=0,
+    )
+    assert ct_after_empty.components["part"].tolist() == [1]
+
+    # Plain 0-row DataFrame missing a required outer column still raises ValueError
+    with pytest.raises(ValueError, match="missing required columns"):
+        build_component_table({"SNIa": pd.DataFrame(columns=["id", "ra", "dec"])}, survey_idx=0)
+
+
+def test_row_shuffle_determinism_non_range_obs_alignment_and_invariance_edges(
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Row shuffling yields identical tables, non-RangeIndex aligns obs, and edge validations hold."""
+    rows = [
+        {
+            "id": 10,
+            "ra": 10.0,
+            "dec": -1.0,
+            "lightcurve": [
+                {"mjd": 60001.0, "filter": "r", "flux_perfect": 11.0, "survey_idx": 0, "obs_idx": 1}
+            ],
+        },
+        {
+            "id": 2,
+            "ra": 20.0,
+            "dec": 2.0,
+            "lightcurve": [
+                {"mjd": 60002.0, "filter": "g", "flux_perfect": 22.0, "survey_idx": 0, "obs_idx": 2}
+            ],
+        },
+        {
+            "id": 7,
+            "ra": 30.0,
+            "dec": 3.0,
+            "lightcurve": [
+                {"mjd": 60003.0, "filter": "i", "flux_perfect": 33.0, "survey_idx": 0, "obs_idx": 3}
+            ],
+        },
+    ]
+    nf = make_nested_frame(rows, params={"sn.z": [0.1, 0.2, 0.3]}, index=[10, 4, 7])
+    nf_shuf = nf.iloc[[2, 0, 1]]
+
+    ct_a = build_component_table({"SNIa": nf}, survey_idx=0, params={"SNIa": ("sn.z",)})
+    ct_b = build_component_table({"SNIa": nf_shuf}, survey_idx=0, params={"SNIa": ("sn.z",)})
+
+    pd.testing.assert_frame_equal(ct_a.components, ct_b.components)
+    pd.testing.assert_frame_equal(ct_a.observations, ct_b.observations)
+    pd.testing.assert_frame_equal(ct_a.params["SNIa"], ct_b.params["SNIa"])
+
+    # Verify non-RangeIndex exact observation alignment by sorted row id [2, 7, 10] -> truth_id [0, 1, 2]
+    assert ct_a.components["row"].tolist() == [2, 7, 10]
+    assert ct_a.observations["mjd"].tolist() == [60002.0, 60003.0, 60001.0]
+    assert ct_a.observations["flux_perfect"].tolist() == [22.0, 33.0, 11.0]
+    assert ct_a.params["SNIa"]["sn.z"].to_list() == [0.2, 0.3, 0.1]
+
+    # Non-empty output dtypes contract
+    assert ct_a.components["truth_id"].dtype == np.int64
+    assert ct_a.components["part"].dtype == np.int64
+    assert ct_a.components["row"].dtype == np.int64
+    assert ct_a.components["class_label"].dtype == pd.StringDtype()
+    assert ct_a.components["group_id"].dtype == pd.StringDtype()
+    assert ct_a.components["ra"].dtype == np.float64
+    assert ct_a.components["dec"].dtype == np.float64
+    assert ct_a.observations["obs_idx"].dtype == np.int64
+    assert ct_a.observations["mjd"].dtype == np.float64
+    assert ct_a.observations["filter"].dtype == pd.StringDtype()
+    assert ct_a.observations["flux_perfect"].dtype == np.float64
+
+    # Within-part scalar mismatch and vector mismatch in group_invariant_params
+    nf_within_scalar = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            },
+            {
+                "id": 1,
+                "ra": 10.1,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 6.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            },
+        ],
+        params={"lens.system_id": [0, 0], "host.z": [0.4, 0.5]},
+    )
+    with pytest.raises(ValueError, match="host.z"):
+        build_component_table(
+            {"glSNIa": nf_within_scalar},
+            survey_idx=0,
+            group_cols={"glSNIa": "lens.system_id"},
+            group_invariant_params={"glSNIa": ("host.z",)},
+        )
+
+    nf_vec_mismatch = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            },
+            {
+                "id": 1,
+                "ra": 10.1,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 6.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            },
+        ],
+        params={"lens.system_id": [0, 0], "host.sed": [[1.0, 2.0], [1.0, 3.0]]},
+    )
+    with pytest.raises(ValueError, match="host.sed"):
+        build_component_table(
+            {"glSNIa": nf_vec_mismatch},
+            survey_idx=0,
+            group_cols={"glSNIa": "lens.system_id"},
+            group_invariant_params={"glSNIa": ("host.sed",)},
+        )
+
+    # Non-finite ra and non-finite mjd raise ValueError
+    nf_nan_ra = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": float("nan"),
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="ra/dec"):
+        build_component_table({"SNIa": nf_nan_ra}, survey_idx=0)
+
+    nf_inf_mjd = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": float("inf"), "filter": "r", "flux_perfect": 5.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="mjd"):
+        build_component_table({"SNIa": nf_inf_mjd}, survey_idx=0)
+
 
 def test_lightcurvelynx_simulate_lightcurves_integration() -> None:
     """Real lightcurvelynx simulate_lightcurves (multi-batch + ResolvedStrongLensModel) ingests cleanly."""

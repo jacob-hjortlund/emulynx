@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import multiprocessing
 import pickle
+import tracemalloc
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
@@ -122,6 +123,7 @@ def test_psf_sigma_footprint_and_seeing_fallback(
             "skyBrightness": [21.0, 20.5],
         }
     )
+    assert "psf_footprint" in opsim
     sigma_opsim = compute_psf_sigma(opsim, np.array([0, 1]))
     np.testing.assert_allclose(sigma_opsim, np.array([0.75, 1.05]) * FWHM_TO_SIGMA, rtol=1e-14, atol=0.0)
     check_psf_sigma_compatibility(opsim)
@@ -203,11 +205,15 @@ def test_tan_projection_roundtrip_and_boundaries() -> None:
     assert float(ra_zero) == 0.0 and not math.copysign(1.0, float(ra_zero)) < 0.0
     assert float(dec_zero) == 0.0
 
-    # Cardinal signs: +x East (+RA), +y North (+Dec)
+    # Cardinal signs and exact absolute-scale oracle: +x East (+RA), +y North (+Dec)
+    x_e0, y_e0 = sky_to_tangent(0.01, 0.0, 0.0, 0.0)
+    expected_x_e = math.tan(math.radians(0.01)) * ARCSEC_PER_RAD
+    assert abs(float(x_e0) - expected_x_e) < 1e-13 and abs(float(y_e0)) < 1e-12
     x_e, y_e = sky_to_tangent(180.01, 0.0, 180.0, 0.0)
-    assert float(x_e) > 0.0 and abs(float(y_e)) < 1e-10
+    assert abs(float(x_e) - math.tan(math.radians(180.01 - 180.0)) * ARCSEC_PER_RAD) < 1e-13
+    assert abs(float(y_e)) < 1e-10
     x_n, y_n = sky_to_tangent(180.0, 0.01, 180.0, 0.0)
-    assert abs(float(x_n)) < 1e-10 and float(y_n) > 0.0
+    assert abs(float(x_n)) < 1e-10 and abs(float(y_n) - expected_x_e) < 1e-12
 
     # Points at or beyond 90 deg from pointing (cos_c <= 1e-12) must raise ValueError
     with pytest.raises(ValueError, match="pointing"):
@@ -492,6 +498,7 @@ def test_lattice_analytical_correlation_oracle() -> None:
 
     x0, y0 = 0.13, -0.21
     w0 = _taper_weights_and_derivatives(x0 - gx, y0 - gy, compute_derivatives=False)[0]
+    var0 = float(np.sum(w0 * w0)) * inv_z2
 
     max_err_near = 0.0
     max_err_global = 0.0
@@ -501,7 +508,9 @@ def test_lattice_analytical_correlation_oracle() -> None:
             x1 = x0 + float(d) * math.cos(ang)
             y1 = y0 + float(d) * math.sin(ang)
             w1 = _taper_weights_and_derivatives(x1 - gx, y1 - gy, compute_derivatives=False)[0]
-            corr = float(np.sum(w0 * w1)) * inv_z2
+            var1 = float(np.sum(w1 * w1)) * inv_z2
+            cov = float(np.sum(w0 * w1)) * inv_z2
+            corr = cov / math.sqrt(var0 * var1)
             err = abs(corr - ideal)
             max_err_global = max(max_err_global, err)
             if d <= 2.0:
@@ -602,6 +611,20 @@ def test_noise_field_derivatives_finite_difference_and_c2_knots(simple_obstable:
             v_hi = float(getattr(s_hi, field_name))
             assert abs(v_hi - v_lo) < 1e-4, f"Discontinuity in {field_name} across r={r_knot}: {v_hi - v_lo}"
 
+    # Direct kernel C2 continuity normalized by Gaussian factor g(u) for full power at 5*sigma
+    du = 1e-7
+    for u_knot in (TAPER_INNER_SIGMA, TAPER_OUTER_SIGMA):
+        g_knot = math.exp(-0.5 * u_knot * u_knot)
+        lo = _taper_weights_and_derivatives(
+            np.array([u_knot - du]), np.array([0.0]), compute_derivatives=True
+        )
+        hi = _taper_weights_and_derivatives(
+            np.array([u_knot + du]), np.array([0.0]), compute_derivatives=True
+        )
+        for comp_lo, comp_hi in zip(lo, hi, strict=True):
+            assert comp_lo is not None and comp_hi is not None
+            assert abs(float(comp_hi[0]) - float(comp_lo[0])) / g_knot < 1e-4
+
 
 def test_noise_field_empirical_monte_carlo_oracle() -> None:
     """Empirical variance, correlations, and derivative variances match continuous limits."""
@@ -682,26 +705,45 @@ def test_noise_field_shapes_multi_visit_and_chunk_bit_identity(simple_obstable: 
         for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
             assert getattr(s_mix, field_name)[k] == getattr(sk, field_name)
 
-    # 5,000 shuffled query points crossing chunk boundary match single-point calls bit-for-bit
+    # 5,000 shuffled query points crossing chunk boundary match single-point and permuted batch bit-for-bit
     rng = np.random.default_rng(999)
     n_pts = 5_000
     x_big = rng.uniform(-100.0, 100.0, size=n_pts)
     y_big = rng.uniform(-100.0, 100.0, size=n_pts)
     obs_big = rng.integers(0, len(simple_obstable), size=n_pts, dtype=np.int64)
     s_big = sampler.noise_field_tangent_derivatives(x_big, y_big, obs_big)
-    for idx_check in (0, 4095, 4096, 4999):
+    perm = rng.permutation(n_pts)
+    inv_perm = np.argsort(perm)
+    s_perm = sampler.noise_field_tangent_derivatives(x_big[perm], y_big[perm], obs_big[perm])
+    for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
+        np.testing.assert_array_equal(getattr(s_perm, field_name)[inv_perm], getattr(s_big, field_name))
+    for idx_check in (0, 1023, 1024, 4095, 4096, 4999):
         s_one = sampler.noise_field_tangent_derivatives(
             x_big[idx_check], y_big[idx_check], int(obs_big[idx_check])
         )
         for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
             assert getattr(s_big, field_name)[idx_check] == getattr(s_one, field_name)
 
-    # Sky wrapper parity: noise_field == noise_field_derivatives.value bit-for-bit
+    # Sky wrapper parity: vectorized mixed-visit sky calls match individual per-visit scalar calls
     ra_q = np.array([180.01, 359.96, 0.04, 120.02, 239.98])
     dec_q = np.array([0.01, -24.99, 15.01, 88.99, -88.99])
     nf_val = sampler.noise_field(ra_q, dec_q, obs_mix)
     nf_der = sampler.noise_field_derivatives(ra_q, dec_q, obs_mix)
     np.testing.assert_array_equal(nf_val, nf_der.value)
+    ci_mix, cj_mix = sampler.sky_to_cell(ra_q, dec_q, obs_mix)
+    for k in range(5):
+        v_k = sampler.noise_field(float(ra_q[k]), float(dec_q[k]), int(obs_mix[k]))
+        d_k = sampler.noise_field_derivatives(float(ra_q[k]), float(dec_q[k]), int(obs_mix[k]))
+        ci_k, cj_k = sampler.sky_to_cell(float(ra_q[k]), float(dec_q[k]), int(obs_mix[k]))
+        assert nf_val[k] == v_k
+        assert ci_mix[k] == ci_k and cj_mix[k] == cj_k
+        for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
+            assert getattr(nf_der, field_name)[k] == getattr(d_k, field_name)
+
+    # 2D sky grid + scalar obs_idx shape check
+    gra, gdec = np.meshgrid(np.linspace(179.99, 180.01, 4), np.linspace(-0.01, 0.01, 5), indexing="ij")
+    assert sampler.noise_field(gra, gdec, 0).shape == (4, 5)
+    assert sampler.noise_field_derivatives(gra, gdec, 0).dxy.shape == (4, 5)
 
     # ProcessPoolExecutor bit-identity
     with ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn")) as pool:
@@ -709,3 +751,112 @@ def test_noise_field_shapes_multi_visit_and_chunk_bit_identity(simple_obstable: 
     for worker_sample in res_list:
         for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
             np.testing.assert_array_equal(getattr(worker_sample, field_name), getattr(nf_der, field_name))
+
+
+def test_non_native_endian_uint64_overflow_and_parity() -> None:
+    """Non-native-endian uint64 >= 2**63 raises OverflowError; valid big-endian matches native."""
+    sampler = KeyedSampler(42, "lsst")
+    for dtype_str in (">u8", "<u8"):
+        with pytest.raises(OverflowError):
+            sampler.seeds("endian.test", 0, np.array([1 << 63], dtype=dtype_str))
+        valid_u = np.array([0, 7, (1 << 63) - 1], dtype=dtype_str)
+        expected = sampler.seeds("endian.test", 0, np.array([0, 7, (1 << 63) - 1], dtype=np.int64))
+        np.testing.assert_array_equal(sampler.seeds("endian.test", 0, valid_u), expected)
+
+    strided_be = np.array([1, -5, 42, -99], dtype=">i8")[::2]
+    np.testing.assert_array_equal(
+        sampler.seeds("endian.test", 0, strided_be),
+        sampler.seeds("endian.test", 0, np.array([1, 42], dtype=np.int64)),
+    )
+
+
+def test_scalar_outputs_are_0d_ndarrays(simple_obstable: ObsTable) -> None:
+    """All keyed-draw, geometry, and noise-field methods return 0D np.ndarray for 0D inputs."""
+    sampler = KeyedSampler(42, "lsst", obstable=simple_obstable)
+
+    s0 = sampler.seeds("zero_d", 0)
+    u0 = sampler.uniform("zero_d", 0)
+    n0 = sampler.normal("zero_d", 0)
+    for out in (s0, u0, n0):
+        assert isinstance(out, np.ndarray) and out.shape == ()
+
+    x0, y0 = sampler.sky_to_tangent(180.0, 0.0, 0)
+    ra0, dec0 = sampler.tangent_to_sky(0.0, 0.0, 0)
+    ci0, cj0 = sampler.sky_to_cell(180.0, 0.0, 0)
+    for geom_out in (x0, y0, ra0, dec0, ci0, cj0):
+        assert isinstance(geom_out, np.ndarray) and geom_out.shape == ()
+
+    nf0 = sampler.noise_field(180.0, 0.0, 0)
+    nfd0 = sampler.noise_field_derivatives(180.0, 0.0, 0)
+    assert isinstance(nf0, np.ndarray) and nf0.shape == ()
+    for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
+        arr = getattr(nfd0, field_name)
+        assert isinstance(arr, np.ndarray) and arr.shape == ()
+
+
+def test_ra_wraparound_equivalent_angles_match_cell_and_tangent() -> None:
+    """Equivalent RAs (0, 360, -360 deg) map identically to tangent offset 0 and lattice cell 0."""
+    obstable = ObsTable(
+        pd.DataFrame(
+            {
+                "ra": [0.0],
+                "dec": [0.0],
+                "time": [60000.0],
+                "filter": ["r"],
+                "seeing": [0.7],
+            }
+        ),
+        survey_name="wrap_test",
+    )
+    sampler = KeyedSampler(42, "wrap_test", obstable=obstable)
+
+    x, y = sky_to_tangent([0.0, 360.0, -360.0], [0.0, 0.0, 0.0], 0.0, 0.0)
+    np.testing.assert_array_equal(x, np.array([0.0, 0.0, 0.0]))
+    np.testing.assert_array_equal(y, np.array([0.0, 0.0, 0.0]))
+
+    ci, cj = sampler.sky_to_cell([0.0, 360.0, -360.0], [0.0, 0.0, 0.0], 0)
+    np.testing.assert_array_equal(ci, np.array([0, 0, 0], dtype=np.int64))
+    np.testing.assert_array_equal(cj, np.array([0, 0, 0], dtype=np.int64))
+
+    # Small offset precision near RA=180 deg is preserved without catastrophic cancellation
+    x_tiny, _ = sky_to_tangent(180.0 + 1e-10, 0.0, 180.0, 0.0)
+    expected_tiny = math.tan(math.radians((180.0 + 1e-10) - 180.0)) * ARCSEC_PER_RAD
+    assert abs(float(x_tiny) - expected_tiny) < 1e-15
+
+
+def test_lattice_coordinate_overflow_raises(simple_obstable: ObsTable) -> None:
+    """Extreme tangent offsets that would overflow int64 lattice indices raise ValueError cleanly."""
+    sampler = KeyedSampler(42, "lsst", obstable=simple_obstable)
+    with pytest.raises(ValueError, match="Lattice coordinates"):
+        sampler.noise_field_tangent(1e19, 0.0, 0)
+    with pytest.raises(ValueError, match="Lattice coordinates"):
+        sampler.noise_field_tangent_derivatives(0.0, -1e19, 0)
+
+
+def test_noise_field_derivatives_peak_memory_below_50mb(simple_obstable: ObsTable) -> None:
+    """Chunked derivative evaluation keeps temporary working memory strictly below 50 MB."""
+    sampler = KeyedSampler(42, "lsst", obstable=simple_obstable)
+    rng = np.random.default_rng(77)
+    n_pts = 8_192
+    x = rng.uniform(-50.0, 50.0, size=n_pts)
+    y = rng.uniform(-50.0, 50.0, size=n_pts)
+
+    tracemalloc.start()
+    try:
+        _ = sampler.noise_field_tangent_derivatives(x, y, 0)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 50 * 1024 * 1024, f"Peak memory {peak_bytes / (1024**2):.1f} MB exceeded 50 MB"
+
+
+def test_cross_stream_statistical_independence() -> None:
+    """Distinct draw_name and obs_idx streams are statistically uncorrelated."""
+    sampler = KeyedSampler(42, "lsst")
+    idx = np.arange(50_000, dtype=np.int64)
+    a = sampler.normal("stream.alpha", 0, idx)
+    b = sampler.normal("stream.beta", 0, idx)
+    c = sampler.normal("stream.alpha", 1, idx)
+    assert abs(float(np.corrcoef(a, b)[0, 1])) < 0.02
+    assert abs(float(np.corrcoef(a, c)[0, 1])) < 0.02

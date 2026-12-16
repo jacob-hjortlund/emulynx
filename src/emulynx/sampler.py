@@ -66,7 +66,8 @@ _INV_2_53: float = math.ldexp(1.0, -53)
 # I_w2 = pi * (1 - exp(-16)) + 2*pi * int_4^5 u * exp(-u^2) * t(u - 4)^2 du = 3.1415926253299133
 # Z_0 = sqrt(I_w2) / 0.75 = 2.363271790578068
 _NOISE_FIELD_NORM: float = 2.363271790578068
-_NOISE_FIELD_CHUNK_SIZE: int = 4096
+_NOISE_FIELD_CHUNK_SIZE: int = 1024
+_MAX_LATTICE_COORD: float = 1e15
 
 
 def _build_lattice_stencil() -> tuple[NDArray[np.int64], NDArray[np.int64]]:
@@ -225,7 +226,7 @@ def _mix64_scalar(z: np.uint64) -> np.uint64:
 
 def _u64_to_uniform(h: NDArray[np.uint64]) -> NDArray[np.float64]:
     """Map uint64 hashes uniformly into float64 ``[0.0, 1.0)`` using top 53 bits."""
-    return (h >> np.uint64(11)).astype(np.float64) * _INV_2_53
+    return np.asarray((h >> np.uint64(11)).astype(np.float64) * _INV_2_53, dtype=np.float64)
 
 
 def _u64_to_normal(h: NDArray[np.uint64]) -> NDArray[np.float64]:
@@ -259,8 +260,13 @@ def _as_int64_array(value: ArrayLike, *, name: str) -> NDArray[np.int64]:
         return np.array(arr, dtype=np.int64, order="C")
     if not np.issubdtype(arr.dtype, np.integer):
         raise TypeError(f"{name} must have an integer dtype, got {arr.dtype}.")
-    if arr.dtype == np.uint64 and arr.size > 0 and bool(np.any(arr >= _UINT64_SIGN_BIT)):
-        raise OverflowError(f"{name} contains uint64 values outside signed int64 range.")
+    if (
+        arr.dtype.kind == "u"
+        and arr.dtype.itemsize >= 8
+        and arr.size > 0
+        and bool(np.any(arr.astype(np.uint64, copy=False) >= _UINT64_SIGN_BIT))
+    ):
+        raise OverflowError(f"{name} contains unsigned integer values outside signed int64 range.")
     return np.array(arr, dtype=np.int64, order="C", copy=None)
 
 
@@ -385,12 +391,14 @@ def sky_to_tangent(
     if np.any((dec < -90.0) | (dec > 90.0)) or np.any((dec0 < -90.0) | (dec0 > 90.0)):
         raise ValueError("sky_to_tangent dec coordinates must lie in [-90, 90] degrees.")
 
-    a_rad = np.deg2rad(ra)
+    dra_deg = ra - ra0
+    dra_deg = dra_deg - 360.0 * np.round(dra_deg / 360.0)
+    dra_deg = np.where(dra_deg == 0.0, 0.0, dra_deg)
+
+    da = np.deg2rad(dra_deg)
     d_rad = np.deg2rad(dec)
-    a0_rad = np.deg2rad(ra0)
     d0_rad = np.deg2rad(dec0)
 
-    da = a_rad - a0_rad
     sin_d, cos_d = np.sin(d_rad), np.cos(d_rad)
     sin_d0, cos_d0 = np.sin(d0_rad), np.cos(d0_rad)
     cos_da = np.cos(da)
@@ -403,6 +411,8 @@ def sky_to_tangent(
 
     x = _ARCSEC_PER_RAD * (cos_d * np.sin(da)) / cos_c
     y = _ARCSEC_PER_RAD * (cos_d0 * sin_d - sin_d0 * cos_d * cos_da) / cos_c
+    x = np.where(x == 0.0, 0.0, x)
+    y = np.where(y == 0.0, 0.0, y)
     return np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
 
 
@@ -735,6 +745,23 @@ class KeyedSampler:
         ra0, dec0 = self._lookup_visit_pointings(obs_b)
         return tangent_to_sky(x_arr, y_arr, ra0, dec0)
 
+    @staticmethod
+    def _checked_lattice_indices(
+        u_x: NDArray[np.float64],
+        u_y: NDArray[np.float64],
+        *,
+        offset: float,
+    ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+        """Convert dimensionless lattice coordinates to int64 indices, guarding against overflow."""
+        if np.any((np.abs(u_x) > _MAX_LATTICE_COORD) | (np.abs(u_y) > _MAX_LATTICE_COORD)):
+            raise ValueError(
+                "Lattice coordinates exceed safe int64 range; tangent offset is too large relative "
+                "to PSF sigma."
+            )
+        idx_i = np.asarray(np.floor(u_x + offset), dtype=np.int64)
+        idx_j = np.asarray(np.floor(u_y + offset), dtype=np.int64)
+        return idx_i, idx_j
+
     def sky_to_cell(
         self,
         ra: ArrayLike,
@@ -752,9 +779,64 @@ class KeyedSampler:
         x, y = sky_to_tangent(ra_arr, dec_arr, ra0, dec0)
         sigma = self._lookup_visit_sigma(obs_b)
         delta = LATTICE_SPACING_SIGMA * sigma
-        cell_i = np.floor(x / delta).astype(np.int64)
-        cell_j = np.floor(y / delta).astype(np.int64)
-        return cell_i, cell_j
+        return self._checked_lattice_indices(x / delta, y / delta, offset=0.0)
+
+    def _eval_noise_field_chunk(
+        self,
+        x_chunk: NDArray[np.float64],
+        y_chunk: NDArray[np.float64],
+        sig: NDArray[np.float64],
+        obs_chunk: NDArray[np.int64],
+        *,
+        compute_derivatives: bool,
+        inv_norm: float,
+    ) -> tuple[
+        NDArray[np.float64],
+        NDArray[np.float64] | None,
+        NDArray[np.float64] | None,
+        NDArray[np.float64] | None,
+        NDArray[np.float64] | None,
+        NDArray[np.float64] | None,
+    ]:
+        """Evaluate one bounded-memory chunk so intermediate stencil arrays free per iteration."""
+        xt = x_chunk / sig
+        yt = y_chunk / sig
+        ic, jc = self._checked_lattice_indices(
+            xt / LATTICE_SPACING_SIGMA,
+            yt / LATTICE_SPACING_SIGMA,
+            offset=0.5,
+        )
+        ii = ic[:, None] + _STENCIL_DI[None, :]
+        jj = jc[:, None] + _STENCIL_DJ[None, :]
+
+        dx_tilde = xt[:, None] - ii.astype(np.float64) * LATTICE_SPACING_SIGMA
+        dy_tilde = yt[:, None] - jj.astype(np.float64) * LATTICE_SPACING_SIGMA
+
+        w, wx, wy, wxx, wyy, wxy = _taper_weights_and_derivatives(
+            dx_tilde,
+            dy_tilde,
+            compute_derivatives=compute_derivatives,
+        )
+
+        first_obs = int(obs_chunk[0])
+        obs_key: int | NDArray[np.int64] = (
+            first_obs if bool(np.all(obs_chunk == first_obs)) else obs_chunk[:, None]
+        )
+        z = self._normal(NOISE_FIELD_DRAW_NAME, obs_key, ii, jj)
+
+        val = np.sum(w * z, axis=-1) * inv_norm
+        if not compute_derivatives:
+            return val, None, None, None, None, None
+
+        assert wx is not None and wy is not None and wxx is not None and wyy is not None and wxy is not None
+        inv_sig_norm = inv_norm / sig
+        inv_sig2_norm = inv_sig_norm / sig
+        dx = np.sum(wx * z, axis=-1) * inv_sig_norm
+        dy = np.sum(wy * z, axis=-1) * inv_sig_norm
+        dxx = np.sum(wxx * z, axis=-1) * inv_sig2_norm
+        dyy = np.sum(wyy * z, axis=-1) * inv_sig2_norm
+        dxy = np.sum(wxy * z, axis=-1) * inv_sig2_norm
+        return val, dx, dy, dxx, dyy, dxy
 
     def _eval_noise_field_tangent(
         self,
@@ -819,52 +901,33 @@ class KeyedSampler:
 
         for start in range(0, n_pts, _NOISE_FIELD_CHUNK_SIZE):
             stop = min(start + _NOISE_FIELD_CHUNK_SIZE, n_pts)
-            sig = sigma_all[start:stop]
-            xt = x_flat[start:stop] / sig
-            yt = y_flat[start:stop] / sig
-
-            ic = np.floor(xt / LATTICE_SPACING_SIGMA + 0.5).astype(np.int64)
-            jc = np.floor(yt / LATTICE_SPACING_SIGMA + 0.5).astype(np.int64)
-            ii = ic[:, None] + _STENCIL_DI[None, :]
-            jj = jc[:, None] + _STENCIL_DJ[None, :]
-
-            dx_tilde = xt[:, None] - ii.astype(np.float64) * LATTICE_SPACING_SIGMA
-            dy_tilde = yt[:, None] - jj.astype(np.float64) * LATTICE_SPACING_SIGMA
-
-            w, wx, wy, wxx, wyy, wxy = _taper_weights_and_derivatives(
-                dx_tilde,
-                dy_tilde,
+            val_c, dx_c, dy_c, dxx_c, dyy_c, dxy_c = self._eval_noise_field_chunk(
+                x_flat[start:stop],
+                y_flat[start:stop],
+                sigma_all[start:stop],
+                obs_flat[start:stop],
                 compute_derivatives=compute_derivatives,
+                inv_norm=inv_norm,
             )
-
-            obs_chunk = obs_flat[start:stop]
-            first_obs = int(obs_chunk[0])
-            obs_key: int | NDArray[np.int64] = (
-                first_obs if bool(np.all(obs_chunk == first_obs)) else obs_chunk[:, None]
-            )
-            z = self._normal(NOISE_FIELD_DRAW_NAME, obs_key, ii, jj)
-
-            val_flat[start:stop] = np.sum(w * z, axis=-1) * inv_norm
+            val_flat[start:stop] = val_c
             if compute_derivatives:
                 assert (
-                    wx is not None
-                    and wy is not None
-                    and wxx is not None
-                    and wyy is not None
-                    and wxy is not None
+                    dx_c is not None
+                    and dy_c is not None
+                    and dxx_c is not None
+                    and dyy_c is not None
+                    and dxy_c is not None
                     and dx_flat is not None
                     and dy_flat is not None
                     and dxx_flat is not None
                     and dyy_flat is not None
                     and dxy_flat is not None
                 )
-                inv_sig_norm = inv_norm / sig
-                inv_sig2_norm = inv_sig_norm / sig
-                dx_flat[start:stop] = np.sum(wx * z, axis=-1) * inv_sig_norm
-                dy_flat[start:stop] = np.sum(wy * z, axis=-1) * inv_sig_norm
-                dxx_flat[start:stop] = np.sum(wxx * z, axis=-1) * inv_sig2_norm
-                dyy_flat[start:stop] = np.sum(wyy * z, axis=-1) * inv_sig2_norm
-                dxy_flat[start:stop] = np.sum(wxy * z, axis=-1) * inv_sig2_norm
+                dx_flat[start:stop] = dx_c
+                dy_flat[start:stop] = dy_c
+                dxx_flat[start:stop] = dxx_c
+                dyy_flat[start:stop] = dyy_c
+                dxy_flat[start:stop] = dxy_c
 
         if not compute_derivatives:
             return val_flat.reshape(shape), None, None, None, None, None

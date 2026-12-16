@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -171,12 +172,14 @@ class ComponentTable:
 
         unique_ids = np.unique(ids_arr)
         existing_ids = self.components["truth_id"].to_numpy(dtype=np.int64)
+        if existing_ids.size == 0:
+            raise KeyError(f"Unknown truth_id values requested in select(): {unique_ids.tolist()}.")
         positions = np.searchsorted(existing_ids, unique_ids)
         missing_mask = (positions >= existing_ids.size) | (
-            existing_ids[np.minimum(positions, max(existing_ids.size - 1, 0))] != unique_ids
+            existing_ids[np.minimum(positions, existing_ids.size - 1)] != unique_ids
         )
-        if existing_ids.size == 0 or bool(np.any(missing_mask)):
-            missing = unique_ids[missing_mask].tolist() if existing_ids.size > 0 else unique_ids.tolist()
+        if bool(np.any(missing_mask)):
+            missing = unique_ids[missing_mask].tolist()
             raise KeyError(f"Unknown truth_id values requested in select(): {missing}.")
 
         sub_components = self.components.iloc[positions].reset_index(drop=True)
@@ -189,7 +192,7 @@ class ComponentTable:
                 dtype=np.int64
             )
             if class_label in self.params:
-                sub_params[class_label] = self.params[class_label].loc[cls_ids].copy()
+                sub_params[class_label] = _deepcopy_params_df(self.params[class_label].loc[cls_ids])
             else:
                 sub_params[class_label] = pd.DataFrame(index=pd.Index(cls_ids, name="truth_id"))
 
@@ -356,17 +359,49 @@ def _is_arrow_struct_series(series: pd.Series) -> bool:
     return isinstance(series.dtype, pd.ArrowDtype) and bool(pa.types.is_struct(series.dtype.pyarrow_dtype))
 
 
+def _deepcopy_params_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Copy a params DataFrame, deep-copying any object-dtype elements for mutation isolation."""
+    out = df.copy()
+    for col in out.columns:
+        if out[col].dtype == object:
+            out[col] = pd.Series(
+                [copy.deepcopy(v) for v in out[col].tolist()],
+                dtype=object,
+                index=out.index,
+            )
+    return out
+
+
 def _validate_int_sequence(
     values: Sequence[int] | NDArray[np.integer[Any]], *, name: str
 ) -> NDArray[np.int64]:
-    """Convert a 1D integer sequence to int64, rejecting booleans and floats."""
+    """Convert a 1D integer sequence to int64, rejecting booleans, floats, and overflow."""
     if isinstance(values, list | tuple) and len(values) == 0:
         return np.empty(0, dtype=np.int64)
     arr = np.asarray(values)
     if arr.ndim != 1:
         raise ValueError(f"{name} must be 1D, got shape {arr.shape}.")
-    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+    if arr.dtype == np.bool_:
         raise TypeError(f"{name} must contain integers, got dtype {arr.dtype}.")
+    if arr.dtype == object:
+        out = np.empty(arr.size, dtype=np.int64)
+        for i, item in enumerate(arr.tolist()):
+            if isinstance(item, bool | np.bool_) or not isinstance(item, int | np.integer):
+                raise TypeError(f"{name} must contain integers, got {type(item).__name__}.")
+            ival = int(item)
+            if ival < _INT64_MIN or ival > _INT64_MAX:
+                raise OverflowError(f"{name} value {ival} is outside signed int64 range.")
+            out[i] = ival
+        return out
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise TypeError(f"{name} must contain integers, got dtype {arr.dtype}.")
+    if (
+        arr.dtype.kind == "u"
+        and arr.dtype.itemsize >= 8
+        and arr.size > 0
+        and bool(np.any(arr.astype(np.uint64, copy=False) >= np.uint64(1 << 63)))
+    ):
+        raise OverflowError(f"{name} contains unsigned integer values outside signed int64 range.")
     return np.asarray(arr, dtype=np.int64)
 
 
@@ -466,7 +501,89 @@ def extract_params_columns(
         if missing:
             raise ValueError(f"Requested params fields missing at selected row {pos}: {missing}.")
 
-    return {name: pd.Series([row[name] for row in selected_rows]) for name in names}
+    return {
+        name: _build_dict_param_series(
+            [row[name] for row in selected_rows],
+            context=f"field '{name}'",
+        )
+        for name in names
+    }
+
+
+def _classify_dict_param_val(val: Any) -> str:
+    """Classify a non-null dict parameter value into a logical kind."""
+    if isinstance(val, bool | np.bool_):
+        return "bool"
+    if isinstance(val, int | np.integer):
+        return "int"
+    if isinstance(val, float | np.floating):
+        return "float"
+    if isinstance(val, str):
+        return "str"
+    if _is_sequence_param(val):
+        return "vector"
+    return "other"
+
+
+def _build_dict_param_series(
+    values: Sequence[Any],
+    *,
+    index: pd.Index | None = None,
+    context: str,
+) -> pd.Series:
+    """Build a lossless, mutation-isolated Series from dict-backed parameter values."""
+    kinds: set[str] = set()
+    has_null = False
+    for val in values:
+        if _is_scalar_na(val):
+            has_null = True
+        else:
+            kinds.add(_classify_dict_param_val(val))
+
+    if not kinds:
+        return pd.Series([None] * len(values), dtype=object, index=index)
+    if kinds == {"bool"}:
+        if has_null:
+            return pd.Series(
+                [pd.NA if _is_scalar_na(v) else bool(v) for v in values],
+                dtype=pd.BooleanDtype(),
+                index=index,
+            )
+        return pd.Series([bool(v) for v in values], dtype=np.bool_, index=index)
+    if kinds == {"int"}:
+        non_null_ints = [int(v) for v in values if not _is_scalar_na(v)]
+        if all(_INT64_MIN <= iv <= _INT64_MAX for iv in non_null_ints):
+            if has_null:
+                return pd.Series(
+                    [pd.NA if _is_scalar_na(v) else int(v) for v in values],
+                    dtype=pd.Int64Dtype(),
+                    index=index,
+                )
+            return pd.Series([int(v) for v in values], dtype=np.int64, index=index)
+        return pd.Series(
+            [None if _is_scalar_na(v) else int(v) for v in values],
+            dtype=object,
+            index=index,
+        )
+    if kinds <= {"int", "float"}:
+        return pd.Series(
+            [np.nan if _is_scalar_na(v) else float(v) for v in values],
+            dtype=np.float64,
+            index=index,
+        )
+    if kinds == {"str"}:
+        return pd.Series(
+            [pd.NA if _is_scalar_na(v) else v for v in values],
+            dtype=pd.StringDtype(),
+            index=index,
+        )
+    if kinds in ({"vector"}, {"other"}):
+        return pd.Series(
+            [None if _is_scalar_na(v) else copy.deepcopy(v) for v in values],
+            dtype=object,
+            index=index,
+        )
+    raise ValueError(f"Incompatible parameter value types ({sorted(kinds)}) for {context}.")
 
 
 def _is_scalar_na(val: Any) -> bool:
@@ -509,7 +626,9 @@ def _param_values_equal(a: Any, b: Any) -> bool:
     if isinstance(a, bool | np.bool_) or isinstance(b, bool | np.bool_):
         return isinstance(a, bool | np.bool_) and isinstance(b, bool | np.bool_) and bool(a) == bool(b)
     if isinstance(a, int | float | np.number) and isinstance(b, int | float | np.number):
-        return bool(a == b)
+        a_py: int | float = int(a) if isinstance(a, int | np.integer) else float(a)
+        b_py: int | float = int(b) if isinstance(b, int | np.integer) else float(b)
+        return bool(a_py == b_py)
     if type(a) is not type(b):
         return False
     return bool(a == b)
@@ -581,7 +700,12 @@ def _series_to_strict_int64(series: pd.Series, *, name: str) -> NDArray[np.int64
         raise ValueError(f"Column '{name}' must be integer-valued, not floating-point.")
     if pd.api.types.is_integer_dtype(series.dtype):
         arr = series.to_numpy()
-        if arr.dtype == np.uint64 and arr.size > 0 and bool(np.any(arr >= np.uint64(1 << 63))):
+        if (
+            arr.dtype.kind == "u"
+            and arr.dtype.itemsize >= 8
+            and arr.size > 0
+            and bool(np.any(arr.astype(np.uint64, copy=False) >= np.uint64(1 << 63)))
+        ):
             raise ValueError(f"Column '{name}' contains values outside signed int64 range.")
         return np.asarray(arr, dtype=np.int64)
     # Object / Arrow integer fallback
@@ -617,8 +741,9 @@ def _flatten_lightcurve_positional(frame: pd.DataFrame) -> pd.DataFrame:
             }
         )
     # Extract only the 5 required columns; never touch flux, fluxerr, or is_saturated.
-    flat = lc_series.nest.to_flat()
-    return flat[["mjd", "filter", "flux_perfect", "survey_idx", "obs_idx"]]
+    required_cols = ["mjd", "filter", "flux_perfect", "survey_idx", "obs_idx"]
+    flat = lc_series.nest.to_flat(columns=required_cols)
+    return flat[required_cols]
 
 
 def _concat_param_series(
@@ -669,21 +794,13 @@ def _concat_param_series(
             f"Incompatible cross-part Arrow dtypes for class '{class_label}' field '{field_name}': {types}."
         )
 
-    # Dict-Series fallback: check scalar numeric vs string compatibility across parts.
-    has_numeric = any(pd.api.types.is_numeric_dtype(s.dtype) for s in parts_series)
-    has_string = any(
-        pd.api.types.is_string_dtype(s.dtype)
-        or (s.dtype == object and any(isinstance(v, str) for v in s.tolist()))
-        for s in parts_series
+    # Dict-Series fallback: validate logical types losslessly across parts and isolate copies.
+    all_values = [val for series in parts_series for val in series.tolist()]
+    return _build_dict_param_series(
+        all_values,
+        index=idx,
+        context=f"class '{class_label}' field '{field_name}'",
     )
-    if has_numeric and has_string:
-        raise ValueError(
-            f"Incompatible cross-part dtypes (numeric vs string) for class '{class_label}' "
-            f"field '{field_name}'."
-        )
-    concatenated = pd.concat(parts_series, ignore_index=True)
-    concatenated.index = idx
-    return concatenated
 
 
 def _normalize_class_inputs(
@@ -805,9 +922,10 @@ def build_component_table(
                         f"{sorted(missing_outer)}."
                     )
 
-                flat_lc = _flatten_lightcurve_positional(frame)
                 if len(frame) == 0:
                     continue
+
+                flat_lc = _flatten_lightcurve_positional(frame)
 
                 all_ids = _series_to_strict_int64(frame["id"], name="id")
                 if int(np.min(all_ids)) < 0:
@@ -819,11 +937,13 @@ def build_component_table(
                     continue
 
                 lc_survey = _series_to_strict_int64(flat_lc["survey_idx"], name="survey_idx")
+                lc_obs_idx = _series_to_strict_int64(flat_lc["obs_idx"], name="obs_idx")
                 survey_mask = lc_survey == target_survey
                 if not bool(np.any(survey_mask)):
                     continue
 
                 sub_lc = flat_lc.loc[survey_mask]
+                obs_idx_vals = lc_obs_idx[survey_mask]
                 obs_pos = np.asarray(sub_lc.index.to_numpy(), dtype=np.int64)
                 active_pos = np.unique(obs_pos)
 
@@ -876,7 +996,6 @@ def build_component_table(
                 pos_to_local[sorted_pos] = np.arange(n_active, dtype=np.int64)
                 obs_local = pos_to_local[obs_pos]
 
-                obs_idx_vals = _series_to_strict_int64(sub_lc["obs_idx"], name="obs_idx")
                 if int(np.min(obs_idx_vals)) < 0:
                     raise ValueError(f"Negative obs_idx in class '{class_label}' part {part_idx}.")
                 mjd_vals = np.asarray(sub_lc["mjd"].to_numpy(dtype=np.float64), dtype=np.float64)
@@ -983,7 +1102,7 @@ def build_component_table(
             combined_df = pd.DataFrame(combined_cols, index=pd.Index(cls_truth_ids, name="truth_id"))
             if final_inv_fields:
                 check_params_for_inv[class_label] = combined_df[list(final_inv_fields)]
-            out_params[class_label] = combined_df[list(final_param_fields)].copy()
+            out_params[class_label] = _deepcopy_params_df(combined_df[list(final_param_fields)])
         else:
             out_params[class_label] = pd.DataFrame(index=pd.Index(cls_truth_ids, name="truth_id"))
 
