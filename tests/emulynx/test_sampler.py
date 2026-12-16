@@ -12,9 +12,12 @@ import pandas as pd
 import pytest
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.obstable.opsim import OpSim
-from scipy import stats
+from scipy import integrate, stats
 
 from emulynx.sampler import (
+    _NOISE_FIELD_NORM,
+    _STENCIL_DI,
+    _STENCIL_DJ,
     FWHM_TO_SIGMA,
     LATTICE_SPACING_SIGMA,
     NOISE_FIELD_DRAW_NAME,
@@ -22,6 +25,8 @@ from emulynx.sampler import (
     TAPER_INNER_SIGMA,
     TAPER_OUTER_SIGMA,
     KeyedSampler,
+    NoiseFieldSample,
+    _taper_weights_and_derivatives,
     _u64_to_normal,
     assign_draw_slots,
     check_psf_sigma_compatibility,
@@ -420,3 +425,287 @@ def test_sampler_pickle_and_process_pool_parity(simple_obstable: ObsTable) -> No
     for res in worker_results:
         for exp_arr, got_arr in zip(expected, res, strict=True):
             np.testing.assert_array_equal(got_arr, exp_arr)
+
+
+def _worker_eval_noise_field(
+    args: tuple[KeyedSampler, np.ndarray, np.ndarray, np.ndarray],
+) -> NoiseFieldSample:
+    """Module-level worker for ProcessPoolExecutor noise-field parity tests."""
+    sampler, ra, dec, obs = args
+    return sampler.noise_field_derivatives(ra, dec, obs)
+
+
+def test_noise_field_norm_constant_matches_split_quad() -> None:
+    """Authoritative normalization constant matches exact split-domain quadrature."""
+
+    def taper_integrand(u: float) -> float:
+        s = u - TAPER_INNER_SIGMA
+        t = 1.0 - 10.0 * s**3 + 15.0 * s**4 - 6.0 * s**5
+        return 2.0 * math.pi * u * math.exp(-(u * u)) * t * t
+
+    inner = math.pi * (1.0 - math.exp(-(TAPER_INNER_SIGMA**2)))
+    outer, _ = integrate.quad(
+        taper_integrand, TAPER_INNER_SIGMA, TAPER_OUTER_SIGMA, epsabs=1e-15, epsrel=1e-15
+    )
+    z0_quad = math.sqrt(inner + outer) / LATTICE_SPACING_SIGMA
+    assert math.isclose(_NOISE_FIELD_NORM, z0_quad, rel_tol=1e-14, abs_tol=1e-15)
+    assert math.isclose(_NOISE_FIELD_NORM, 2.363271790578068, rel_tol=0.0, abs_tol=1e-15)
+
+
+def test_lattice_analytical_variance_and_curvature_oracles() -> None:
+    """Exact 0.75*sigma lattice variance and curvature errors meet spec oracles across cell."""
+    assert _STENCIL_DI.shape == (169,)
+    assert _STENCIL_DJ.shape == (169,)
+
+    gx = _STENCIL_DI.astype(np.float64) * LATTICE_SPACING_SIGMA
+    gy = _STENCIL_DJ.astype(np.float64) * LATTICE_SPACING_SIGMA
+    pts = np.linspace(-0.5 * LATTICE_SPACING_SIGMA, 0.5 * LATTICE_SPACING_SIGMA, 51)
+    xx, yy = np.meshgrid(pts, pts, indexing="ij")
+    dx = xx.ravel()[:, None] - gx[None, :]
+    dy = yy.ravel()[:, None] - gy[None, :]
+
+    w, wx, wy, wxx, wyy, wxy = _taper_weights_and_derivatives(dx, dy, compute_derivatives=True)
+    assert wx is not None and wy is not None and wxx is not None and wyy is not None and wxy is not None
+
+    inv_z2 = 1.0 / (_NOISE_FIELD_NORM * _NOISE_FIELD_NORM)
+    var_n = np.sum(w * w, axis=-1) * inv_z2
+    var_dx = np.sum(wx * wx, axis=-1) * inv_z2
+    var_dy = np.sum(wy * wy, axis=-1) * inv_z2
+    var_dxx = np.sum(wxx * wxx, axis=-1) * inv_z2
+    var_dyy = np.sum(wyy * wyy, axis=-1) * inv_z2
+    var_dxy = np.sum(wxy * wxy, axis=-1) * inv_z2
+
+    assert float(np.max(np.abs(var_n - 1.0))) < 1e-7
+    assert float(np.max(np.abs(var_dx - 0.5) / 0.5)) < 1e-5
+    assert float(np.max(np.abs(var_dy - 0.5) / 0.5)) < 1e-5
+    assert float(np.max(np.abs(var_dxx - 0.75) / 0.75)) < 3e-5
+    assert float(np.max(np.abs(var_dyy - 0.75) / 0.75)) < 3e-5
+    assert float(np.max(np.abs(var_dxy - 0.25) / 0.25)) < 1e-5
+
+
+def test_lattice_analytical_correlation_oracle() -> None:
+    """Exact 0.75*sigma lattice spatial correlation meets two-tier oracle vs exp(-d^2/4)."""
+    ii, jj = np.meshgrid(np.arange(-18, 19), np.arange(-18, 19), indexing="ij")
+    gx = ii.ravel().astype(np.float64) * LATTICE_SPACING_SIGMA
+    gy = jj.ravel().astype(np.float64) * LATTICE_SPACING_SIGMA
+    inv_z2 = 1.0 / (_NOISE_FIELD_NORM * _NOISE_FIELD_NORM)
+
+    x0, y0 = 0.13, -0.21
+    w0 = _taper_weights_and_derivatives(x0 - gx, y0 - gy, compute_derivatives=False)[0]
+
+    max_err_near = 0.0
+    max_err_global = 0.0
+    for d in np.linspace(0.0, 6.0, 61):
+        ideal = math.exp(-0.25 * float(d) * float(d))
+        for ang in (0.0, math.pi / 6.0, math.pi / 4.0, math.pi / 3.0):
+            x1 = x0 + float(d) * math.cos(ang)
+            y1 = y0 + float(d) * math.sin(ang)
+            w1 = _taper_weights_and_derivatives(x1 - gx, y1 - gy, compute_derivatives=False)[0]
+            corr = float(np.sum(w0 * w1)) * inv_z2
+            err = abs(corr - ideal)
+            max_err_global = max(max_err_global, err)
+            if d <= 2.0:
+                max_err_near = max(max_err_near, err)
+
+    assert max_err_near < 2e-6
+    assert max_err_global < 3e-5
+
+
+def test_noise_field_lossless_stencil_vs_bruteforce(simple_obstable: ObsTable) -> None:
+    """169-offset stencil drops only identically zero weights and matches [-10, 10]^2."""
+    kept = set(zip(_STENCIL_DI.tolist(), _STENCIL_DJ.tolist(), strict=True))
+    dropped_di = []
+    dropped_dj = []
+    for di in range(-10, 11):
+        for dj in range(-10, 11):
+            if (di, dj) not in kept:
+                dropped_di.append(di)
+                dropped_dj.append(dj)
+
+    pts = np.linspace(-0.5 * LATTICE_SPACING_SIGMA, 0.5 * LATTICE_SPACING_SIGMA, 15)
+    xx, yy = np.meshgrid(pts, pts, indexing="ij")
+    dx_drop = xx.ravel()[:, None] - np.array(dropped_di, dtype=np.float64)[None, :] * LATTICE_SPACING_SIGMA
+    dy_drop = yy.ravel()[:, None] - np.array(dropped_dj, dtype=np.float64)[None, :] * LATTICE_SPACING_SIGMA
+    w_drop = _taper_weights_and_derivatives(dx_drop, dy_drop, compute_derivatives=False)[0]
+    assert np.all(w_drop == 0.0)
+
+    sampler = KeyedSampler(17, "lsst", obstable=simple_obstable)
+    sigma0 = float(compute_psf_sigma(simple_obstable, np.array([0]))[0])
+    rng = np.random.default_rng(123)
+    x_q = rng.uniform(-50.0, 50.0, size=20)
+    y_q = rng.uniform(-50.0, 50.0, size=20)
+    got = sampler.noise_field_tangent(x_q, y_q, 0)
+
+    bf_di, bf_dj = np.meshgrid(np.arange(-10, 11), np.arange(-10, 11), indexing="ij")
+    bf_di_flat = bf_di.ravel().astype(np.int64)
+    bf_dj_flat = bf_dj.ravel().astype(np.int64)
+    ref = np.empty_like(got)
+    for k in range(len(x_q)):
+        xt = x_q[k] / sigma0
+        yt = y_q[k] / sigma0
+        ic = int(math.floor(xt / LATTICE_SPACING_SIGMA + 0.5))
+        jc = int(math.floor(yt / LATTICE_SPACING_SIGMA + 0.5))
+        ii = ic + bf_di_flat
+        jj = jc + bf_dj_flat
+        w = _taper_weights_and_derivatives(
+            xt - ii * LATTICE_SPACING_SIGMA,
+            yt - jj * LATTICE_SPACING_SIGMA,
+            compute_derivatives=False,
+        )[0]
+        z = sampler._normal(NOISE_FIELD_DRAW_NAME, 0, ii, jj)
+        ref[k] = float(np.sum(w * z)) / _NOISE_FIELD_NORM
+
+    np.testing.assert_allclose(got, ref, rtol=0.0, atol=1e-14)
+
+
+def test_noise_field_derivatives_finite_difference_and_c2_knots(simple_obstable: ObsTable) -> None:
+    """Analytic gradient/Hessian match central finite differences and stay C2 across 4s and 5s."""
+    sampler = KeyedSampler(55, "lsst", obstable=simple_obstable)
+    sigma0 = float(compute_psf_sigma(simple_obstable, np.array([0]))[0])
+
+    # Test interior points including large tangent offsets (thousands of arcsec)
+    x_pts = np.array([0.11, -1.73, 2400.37, -3100.82], dtype=np.float64)
+    y_pts = np.array([-0.29, 0.84, -1850.19, 2750.61], dtype=np.float64)
+    sample = sampler.noise_field_tangent_derivatives(x_pts, y_pts, 0)
+
+    h = 1e-5 * sigma0
+    x_hi, x_lo = x_pts + h, x_pts - h
+    y_hi, y_lo = y_pts + h, y_pts - h
+    dx_fd = (sampler.noise_field_tangent(x_hi, y_pts, 0) - sampler.noise_field_tangent(x_lo, y_pts, 0)) / (
+        x_hi - x_lo
+    )
+    dy_fd = (sampler.noise_field_tangent(x_pts, y_hi, 0) - sampler.noise_field_tangent(x_pts, y_lo, 0)) / (
+        y_hi - y_lo
+    )
+    np.testing.assert_allclose(sample.dx, dx_fd, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(sample.dy, dy_fd, rtol=1e-6, atol=1e-8)
+
+    # Second derivatives verified via central differences of the analytic gradient
+    sp_x = sampler.noise_field_tangent_derivatives(x_hi, y_pts, 0)
+    sm_x = sampler.noise_field_tangent_derivatives(x_lo, y_pts, 0)
+    sp_y = sampler.noise_field_tangent_derivatives(x_pts, y_hi, 0)
+    sm_y = sampler.noise_field_tangent_derivatives(x_pts, y_lo, 0)
+    dxx_fd = (sp_x.dx - sm_x.dx) / (x_hi - x_lo)
+    dyy_fd = (sp_y.dy - sm_y.dy) / (y_hi - y_lo)
+    dxy_fd = (sp_x.dy - sm_x.dy) / (x_hi - x_lo)
+    np.testing.assert_allclose(sample.dxx, dxx_fd, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(sample.dyy, dyy_fd, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(sample.dxy, dxy_fd, rtol=1e-6, atol=1e-8)
+
+    # C2 continuity across r = 4*sigma and r = 5*sigma from lattice point (0, 0)
+    eps = 1e-6 * sigma0
+    for r_knot in (TAPER_INNER_SIGMA * sigma0, TAPER_OUTER_SIGMA * sigma0):
+        s_lo = sampler.noise_field_tangent_derivatives(r_knot - eps, 0.0, 0)
+        s_hi = sampler.noise_field_tangent_derivatives(r_knot + eps, 0.0, 0)
+        for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
+            v_lo = float(getattr(s_lo, field_name))
+            v_hi = float(getattr(s_hi, field_name))
+            assert abs(v_hi - v_lo) < 1e-4, f"Discontinuity in {field_name} across r={r_knot}: {v_hi - v_lo}"
+
+
+def test_noise_field_empirical_monte_carlo_oracle() -> None:
+    """Empirical variance, correlations, and derivative variances match continuous limits."""
+    n_visits = 4_000
+    sigma_target = 0.35
+    seeing = sigma_target / FWHM_TO_SIGMA
+    obstable = ObsTable(
+        pd.DataFrame(
+            {
+                "ra": np.full(n_visits, 180.0),
+                "dec": np.full(n_visits, 0.0),
+                "time": 60000.0 + np.arange(n_visits, dtype=np.float64),
+                "seeing": np.full(n_visits, seeing),
+            }
+        )
+    )
+    sampler = KeyedSampler(2026, "mc_survey", obstable=obstable)
+    obs = np.arange(n_visits, dtype=np.int64)
+
+    x0 = np.full(n_visits, 0.17)
+    y0 = np.full(n_visits, -0.23)
+    s0 = sampler.noise_field_tangent_derivatives(x0, y0, obs)
+
+    assert abs(float(np.var(s0.value)) - 1.0) < 0.06
+    expected_var_dx = 1.0 / (2.0 * sigma_target**2)
+    expected_var_dxx = 3.0 / (4.0 * sigma_target**4)
+    expected_var_dxy = 1.0 / (4.0 * sigma_target**4)
+    assert abs(float(np.var(s0.dx)) - expected_var_dx) / expected_var_dx < 0.10
+    assert abs(float(np.var(s0.dxx)) - expected_var_dxx) / expected_var_dxx < 0.10
+    assert abs(float(np.var(s0.dxy)) - expected_var_dxy) / expected_var_dxy < 0.10
+
+    for d_sigma in (0.5, 1.0, 2.0):
+        n1 = sampler.noise_field_tangent(x0 + d_sigma * sigma_target, y0, obs)
+        emp_corr = float(np.corrcoef(s0.value, n1)[0, 1])
+        ideal_corr = math.exp(-0.25 * d_sigma * d_sigma)
+        assert abs(emp_corr - ideal_corr) < 0.04
+
+
+def test_noise_field_shapes_multi_visit_and_chunk_bit_identity(simple_obstable: ObsTable) -> None:
+    """Noise field preserves 0D/2D/empty/multi-visit shapes and is bit-identical across chunks."""
+    no_obs = KeyedSampler(42, "lsst")
+    with pytest.raises(ValueError, match="ObsTable"):
+        no_obs.noise_field(180.0, 0.0, 0)
+    with pytest.raises(ValueError, match="ObsTable"):
+        no_obs.noise_field_tangent(0.0, 0.0, 0)
+
+    sampler = KeyedSampler(42, "lsst", obstable=simple_obstable)
+
+    # 0D scalar
+    v0 = sampler.noise_field_tangent(0.15, -0.25, 0)
+    assert v0.shape == ()
+    s0 = sampler.noise_field_tangent_derivatives(0.15, -0.25, 0)
+    assert s0.value.shape == () and s0.dxy.shape == ()
+    assert s0.value == v0
+
+    # 2D grid + scalar obs_idx
+    gx, gy = np.meshgrid(np.linspace(-2.0, 2.0, 10), np.linspace(-2.0, 2.0, 12), indexing="ij")
+    s_grid = sampler.noise_field_tangent_derivatives(gx, gy, 2)
+    assert s_grid.value.shape == (10, 12)
+    assert s_grid.dxx.shape == (10, 12)
+    assert s_grid.value[3, 4] == sampler.noise_field_tangent(gx[3, 4], gy[3, 4], 2)
+
+    # Empty array
+    v_empty = sampler.noise_field_tangent(np.array([]), np.array([]), np.array([], dtype=np.int64))
+    assert v_empty.shape == (0,) and v_empty.dtype == np.float64
+    s_empty = sampler.noise_field_tangent_derivatives(
+        np.array([]), np.array([]), np.array([], dtype=np.int64)
+    )
+    assert s_empty.value.shape == (0,) and s_empty.dxy.shape == (0,)
+
+    # Mixed obs_idx with varying seeing sigma_k
+    obs_mix = np.array([0, 1, 2, 3, 4], dtype=np.int64)
+    x_mix = np.array([0.1, -0.5, 1.2, -0.3, 0.7])
+    y_mix = np.array([-0.2, 0.4, -0.8, 0.6, -0.1])
+    s_mix = sampler.noise_field_tangent_derivatives(x_mix, y_mix, obs_mix)
+    for k in range(5):
+        sk = sampler.noise_field_tangent_derivatives(x_mix[k], y_mix[k], int(obs_mix[k]))
+        for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
+            assert getattr(s_mix, field_name)[k] == getattr(sk, field_name)
+
+    # 5,000 shuffled query points crossing chunk boundary match single-point calls bit-for-bit
+    rng = np.random.default_rng(999)
+    n_pts = 5_000
+    x_big = rng.uniform(-100.0, 100.0, size=n_pts)
+    y_big = rng.uniform(-100.0, 100.0, size=n_pts)
+    obs_big = rng.integers(0, len(simple_obstable), size=n_pts, dtype=np.int64)
+    s_big = sampler.noise_field_tangent_derivatives(x_big, y_big, obs_big)
+    for idx_check in (0, 4095, 4096, 4999):
+        s_one = sampler.noise_field_tangent_derivatives(
+            x_big[idx_check], y_big[idx_check], int(obs_big[idx_check])
+        )
+        for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
+            assert getattr(s_big, field_name)[idx_check] == getattr(s_one, field_name)
+
+    # Sky wrapper parity: noise_field == noise_field_derivatives.value bit-for-bit
+    ra_q = np.array([180.01, 359.96, 0.04, 120.02, 239.98])
+    dec_q = np.array([0.01, -24.99, 15.01, 88.99, -88.99])
+    nf_val = sampler.noise_field(ra_q, dec_q, obs_mix)
+    nf_der = sampler.noise_field_derivatives(ra_q, dec_q, obs_mix)
+    np.testing.assert_array_equal(nf_val, nf_der.value)
+
+    # ProcessPoolExecutor bit-identity
+    with ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn")) as pool:
+        res_list = list(pool.map(_worker_eval_noise_field, [(sampler, ra_q, dec_q, obs_mix)] * 2))
+    for worker_sample in res_list:
+        for field_name in ("value", "dx", "dy", "dxx", "dyy", "dxy"):
+            np.testing.assert_array_equal(getattr(worker_sample, field_name), getattr(nf_der, field_name))

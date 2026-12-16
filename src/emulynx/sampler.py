@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,7 @@ __all__ = [
     "TAPER_INNER_SIGMA",
     "TAPER_OUTER_SIGMA",
     "KeyedSampler",
+    "NoiseFieldSample",
     "assign_draw_slots",
     "check_psf_sigma_compatibility",
     "compute_psf_sigma",
@@ -59,6 +61,107 @@ _MIX_MUL1: np.uint64 = np.uint64(0xBF58476D1CE4E5B9)
 _MIX_MUL2: np.uint64 = np.uint64(0x94D049BB133111EB)
 _INV_2_52: float = math.ldexp(1.0, -52)
 _INV_2_53: float = math.ldexp(1.0, -53)
+
+# Exact split-domain integral normalization:
+# I_w2 = pi * (1 - exp(-16)) + 2*pi * int_4^5 u * exp(-u^2) * t(u - 4)^2 du = 3.1415926253299133
+# Z_0 = sqrt(I_w2) / 0.75 = 2.363271790578068
+_NOISE_FIELD_NORM: float = 2.363271790578068
+_NOISE_FIELD_CHUNK_SIZE: int = 4096
+
+
+def _build_lattice_stencil() -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Build canonically sorted (di, dj) offsets covering every point with r < 5*sigma."""
+    max_step = int(math.floor((TAPER_OUTER_SIGMA + 0.5 * LATTICE_SPACING_SIGMA) / LATTICE_SPACING_SIGMA))
+    di_list: list[int] = []
+    dj_list: list[int] = []
+    for di in range(-max_step, max_step + 1):
+        min_dx = max(0.0, abs(di) - 0.5) * LATTICE_SPACING_SIGMA
+        for dj in range(-max_step, max_step + 1):
+            min_dy = max(0.0, abs(dj) - 0.5) * LATTICE_SPACING_SIGMA
+            if math.hypot(min_dx, min_dy) < TAPER_OUTER_SIGMA:
+                di_list.append(di)
+                dj_list.append(dj)
+    return np.array(di_list, dtype=np.int64), np.array(dj_list, dtype=np.int64)
+
+
+_STENCIL_DI, _STENCIL_DJ = _build_lattice_stencil()
+
+
+@dataclass(frozen=True)
+class NoiseFieldSample:
+    """Continuous visit noise field value, gradient, and Hessian on the tangent plane.
+
+    All arrays share the NumPy broadcast shape of the input query coordinates.
+
+    Attributes
+    ----------
+    value : numpy.ndarray of float64
+        Unit-variance noise field ``n(x, y)`` [dimensionless].
+    dx, dy : numpy.ndarray of float64
+        First spatial derivatives ``dn/dx``, ``dn/dy`` [arcsec^-1] (``+x`` East, ``+y`` North).
+    dxx, dyy, dxy : numpy.ndarray of float64
+        Second spatial derivatives ``d^2n/dx^2``, ``d^2n/dy^2``, ``d^2n/dxdy`` [arcsec^-2].
+    """
+
+    value: NDArray[np.float64]
+    dx: NDArray[np.float64]
+    dy: NDArray[np.float64]
+    dxx: NDArray[np.float64]
+    dyy: NDArray[np.float64]
+    dxy: NDArray[np.float64]
+
+
+def _taper_weights_and_derivatives(
+    dx_tilde: NDArray[np.float64],
+    dy_tilde: NDArray[np.float64],
+    *,
+    compute_derivatives: bool,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+]:
+    """Evaluate C2-tapered Gaussian PSF weights and dimensionless derivatives on ``(dx/s, dy/s)``."""
+    r2 = dx_tilde * dx_tilde + dy_tilde * dy_tilde
+    r = np.sqrt(r2)
+    in_taper = (r > TAPER_INNER_SIGMA) & (r < TAPER_OUTER_SIGMA)
+
+    t = np.where(r <= TAPER_INNER_SIGMA, 1.0, 0.0)
+    g = np.where(r < TAPER_OUTER_SIGMA, np.exp(-0.5 * r2), 0.0)
+
+    if bool(np.any(in_taper)):
+        s = r[in_taper] - TAPER_INNER_SIGMA
+        s2 = s * s
+        s3 = s2 * s
+        t[in_taper] = 1.0 - 10.0 * s3 + 15.0 * s3 * s - 6.0 * s3 * s2
+
+    w = g * t
+    if not compute_derivatives:
+        return w, None, None, None, None, None
+
+    tp = np.zeros_like(r)
+    tpp = np.zeros_like(r)
+    inv_r = np.zeros_like(r)
+    if bool(np.any(in_taper)):
+        s = r[in_taper] - TAPER_INNER_SIGMA
+        one_minus_s = 1.0 - s
+        tp[in_taper] = -30.0 * (s * s) * (one_minus_s * one_minus_s)
+        tpp[in_taper] = -60.0 * s * one_minus_s * (1.0 - 2.0 * s)
+        inv_r[in_taper] = 1.0 / r[in_taper]
+
+    inv_r2 = inv_r * inv_r
+    coeff_a = g * (-t + tp * inv_r)
+    coeff_b = g * (t + (-2.0 * r * tp + tpp - tp * inv_r) * inv_r2)
+
+    wx = coeff_a * dx_tilde
+    wy = coeff_a * dy_tilde
+    wxx = coeff_a + coeff_b * (dx_tilde * dx_tilde)
+    wyy = coeff_a + coeff_b * (dy_tilde * dy_tilde)
+    wxy = coeff_b * (dx_tilde * dy_tilde)
+    return w, wx, wy, wxx, wyy, wxy
 
 
 def seed_from_rng(
@@ -652,3 +755,177 @@ class KeyedSampler:
         cell_i = np.floor(x / delta).astype(np.int64)
         cell_j = np.floor(y / delta).astype(np.int64)
         return cell_i, cell_j
+
+    def _eval_noise_field_tangent(
+        self,
+        x: ArrayLike,
+        y: ArrayLike,
+        obs_idx: ArrayLike,
+        *,
+        compute_derivatives: bool,
+    ) -> tuple[
+        NDArray[np.float64],
+        NDArray[np.float64] | None,
+        NDArray[np.float64] | None,
+        NDArray[np.float64] | None,
+        NDArray[np.float64] | None,
+        NDArray[np.float64] | None,
+    ]:
+        """Evaluate tangent-plane noise field (and optional derivatives) in bounded memory chunks."""
+        self._require_obstable()
+        obs_arr = _as_int64_array(obs_idx, name="obs_idx")
+        x_arr, y_arr, obs_b = np.broadcast_arrays(
+            np.asarray(x, dtype=np.float64),
+            np.asarray(y, dtype=np.float64),
+            obs_arr,
+        )
+        if not (np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_arr))):
+            raise ValueError("Noise-field tangent coordinates x and y must be finite.")
+
+        shape = x_arr.shape
+        n_pts = x_arr.size
+        sigma_all = self._lookup_visit_sigma(obs_b).ravel()
+
+        val_flat = np.empty(n_pts, dtype=np.float64)
+        dx_flat = np.empty(n_pts, dtype=np.float64) if compute_derivatives else None
+        dy_flat = np.empty(n_pts, dtype=np.float64) if compute_derivatives else None
+        dxx_flat = np.empty(n_pts, dtype=np.float64) if compute_derivatives else None
+        dyy_flat = np.empty(n_pts, dtype=np.float64) if compute_derivatives else None
+        dxy_flat = np.empty(n_pts, dtype=np.float64) if compute_derivatives else None
+
+        if n_pts == 0:
+            if not compute_derivatives:
+                return val_flat.reshape(shape), None, None, None, None, None
+            assert (
+                dx_flat is not None
+                and dy_flat is not None
+                and dxx_flat is not None
+                and dyy_flat is not None
+                and dxy_flat is not None
+            )
+            return (
+                val_flat.reshape(shape),
+                dx_flat.reshape(shape),
+                dy_flat.reshape(shape),
+                dxx_flat.reshape(shape),
+                dyy_flat.reshape(shape),
+                dxy_flat.reshape(shape),
+            )
+
+        x_flat = x_arr.ravel()
+        y_flat = y_arr.ravel()
+        obs_flat = obs_b.ravel()
+        inv_norm = 1.0 / _NOISE_FIELD_NORM
+
+        for start in range(0, n_pts, _NOISE_FIELD_CHUNK_SIZE):
+            stop = min(start + _NOISE_FIELD_CHUNK_SIZE, n_pts)
+            sig = sigma_all[start:stop]
+            xt = x_flat[start:stop] / sig
+            yt = y_flat[start:stop] / sig
+
+            ic = np.floor(xt / LATTICE_SPACING_SIGMA + 0.5).astype(np.int64)
+            jc = np.floor(yt / LATTICE_SPACING_SIGMA + 0.5).astype(np.int64)
+            ii = ic[:, None] + _STENCIL_DI[None, :]
+            jj = jc[:, None] + _STENCIL_DJ[None, :]
+
+            dx_tilde = xt[:, None] - ii.astype(np.float64) * LATTICE_SPACING_SIGMA
+            dy_tilde = yt[:, None] - jj.astype(np.float64) * LATTICE_SPACING_SIGMA
+
+            w, wx, wy, wxx, wyy, wxy = _taper_weights_and_derivatives(
+                dx_tilde,
+                dy_tilde,
+                compute_derivatives=compute_derivatives,
+            )
+
+            obs_chunk = obs_flat[start:stop]
+            first_obs = int(obs_chunk[0])
+            obs_key: int | NDArray[np.int64] = (
+                first_obs if bool(np.all(obs_chunk == first_obs)) else obs_chunk[:, None]
+            )
+            z = self._normal(NOISE_FIELD_DRAW_NAME, obs_key, ii, jj)
+
+            val_flat[start:stop] = np.sum(w * z, axis=-1) * inv_norm
+            if compute_derivatives:
+                assert (
+                    wx is not None
+                    and wy is not None
+                    and wxx is not None
+                    and wyy is not None
+                    and wxy is not None
+                    and dx_flat is not None
+                    and dy_flat is not None
+                    and dxx_flat is not None
+                    and dyy_flat is not None
+                    and dxy_flat is not None
+                )
+                inv_sig_norm = inv_norm / sig
+                inv_sig2_norm = inv_sig_norm / sig
+                dx_flat[start:stop] = np.sum(wx * z, axis=-1) * inv_sig_norm
+                dy_flat[start:stop] = np.sum(wy * z, axis=-1) * inv_sig_norm
+                dxx_flat[start:stop] = np.sum(wxx * z, axis=-1) * inv_sig2_norm
+                dyy_flat[start:stop] = np.sum(wyy * z, axis=-1) * inv_sig2_norm
+                dxy_flat[start:stop] = np.sum(wxy * z, axis=-1) * inv_sig2_norm
+
+        if not compute_derivatives:
+            return val_flat.reshape(shape), None, None, None, None, None
+        assert (
+            dx_flat is not None
+            and dy_flat is not None
+            and dxx_flat is not None
+            and dyy_flat is not None
+            and dxy_flat is not None
+        )
+        return (
+            val_flat.reshape(shape),
+            dx_flat.reshape(shape),
+            dy_flat.reshape(shape),
+            dxx_flat.reshape(shape),
+            dyy_flat.reshape(shape),
+            dxy_flat.reshape(shape),
+        )
+
+    def noise_field_tangent(
+        self,
+        x: ArrayLike,
+        y: ArrayLike,
+        obs_idx: ArrayLike,
+    ) -> NDArray[np.float64]:
+        """Evaluate the continuous visit noise field ``n(x, y)`` at tangent coordinates [arcsec]."""
+        val, *_ = self._eval_noise_field_tangent(x, y, obs_idx, compute_derivatives=False)
+        return val
+
+    def noise_field_tangent_derivatives(
+        self,
+        x: ArrayLike,
+        y: ArrayLike,
+        obs_idx: ArrayLike,
+    ) -> NoiseFieldSample:
+        """Evaluate the noise field, gradient [arcsec^-1], and Hessian [arcsec^-2] on tangent plane."""
+        val, dx, dy, dxx, dyy, dxy = self._eval_noise_field_tangent(
+            x,
+            y,
+            obs_idx,
+            compute_derivatives=True,
+        )
+        assert dx is not None and dy is not None and dxx is not None and dyy is not None and dxy is not None
+        return NoiseFieldSample(value=val, dx=dx, dy=dy, dxx=dxx, dyy=dyy, dxy=dxy)
+
+    def noise_field(
+        self,
+        ra: ArrayLike,
+        dec: ArrayLike,
+        obs_idx: ArrayLike,
+    ) -> NDArray[np.float64]:
+        """Evaluate the continuous visit noise field ``n(ra, dec)`` at sky coordinates [deg]."""
+        x, y = self.sky_to_tangent(ra, dec, obs_idx)
+        return self.noise_field_tangent(x, y, obs_idx)
+
+    def noise_field_derivatives(
+        self,
+        ra: ArrayLike,
+        dec: ArrayLike,
+        obs_idx: ArrayLike,
+    ) -> NoiseFieldSample:
+        """Evaluate the noise field, gradient [arcsec^-1], and Hessian [arcsec^-2] at sky coords [deg]."""
+        x, y = self.sky_to_tangent(ra, dec, obs_idx)
+        return self.noise_field_tangent_derivatives(x, y, obs_idx)
