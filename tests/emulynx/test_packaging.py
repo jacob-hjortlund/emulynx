@@ -1,5 +1,6 @@
 import importlib
 import importlib.util
+import sys
 from pathlib import Path
 
 import emulynx
@@ -26,9 +27,59 @@ def test_template_placeholders_removed() -> None:
 
 
 def test_top_level_exports() -> None:
-    """Top-level package exports __version__ and KeyedSampler."""
+    """Top-level package exports the full PR 1 + PR 2 public API surface."""
+    expected = {
+        "__version__",
+        "ClassRound",
+        "ComponentTable",
+        "DEFAULT_CLASS_LABEL",
+        "SimulationRounds",
+        "emulate_products",
+        "get_default_emulator",
+        "register_default_emulator",
+        "CompatibilityError",
+        "EmulynxError",
+        "PipelineOrderError",
+        "WorkspaceAccessError",
+        "PipelineEmulator",
+        "KeyedSampler",
+        "AssociationStage",
+        "BaseVettingStage",
+        "CandidatesStage",
+        "DetectionStage",
+        "ForcedPhotometryStage",
+        "ForcedSelectionStage",
+        "MeasurementStage",
+        "ObjectUpdateStage",
+        "PSFStage",
+        "SceneStage",
+        "ScienceAndDifferenceStage",
+        "Stage",
+        "StaticLightStage",
+        "TemplatesStage",
+        "ColumnSpec",
+        "DetectionRowRef",
+        "GaussianPSFModel",
+        "ObjectRowRef",
+        "PSFGridSpec",
+        "PSFModel",
+        "ProductSpec",
+        "ResolvedPayload",
+        "SceneContext",
+        "SceneHistory",
+        "VisitContext",
+        "Workspace",
+    }
     assert emulynx.KeyedSampler is KeyedSampler
-    assert set(emulynx.__all__) == {"KeyedSampler", "__version__"}
+    assert set(emulynx.__all__) == expected
+    for name in expected:
+        assert hasattr(emulynx, name), f"Missing top-level export: {name}"
+
+
+def test_no_optional_extras_imported() -> None:
+    """Core emulynx import does not pull in optional flow, image, or HATS dependencies."""
+    for optional_pkg in ("hats", "pzflow", "torch", "astrophot", "caustics"):
+        assert optional_pkg not in sys.modules
 
 
 def test_asv_benchmarks_smoke() -> None:
