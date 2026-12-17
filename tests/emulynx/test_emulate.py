@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import math
+import multiprocessing
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -14,14 +18,23 @@ from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
 from lightcurvelynx.noise_models.base_noise_models import ConstantFluxNoiseModel
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
+from lightcurvelynx.utils.parallelization_utils import JoblibExecutor
 from nested_pandas import NestedFrame
 from numpy.typing import NDArray
 
 import emulynx.emulate as emulate_mod
 from emulynx.components import DEFAULT_CLASS_LABEL, ClassRound, SimulationRounds
 from emulynx.emulate import emulate_products, get_default_emulator, register_default_emulator
+from emulynx.exceptions import RegionBorderError
 from emulynx.pipeline_emulator import PipelineEmulator
-from emulynx.schema import LIGHTCURVE_CORE_COLUMNS, OBJECT_CORE_COLUMNS, TRUTH_CORE_COLUMNS, encode_object_id
+from emulynx.scenes import FriendsOfFriendsScenes
+from emulynx.schema import (
+    LIGHTCURVE_CORE_COLUMNS,
+    OBJECT_CORE_COLUMNS,
+    TRUTH_CORE_COLUMNS,
+    decode_object_id,
+    encode_object_id,
+)
 from emulynx.stages import (
     AssociationStage,
     BaseVettingStage,
@@ -597,7 +610,8 @@ def test_emulate_products_all_base_stages_blended_scene_drp_reproducibility_and_
     )
     cat = out_full["lsst"]
     assert len(cat) == 1
-    assert int(cat["object_id"].iloc[0]) == encode_object_id(0, 0, 0)
+    # (180.0, 0.0) lies in HEALPix order-0 pixel 6.
+    assert int(cat["object_id"].iloc[0]) == encode_object_id(0, 6, 0)
     assert cat["obj_note"].iloc[0] == "assoc_ok"
     # Truth map sees BOTH components at visit 0 (in-stamp and flux_perfect > 0)
     assert list(cat["truth"].iloc[0]["truth_id"]) == [0, 1]
@@ -606,11 +620,12 @@ def test_emulate_products_all_base_stages_blended_scene_drp_reproducibility_and_
     assert list(lc["obs_idx"]) == [0, 1]
     assert list(lc["detected"]) == [True, False]
     assert len(cat["band_updates"].iloc[0]) == 1
-    # finalize_region called in stage order: detect gets ONLY vetted survivor (t0, NOT dropped t1),
-    # forced gets ONLY unshadowed visit 1 (visit 0 shadowed by detection)!
-    assert [name for name, _ in finalize_log] == ["detect", "forced"]
-    assert [p.payload for p in finalize_log[0][1]] == ["payload_v0_t0"]
-    assert [p.payload for p in finalize_log[1][1]] == ["forced_v1_o0"]
+    # finalize_region called per region in stage order: detect gets ONLY vetted survivor (t0, NOT dropped t1),
+    # forced gets ONLY unshadowed visit 1 (visit 0 shadowed by detection), each exactly once across regions.
+    non_empty_finalize = [(name, payloads) for name, payloads in finalize_log if payloads]
+    assert [name for name, _ in non_empty_finalize] == ["detect", "forced"]
+    assert [p.payload for p in non_empty_finalize[0][1]] == ["payload_v0_t0"]
+    assert [p.payload for p in non_empty_finalize[1][1]] == ["forced_v1_o0"]
 
     # Blinding check
     blinded = cat.drop(columns=["truth"])
@@ -770,9 +785,10 @@ def test_review_regressions_drp_scene_payload_zero_flux_and_non_contiguous_vet(
     )
     out_drp1 = emulate_products({"SNIa": nf}, survey, emulators={"lsst": drp_emu}, rng=42, progress_bar=False)
     # Row 1 (truth_id=1) survived vetting -> both Block 1 and Block 2 DetectionRowRefs survive Block 3!
-    assert [p.payload for p in det_payload_log[0][1]] == ["payload_v0_t1"]
+    det_non_empty = [p for _, payloads in det_payload_log for p in payloads]
+    assert [p.payload for p in det_non_empty] == ["payload_v0_t1"]
     assert [p.payload for p in scene_payload_log] == ["scene_v0_t1"]
-    assert scene_payload_log[0].object_id == encode_object_id(0, 0, 0)
+    assert scene_payload_log[0].object_id == encode_object_id(0, 6, 0)
 
     # Full-frame reproducibility check (outer + nested lightcurve & truth)
     out_drp2 = emulate_products({"SNIa": nf}, survey, emulators={"lsst": drp_emu}, rng=42, progress_bar=False)
@@ -826,3 +842,546 @@ def test_review_regressions_drp_scene_payload_zero_flux_and_non_contiguous_vet(
     truth_fp = out_fp["lsst"]["truth"].iloc[0]
     assert len(truth_fp) == 0
     assert tuple(truth_fp.columns) == TRUTH_CORE_COLUMNS
+
+
+# ---------------------------------------------------------------------------
+# PR 3: Picklable top-level stages and executors for border / parallel oracles
+# ---------------------------------------------------------------------------
+
+
+class _PosKeyedBlendDetect(DetectionStage):
+    """Picklable position-keyed scene detector supporting optional Dec shift [arcsec]."""
+
+    reads = ("components",)
+    writes = ("detections",)
+    columns = (ColumnSpec("det_key", "detection", str),)
+
+    def __init__(
+        self,
+        *,
+        dec_shift_arcsec: float = 0.0,
+        record_finalize: list[tuple[tuple[int, int], list[ResolvedPayload]]] | None = None,
+    ) -> None:
+        self.dec_shift_arcsec = float(dec_shift_arcsec)
+        self._record_finalize = record_finalize
+
+    def run(self, work: Workspace) -> None:
+        """Emit one blended detection per scene at mean component coords + dec_shift_arcsec."""
+        assert work.visit is not None
+        assert work.visit.sigma_f is not None
+        obs = work["components"].observations
+        v_obs = obs[(obs["obs_idx"] == work.visit.obs_idx) & (obs["flux_perfect"] > 0.0)]
+        if len(v_obs) == 0:
+            work["detections"] = None
+            return
+        mean_ra = float(v_obs["ra"].mean())
+        mean_dec = float(v_obs["dec"].mean()) + self.dec_shift_arcsec / 3600.0
+        flux_true = float(v_obs["flux_perfect"].sum())
+        err = float(work.visit.sigma_f(flux_true))
+        ci, cj = work.sampler.sky_to_cell(mean_ra, mean_dec, work.visit.obs_idx)
+        z = float(work.sampler.normal("pos_det", work.visit.obs_idx, int(ci), int(cj)))
+        flux_meas = flux_true + err * z
+        key = f"v{work.visit.obs_idx}_c{int(ci)}_{int(cj)}"
+        work["detections"] = pd.DataFrame(
+            {
+                "scene_id": [work.scene.scene_id],
+                "obs_idx": [work.visit.obs_idx],
+                "ra": [mean_ra],
+                "dec": [mean_dec],
+                "ra_err": [0.02],
+                "dec_err": [0.02],
+                "flux": [flux_meas],
+                "fluxerr": [err],
+                "snr": [abs(flux_meas / err)],
+                "det_key": [key],
+            }
+        )
+        work.defer_payload("pos_det_payload", DetectionRowRef(work.visit.obs_idx, "det_key", key), key)
+
+    def finalize_region(
+        self,
+        payloads: Sequence[ResolvedPayload],
+        *,
+        stage_dir: Path | None,
+        region: tuple[int, int],
+    ) -> None:
+        """Record finalized region payloads when a collector list is attached."""
+        _ = stage_dir
+        if self._record_finalize is not None:
+            self._record_finalize.append((region, list(payloads)))
+
+
+class _PosKeyedForced(ForcedPhotometryStage):
+    """Picklable position-keyed forced photometry stage."""
+
+    reads = ("components", "forced_targets")
+    writes = ("forced",)
+
+    def run(self, work: Workspace) -> None:
+        """Measure position-keyed forced flux at every target position."""
+        assert work.visit is not None
+        assert work.visit.sigma_f is not None
+        targets = work["forced_targets"]
+        if targets is None or len(targets) == 0:
+            work["forced"] = None
+            return
+        obs = work["components"].observations
+        v_obs = obs[obs["obs_idx"] == work.visit.obs_idx]
+        flux_true = float(v_obs["flux_perfect"].sum()) if len(v_obs) > 0 else 0.0
+        rows: list[dict[str, Any]] = []
+        for _, obj in targets.iterrows():
+            ra = float(obj["obj_ra"])
+            dec = float(obj["obj_dec"])
+            err = float(work.visit.sigma_f(flux_true))
+            ci, cj = work.sampler.sky_to_cell(ra, dec, work.visit.obs_idx)
+            z = float(work.sampler.normal("pos_forced", work.visit.obs_idx, int(ci), int(cj)))
+            rows.append(
+                {
+                    "scene_id": work.scene.scene_id,
+                    "obs_idx": work.visit.obs_idx,
+                    "local_object_id": int(obj["local_object_id"]),
+                    "obj_ra": ra,
+                    "obj_dec": dec,
+                    "forced_flux": flux_true + err * z,
+                    "forced_fluxerr": err,
+                }
+            )
+        work["forced"] = pd.DataFrame(rows)
+
+
+class _SimpleFuture:
+    """Minimal Future wrapper mimicking Dask Client.map return objects."""
+
+    def __init__(self, value: Any) -> None:
+        self._value = value
+
+    def result(self) -> Any:
+        """Return wrapped result value."""
+        return self._value
+
+
+class _DirectMapExecutor:
+    """Minimal custom executor with direct-return .map()."""
+
+    def __init__(self) -> None:
+        self.calls: int = 0
+
+    def map(self, fn: Callable[[Any], Any], iterable: Iterable[Any]) -> list[Any]:
+        """Apply ``fn`` sequentially and return direct results."""
+        self.calls += 1
+        return [fn(item) for item in iterable]
+
+
+class _UnorderedMapExecutor:
+    """Custom executor returning task outputs in reversed order (like unordered joblib/Dask)."""
+
+    def map(self, fn: Callable[[Any], Any], iterable: Iterable[Any]) -> list[Any]:
+        """Apply ``fn`` and return results in reversed order."""
+        return list(reversed([fn(item) for item in iterable]))
+
+
+class _DaskLikeFutureExecutor:
+    """Custom Future-returning executor exposing a ``pure`` keyword parameter like Dask Client.map."""
+
+    def __init__(self) -> None:
+        self.pure_values: list[bool] = []
+
+    def map(self, fn: Callable[[Any], Any], iterable: Iterable[Any], *, pure: bool = True) -> list[Any]:
+        """Record ``pure`` and return ``_SimpleFuture`` objects."""
+        self.pure_values.append(pure)
+        return [_SimpleFuture(fn(item)) for item in iterable]
+
+
+def _make_survey_at(name: str, *, ra0: float, dec0: float, n_visits: int = 2) -> SurveyInfo:
+    """Build a synthetic SurveyInfo centered near ``(ra0, dec0)``."""
+    pixel_scale = 0.2
+    seeing = np.full(n_visits, 0.8, dtype=np.float64)
+    psf_footprint = GAUSS_EFF_AREA2FWHM_SQ * (seeing / pixel_scale) ** 2
+    table = pd.DataFrame(
+        {
+            "ra": [ra0 + 0.01 * i for i in range(n_visits)],
+            "dec": [dec0 for _ in range(n_visits)],
+            "time": [60000.0 + float(i) for i in range(n_visits)],
+            "filter": ["r" if i % 2 == 0 else "g" for i in range(n_visits)],
+            "seeing": seeing,
+            "psf_footprint": psf_footprint,
+            "rotation": [0.0, 25.0][:n_visits],
+        }
+    )
+    obstable = ObsTable(table, pixel_scale=pixel_scale, survey_name=name)
+    passbands = PassbandGroup(
+        [
+            Passband(np.array([[5500.0, 1.0], [7000.0, 1.0]]), survey=name, filter_name="r"),
+            Passband(np.array([[4000.0, 1.0], [5500.0, 1.0]]), survey=name, filter_name="g"),
+        ]
+    )
+    return SurveyInfo(obstable=obstable, passbands=passbands, noise_model=ConstantFluxNoiseModel(10.0))
+
+
+def _assert_nested_catalogs_equal(
+    df_a: NestedFrame,
+    df_b: NestedFrame,
+    *,
+    ignore_object_id_and_order: bool = False,
+) -> None:
+    """Assert exact column-by-column equality of two emulated NestedFrame catalogs."""
+    assert len(df_a) == len(df_b)
+    if ignore_object_id_and_order:
+        a_ord = df_a.sort_values(["first_mjd", "ra", "dec"], kind="mergesort").reset_index(drop=True)
+        b_ord = df_b.sort_values(["first_mjd", "ra", "dec"], kind="mergesort").reset_index(drop=True)
+        drop_cols = ["object_id"]
+    else:
+        a_ord = df_a.reset_index(drop=True)
+        b_ord = df_b.reset_index(drop=True)
+        drop_cols = []
+
+    nested_cols = [c for c in a_ord.columns if c in ("lightcurve", "truth", "band_updates")]
+    outer_drop = [*drop_cols, *nested_cols]
+    pd.testing.assert_frame_equal(a_ord.drop(columns=outer_drop), b_ord.drop(columns=outer_drop))
+    for i in range(len(a_ord)):
+        for ncol in nested_cols:
+            pd.testing.assert_frame_equal(a_ord[ncol].iloc[i], b_ord[ncol].iloc[i])
+
+
+def _build_multi_cluster_frame(make_nested_frame: Callable[..., NestedFrame]) -> NestedFrame:
+    """Build a 40-component sky patch spanning many HEALPix pixels with tight FoF pairs."""
+    rng = np.random.default_rng(31415)
+    rows: list[dict[str, Any]] = []
+    cid = 0
+    # 12 tight 2-component FoF blends + 16 isolated sources across a 20x20 deg patch around (180, 0).
+    for _ in range(12):
+        ra0 = float(rng.uniform(170.0, 190.0))
+        dec0 = float(rng.uniform(-10.0, 10.0))
+        for k in range(2):
+            rows.append(
+                {
+                    "id": cid,
+                    "ra": ra0 + (k * 3.0) / 3600.0,
+                    "dec": dec0,
+                    "lightcurve": [
+                        {
+                            "mjd": 60000.0,
+                            "filter": "r",
+                            "flux_perfect": 100.0 + 5.0 * cid,
+                            "survey_idx": 0,
+                            "obs_idx": 0,
+                        },
+                        {
+                            "mjd": 60001.0,
+                            "filter": "g",
+                            "flux_perfect": 0.0,
+                            "survey_idx": 0,
+                            "obs_idx": 1,
+                        },
+                    ],
+                }
+            )
+            cid += 1
+    for _ in range(16):
+        ra0 = float(rng.uniform(170.0, 190.0))
+        dec0 = float(rng.uniform(-10.0, 10.0))
+        rows.append(
+            {
+                "id": cid,
+                "ra": ra0,
+                "dec": dec0,
+                "lightcurve": [
+                    {
+                        "mjd": 60000.0,
+                        "filter": "r",
+                        "flux_perfect": 120.0 + 3.0 * cid,
+                        "survey_idx": 0,
+                        "obs_idx": 0,
+                    },
+                    {
+                        "mjd": 60001.0,
+                        "filter": "g",
+                        "flux_perfect": 90.0 + 2.0 * cid,
+                        "survey_idx": 0,
+                        "obs_idx": 1,
+                    },
+                ],
+            }
+        )
+        cid += 1
+    return make_nested_frame(rows)
+
+
+def test_emulate_products_border_invariance_and_empty_margin_pixel(
+    make_nested_frame: Callable[..., NestedFrame],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blended border scene drifting into a zero-component margin pixel appears once with one payload."""
+    monkeypatch.setattr(emulate_mod, "_DEFAULT_EMULATOR_FACTORIES", {})
+    dec_edge = math.degrees(math.asin(2.0 / 3.0))
+    survey = _make_survey_at("lsst", ra0=0.0, dec0=dec_edge, n_visits=2)
+
+    # Both components sit in pixel (0, 4) just south of the edge with empty pixel (0, 0).
+    nf = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 0.0,
+                "dec": dec_edge - 3.0 / 3600.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 150.0, "survey_idx": 0, "obs_idx": 0},
+                    {"mjd": 60001.0, "filter": "g", "flux_perfect": 0.0, "survey_idx": 0, "obs_idx": 1},
+                ],
+            },
+            {
+                "id": 1,
+                "ra": 0.0,
+                "dec": dec_edge - 1.0 / 3600.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 0},
+                    {"mjd": 60001.0, "filter": "g", "flux_perfect": 0.0, "survey_idx": 0, "obs_idx": 1},
+                ],
+            },
+        ]
+    )
+
+    finalize_log: list[tuple[tuple[int, int], list[ResolvedPayload]]] = []
+    # Mean dec is dec_edge - 2"; shifting +3.5" north places the blended object at dec_edge + 1.5"
+    # inside empty pixel (0, 0), while both components (4.5" and 2.5" south) stay inside the 5.1" stamp.
+    emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0),
+            _PosKeyedBlendDetect(dec_shift_arcsec=3.5, record_finalize=finalize_log),
+            _StubAssociate(),
+            ObjectUpdateStage(),
+            _StubForcedSelect(),
+            _PosKeyedForced(),
+        ],
+        stamp_size=51,
+    )
+    out = emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, rng=42, progress_bar=False)
+    cat = out["lsst"]
+    assert len(cat) == 1
+    assert decode_object_id(int(cat["object_id"].iloc[0])) == (0, 0, 0)
+    assert list(cat["truth"].iloc[0]["truth_id"]) == [0, 1]
+
+    # Empty margin region (0, 0) received the sole surviving payload; (0, 4) and (0, 3) received [].
+    by_region = dict(finalize_log)
+    assert (0, 0) in by_region and (0, 4) in by_region
+    assert len(by_region[(0, 0)]) == 1
+    assert by_region[(0, 0)][0].object_id == encode_object_id(0, 0, 0)
+    for reg, payloads in finalize_log:
+        if reg != (0, 0):
+            assert payloads == []
+
+
+def test_emulate_products_multi_row_limit_value_parity(
+    make_nested_frame: Callable[..., NestedFrame],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing max_rows_per_region changes only object_id and row order across all output columns."""
+    monkeypatch.setattr(emulate_mod, "_DEFAULT_EMULATOR_FACTORIES", {})
+    survey = _make_survey_at("lsst", ra0=180.0, dec0=0.0, n_visits=2)
+    nf = _build_multi_cluster_frame(make_nested_frame)
+
+    def _make_emu(max_rows: int) -> PipelineEmulator:
+        return PipelineEmulator(
+            [
+                FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=max_rows, max_order=4),
+                _PosKeyedBlendDetect(dec_shift_arcsec=2.0),
+                _StubAssociate(),
+                ObjectUpdateStage(),
+                _StubForcedSelect(),
+                _PosKeyedForced(),
+            ],
+            stamp_size=51,
+        )
+
+    out_coarse = emulate_products(
+        {"SNIa": nf}, survey, emulators={"lsst": _make_emu(100_000)}, rng=77, progress_bar=False
+    )["lsst"]
+    out_fine = emulate_products(
+        {"SNIa": nf}, survey, emulators={"lsst": _make_emu(5)}, rng=77, progress_bar=False
+    )["lsst"]
+
+    assert len(out_coarse) == 28  # 12 blended pairs + 16 isolated components
+    assert set(out_coarse["object_id"].tolist()) != set(out_fine["object_id"].tolist())
+    assert list(out_fine["object_id"]) == sorted(out_fine["object_id"].tolist())
+    _assert_nested_catalogs_equal(out_coarse, out_fine, ignore_object_id_and_order=True)
+
+
+def test_emulate_products_no_silent_drop_raises_region_border_error(
+    make_nested_frame: Callable[..., NestedFrame],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Object shifting farther than margin from all scene components raises RegionBorderError."""
+    monkeypatch.setattr(emulate_mod, "_DEFAULT_EMULATOR_FACTORIES", {})
+    survey = _make_survey_at("lsst", ra0=180.0, dec0=0.0, n_visits=2)
+    nf = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 180.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 0},
+                ],
+            }
+        ]
+    )
+    emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, margin=10.0),
+            _PosKeyedBlendDetect(dec_shift_arcsec=15.0),
+            _StubAssociate(),
+        ],
+        stamp_size=51,
+    )
+    with pytest.raises(RegionBorderError, match="margin"):
+        emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, rng=5, progress_bar=False)
+
+
+def test_emulate_products_executor_invariance_and_validation(
+    make_nested_frame: Callable[..., NestedFrame],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All safe executors yield bit-identical outputs (incl. object_id/order); unsafe ones raise."""
+    monkeypatch.setattr(emulate_mod, "_DEFAULT_EMULATOR_FACTORIES", {})
+    survey = _make_survey_at("lsst", ra0=180.0, dec0=0.0, n_visits=2)
+    nf = _build_multi_cluster_frame(make_nested_frame)
+
+    emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=5, max_order=4),
+            _PosKeyedBlendDetect(dec_shift_arcsec=1.5),
+            _StubAssociate(),
+            ObjectUpdateStage(),
+            _StubForcedSelect(),
+            _PosKeyedForced(),
+        ],
+        stamp_size=51,
+    )
+
+    ref = emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, rng=2026, progress_bar=False)[
+        "lsst"
+    ]
+    assert len(ref) == 28
+    assert list(ref["object_id"]) == sorted(ref["object_id"].tolist())
+
+    # 1. num_jobs=1 (serial)
+    out_j1 = emulate_products(
+        {"SNIa": nf}, survey, emulators={"lsst": emu}, rng=2026, num_jobs=1, progress_bar=False
+    )["lsst"]
+    _assert_nested_catalogs_equal(ref, out_j1)
+
+    # 2. num_jobs=2 (auto JoblibExecutor with loky backend)
+    out_j2 = emulate_products(
+        {"SNIa": nf}, survey, emulators={"lsst": emu}, rng=2026, num_jobs=2, progress_bar=False
+    )["lsst"]
+    _assert_nested_catalogs_equal(ref, out_j2)
+
+    # 3. ProcessPoolExecutor with spawn context
+    with ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn")) as pool:
+        out_proc = emulate_products(
+            {"SNIa": nf}, survey, emulators={"lsst": emu}, rng=2026, executor=pool, progress_bar=False
+        )["lsst"]
+    _assert_nested_catalogs_equal(ref, out_proc)
+
+    # 4. Custom direct-return .map() executor
+    direct_exec = _DirectMapExecutor()
+    out_direct = emulate_products(
+        {"SNIa": nf}, survey, emulators={"lsst": emu}, rng=2026, executor=direct_exec, progress_bar=False
+    )["lsst"]
+    assert direct_exec.calls == 1
+    _assert_nested_catalogs_equal(ref, out_direct)
+
+    # 5. Review Focus #5: unordered executor still produces strictly ascending object_id
+    out_unord = emulate_products(
+        {"SNIa": nf},
+        survey,
+        emulators={"lsst": emu},
+        rng=2026,
+        executor=_UnorderedMapExecutor(),
+        progress_bar=False,
+    )["lsst"]
+    _assert_nested_catalogs_equal(ref, out_unord)
+
+    # 6. Review Focus #5: Future-returning Dask-like executor receives pure=False
+    dask_exec = _DaskLikeFutureExecutor()
+    out_dask = emulate_products(
+        {"SNIa": nf}, survey, emulators={"lsst": emu}, rng=2026, executor=dask_exec, progress_bar=False
+    )["lsst"]
+    assert dask_exec.pure_values == [False]
+    _assert_nested_catalogs_equal(ref, out_dask)
+
+    # 7. Validation errors
+    with pytest.raises(ValueError, match="not both"):
+        emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, executor=direct_exec, num_jobs=2)
+    with pytest.raises(TypeError, match="map"):
+        emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, executor=object())
+    with ThreadPoolExecutor(max_workers=2) as tpool:
+        with pytest.raises(ValueError):
+            emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, executor=tpool)
+    if "fork" in multiprocessing.get_all_start_methods():
+        with ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("fork")) as fpool:
+            with pytest.raises(ValueError):
+                emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, executor=fpool)
+    with joblib.Parallel(n_jobs=2, backend="threading") as t_par:
+        with pytest.raises(ValueError, match="threading"):
+            emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, executor=JoblibExecutor(t_par))
+    for bad_val in (0, -2):
+        with pytest.raises(ValueError, match="num_jobs"):
+            emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, num_jobs=bad_val)
+    for bad_type in (True, 1.5):
+        with pytest.raises(TypeError, match="num_jobs"):
+            emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, num_jobs=bad_type)  # type: ignore[arg-type]
+
+
+def test_emulate_products_scene_order_invariance(
+    make_nested_frame: Callable[..., NestedFrame],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Outputs are bit-identical under both shuffled input rows and permuted per-region scene order."""
+    monkeypatch.setattr(emulate_mod, "_DEFAULT_EMULATOR_FACTORIES", {})
+    survey = _make_survey_at("lsst", ra0=180.0, dec0=0.0, n_visits=2)
+    nf = _build_multi_cluster_frame(make_nested_frame)
+
+    emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=100_000),
+            _PosKeyedBlendDetect(dec_shift_arcsec=1.0),
+            _StubAssociate(),
+            ObjectUpdateStage(),
+            _StubForcedSelect(),
+            _PosKeyedForced(),
+        ],
+        stamp_size=51,
+    )
+
+    out_fwd = emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, rng=55, progress_bar=False)[
+        "lsst"
+    ]
+
+    # (a) Shuffled input rows.
+    shuffled_idx = np.random.default_rng(9).permutation(len(nf))
+    nf_shuf = nf.iloc[shuffled_idx].reset_index(drop=True)
+    out_shuf = emulate_products(
+        {"SNIa": nf_shuf}, survey, emulators={"lsst": emu}, rng=55, progress_bar=False
+    )["lsst"]
+    _assert_nested_catalogs_equal(out_fwd, out_shuf)
+
+    # (b) Explicitly permute (reverse) scene execution order inside _run_region_task.
+    orig_run_region = emulate_mod._run_region_task
+
+    def _run_reversed(task: Any) -> Any:
+        rev_task = emulate_mod._RegionTask(
+            region=task.region,
+            scene_entries=tuple(reversed(task.scene_entries)),
+            region_components=task.region_components,
+            emulator=task.emulator,
+            survey_info=task.survey_info,
+            master_seed=task.master_seed,
+            stage_dir=task.stage_dir,
+        )
+        return orig_run_region(rev_task)
+
+    monkeypatch.setattr(emulate_mod, "_run_region_task", _run_reversed)
+    out_rev = emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, rng=55, progress_bar=False)[
+        "lsst"
+    ]
+    _assert_nested_catalogs_equal(out_fwd, out_rev)
