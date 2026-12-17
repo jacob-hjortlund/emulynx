@@ -71,7 +71,15 @@ _MAX_LATTICE_COORD: float = 1e15
 
 
 def _build_lattice_stencil() -> tuple[NDArray[np.int64], NDArray[np.int64]]:
-    """Build canonically sorted (di, dj) offsets covering every point with r < 5*sigma."""
+    """Build canonically sorted lattice offsets covering every point with ``r < 5 * sigma``.
+
+    Returns
+    -------
+    di, dj : tuple of numpy.ndarray of int64
+        1D arrays of equal length (169 offsets for ``LATTICE_SPACING_SIGMA = 0.75``
+        and ``TAPER_OUTER_SIGMA = 5.0``) giving the integer lattice index offsets in
+        canonical lexicographical ``(di, dj)`` order.
+    """
     max_step = int(math.floor((TAPER_OUTER_SIGMA + 0.5 * LATTICE_SPACING_SIGMA) / LATTICE_SPACING_SIGMA))
     di_list: list[int] = []
     dj_list: list[int] = []
@@ -125,34 +133,65 @@ def _taper_weights_and_derivatives(
     NDArray[np.float64] | None,
     NDArray[np.float64] | None,
 ]:
-    """Evaluate C2-tapered Gaussian PSF weights and dimensionless derivatives on ``(dx/s, dy/s)``."""
+    """Evaluate C2-tapered Gaussian PSF weights and dimensionless derivatives.
+
+    Computes ``w(dx_tilde, dy_tilde) = exp(-r^2 / 2) * t(r)`` where ``t(r)`` is ``1``
+    for ``r <= 4``, a quintic C2 Hermite smootherstep on ``(4, 5)``, and ``0`` for
+    ``r >= 5``. All coordinates and outputs are dimensionless (in units of PSF
+    ``sigma``).
+
+    Parameters
+    ----------
+    dx_tilde, dy_tilde : numpy.ndarray of float64
+        Dimensionless offsets ``(x - x_i) / sigma`` and ``(y - y_j) / sigma``
+        [units of ``sigma``] with identical broadcastable shapes.
+    compute_derivatives : bool
+        If True, also compute first and second partial derivatives with respect to
+        ``dx_tilde`` and ``dy_tilde``.
+
+    Returns
+    -------
+    w : numpy.ndarray of float64
+        Tapered Gaussian kernel weights [dimensionless].
+    wx, wy : numpy.ndarray of float64 or None
+        First dimensionless partial derivatives ``dw/dx_tilde``, ``dw/dy_tilde``,
+        or ``None`` when ``compute_derivatives`` is False.
+    wxx, wyy, wxy : numpy.ndarray of float64 or None
+        Second dimensionless partial derivatives ``d^2w/dx_tilde^2``,
+        ``d^2w/dy_tilde^2``, ``d^2w/(dx_tilde dy_tilde)``, or ``None`` when
+        ``compute_derivatives`` is False.
+    """
     r2 = dx_tilde * dx_tilde + dy_tilde * dy_tilde
     r = np.sqrt(r2)
     in_taper = (r > TAPER_INNER_SIGMA) & (r < TAPER_OUTER_SIGMA)
+    has_taper = bool(np.any(in_taper))
 
     t = np.where(r <= TAPER_INNER_SIGMA, 1.0, 0.0)
     g = np.where(r < TAPER_OUTER_SIGMA, np.exp(-0.5 * r2), 0.0)
 
-    if bool(np.any(in_taper)):
-        s = r[in_taper] - TAPER_INNER_SIGMA
-        s2 = s * s
-        s3 = s2 * s
-        t[in_taper] = 1.0 - 10.0 * s3 + 15.0 * s3 * s - 6.0 * s3 * s2
-
-    w = g * t
     if not compute_derivatives:
-        return w, None, None, None, None, None
+        if has_taper:
+            s = r[in_taper] - TAPER_INNER_SIGMA
+            s2 = s * s
+            s3 = s2 * s
+            t[in_taper] = 1.0 - 10.0 * s3 + 15.0 * s3 * s - 6.0 * s3 * s2
+        return g * t, None, None, None, None, None
 
     tp = np.zeros_like(r)
     tpp = np.zeros_like(r)
     inv_r = np.zeros_like(r)
-    if bool(np.any(in_taper)):
-        s = r[in_taper] - TAPER_INNER_SIGMA
+    if has_taper:
+        r_taper = r[in_taper]
+        s = r_taper - TAPER_INNER_SIGMA
+        s2 = s * s
+        s3 = s2 * s
         one_minus_s = 1.0 - s
-        tp[in_taper] = -30.0 * (s * s) * (one_minus_s * one_minus_s)
+        t[in_taper] = 1.0 - 10.0 * s3 + 15.0 * s3 * s - 6.0 * s3 * s2
+        tp[in_taper] = -30.0 * s2 * (one_minus_s * one_minus_s)
         tpp[in_taper] = -60.0 * s * one_minus_s * (1.0 - 2.0 * s)
-        inv_r[in_taper] = 1.0 / r[in_taper]
+        inv_r[in_taper] = 1.0 / r_taper
 
+    w = g * t
     inv_r2 = inv_r * inv_r
     coeff_a = g * (-t + tp * inv_r)
     coeff_b = g * (t + (-2.0 * r * tp + tpp - tp * inv_r) * inv_r2)
@@ -181,6 +220,13 @@ def seed_from_rng(
     -------
     int
         Non-negative Python integer master seed.
+
+    Raises
+    ------
+    TypeError
+        If ``rng`` is a boolean or an unsupported type.
+    ValueError
+        If ``rng`` is a negative integer.
     """
     if rng is None:
         return int(np.random.default_rng().integers(0, 1 << 64, dtype=np.uint64))
@@ -198,7 +244,27 @@ def seed_from_rng(
 
 @functools.lru_cache(maxsize=1024)
 def _header_hash(seed: int, survey_name: str, draw_name: str, n_coords: int) -> np.uint64:
-    """Hash scalar stream metadata into a domain-separated 64-bit unsigned starting state."""
+    """Hash scalar stream metadata into a domain-separated 64-bit unsigned starting state.
+
+    Uses length-prefixed UTF-8 BLAKE2b (8-byte little-endian digest) so distinct
+    ``(seed, survey_name, draw_name, n_coords)`` tuples cannot collide by concatenation.
+
+    Parameters
+    ----------
+    seed : int
+        Non-negative integer master seed.
+    survey_name : str
+        Survey identifier mixed into the stream key.
+    draw_name : str
+        Draw stream identifier mixed into the stream key.
+    n_coords : int
+        Total number of integer coordinate arguments including ``obs_idx``.
+
+    Returns
+    -------
+    numpy.uint64
+        Domain-separated initial 64-bit hash state.
+    """
     hasher = hashlib.blake2b(digest_size=8)
     for part in ("emulynx-keyed-sampler", str(seed), survey_name, draw_name, str(n_coords)):
         encoded = part.encode("utf-8")
@@ -208,7 +274,18 @@ def _header_hash(seed: int, survey_name: str, draw_name: str, n_coords: int) -> 
 
 
 def _mix64_inplace(z: NDArray[np.uint64]) -> NDArray[np.uint64]:
-    """Apply Stafford Mix13 (SplitMix64 finalizer) in place to a uint64 array."""
+    """Apply Stafford Mix13 (SplitMix64 finalizer) in place to a ``uint64`` array.
+
+    Parameters
+    ----------
+    z : numpy.ndarray of uint64
+        Mutable array of 64-bit unsigned states updated in place.
+
+    Returns
+    -------
+    numpy.ndarray of uint64
+        The mutated input array ``z`` after applying the bijective Mix13 finalizer.
+    """
     z ^= z >> np.uint64(30)
     z *= _MIX_MUL1
     z ^= z >> np.uint64(27)
@@ -218,25 +295,83 @@ def _mix64_inplace(z: NDArray[np.uint64]) -> NDArray[np.uint64]:
 
 
 def _mix64_scalar(z: np.uint64) -> np.uint64:
-    """Apply Stafford Mix13 to a scalar uint64 value."""
+    """Apply Stafford Mix13 (SplitMix64 finalizer) to a scalar ``uint64`` value.
+
+    Parameters
+    ----------
+    z : numpy.uint64
+        Input 64-bit unsigned integer state.
+
+    Returns
+    -------
+    numpy.uint64
+        Mixed 64-bit unsigned integer state.
+    """
     z = np.uint64(z ^ (z >> np.uint64(30))) * _MIX_MUL1
     z = np.uint64(z ^ (z >> np.uint64(27))) * _MIX_MUL2
     return np.uint64(z ^ (z >> np.uint64(31)))
 
 
 def _u64_to_uniform(h: NDArray[np.uint64]) -> NDArray[np.float64]:
-    """Map uint64 hashes uniformly into float64 ``[0.0, 1.0)`` using top 53 bits."""
+    """Map ``uint64`` hashes uniformly into ``float64`` ``[0.0, 1.0)`` using top 53 bits.
+
+    Parameters
+    ----------
+    h : numpy.ndarray of uint64
+        Array (including 0D arrays) of 64-bit unsigned hash values.
+
+    Returns
+    -------
+    numpy.ndarray of float64
+        Uniform draws in ``[0.0, 1.0)`` with the same shape as ``h``.
+    """
     return np.asarray((h >> np.uint64(11)).astype(np.float64) * _INV_2_53, dtype=np.float64)
 
 
 def _u64_to_normal(h: NDArray[np.uint64]) -> NDArray[np.float64]:
-    """Map uint64 hashes to finite symmetric standard normals using exact top 52 bits."""
+    """Map ``uint64`` hashes to finite symmetric standard normals using exact top 52 bits.
+
+    Uses ``u = ((h >> 12) + 0.5) * 2^-52`` followed by ``scipy.special.ndtri(u)`` so
+    extreme endpoints are finite and exact opposites (``+-8.209536151601387``).
+
+    Parameters
+    ----------
+    h : numpy.ndarray of uint64
+        Array (including 0D arrays) of 64-bit unsigned hash values.
+
+    Returns
+    -------
+    numpy.ndarray of float64
+        Standard normal draws ``N(0, 1)`` with the same shape as ``h``.
+    """
     u = ((h >> np.uint64(12)).astype(np.float64) + 0.5) * _INV_2_52
     return np.asarray(ndtri(u), dtype=np.float64)
 
 
 def _as_int64_array(value: ArrayLike, *, name: str) -> NDArray[np.int64]:
-    """Validate and convert an integer scalar or array-like into a contiguous int64 array."""
+    """Validate and convert an integer scalar or array-like into a C-contiguous ``int64`` array.
+
+    Parameters
+    ----------
+    value : array-like of int
+        Integer scalar, sequence, or NumPy array (any endianness) whose elements lie in
+        ``[-2**63, 2**63 - 1]``.
+    name : str
+        Argument name included in validation error messages.
+
+    Returns
+    -------
+    numpy.ndarray of int64
+        Native-endian, C-contiguous signed 64-bit integer array preserving input shape
+        (0D for scalar inputs).
+
+    Raises
+    ------
+    TypeError
+        If ``value`` is a boolean or contains non-integer elements.
+    OverflowError
+        If any integer value falls outside the signed 64-bit range ``[-2**63, 2**63 - 1]``.
+    """
     if isinstance(value, bool | np.bool_):
         raise TypeError(f"{name} must be integer-valued, not bool.")
     if isinstance(value, int):
@@ -271,7 +406,22 @@ def _as_int64_array(value: ArrayLike, *, name: str) -> NDArray[np.int64]:
 
 
 def _validate_draw_name(draw_name: str, *, require_reserved: bool) -> None:
-    """Validate public or package-internal draw names against reserved prefixes."""
+    """Validate public or package-internal draw names against reserved prefixes.
+
+    Parameters
+    ----------
+    draw_name : str
+        Non-empty draw identifier string.
+    require_reserved : bool
+        If True, require ``draw_name`` to begin with one of
+        ``RESERVED_DRAW_NAME_PREFIXES`` (internal package draws). If False, reject
+        reserved prefixes (public user stage draws).
+
+    Raises
+    ------
+    ValueError
+        If ``draw_name`` is empty/whitespace, non-string, or violates the prefix policy.
+    """
     if not isinstance(draw_name, str) or not draw_name.strip():
         raise ValueError("draw_name must be a non-empty, non-whitespace string.")
     is_reserved = draw_name.startswith(RESERVED_DRAW_NAME_PREFIXES)
@@ -301,6 +451,17 @@ def compute_psf_sigma(obstable: ObsTable, obs_idx: ArrayLike) -> NDArray[np.floa
     -------
     numpy.ndarray of float64
         Gaussian PSF widths ``sigma`` in arcseconds (same length as ``obs_idx``).
+
+    Raises
+    ------
+    TypeError
+        If ``obs_idx`` contains booleans or non-integer values.
+    OverflowError
+        If ``obs_idx`` contains integers outside signed ``int64`` range.
+    ValueError
+        If ``obs_idx`` is not 1D or out of bounds ``[0, len(obstable))``, if ``obstable``
+        lacks both ``('psf_footprint', 'pixel_scale')`` and ``'seeing'``, or if any
+        retrieved PSF width metadata is non-finite or non-positive.
     """
     idx = _as_int64_array(obs_idx, name="obs_idx")
     if idx.ndim != 1:
@@ -350,6 +511,12 @@ def check_psf_sigma_compatibility(obstable: ObsTable) -> None:
     ----------
     obstable : ObsTable
         Survey observation table to validate.
+
+    Raises
+    ------
+    ValueError
+        If ``obstable`` lacks required PSF metadata columns or contains non-finite
+        or non-positive values in any visit.
     """
     all_idx = np.arange(len(obstable), dtype=np.int64)
     compute_psf_sigma(obstable, all_idx)
@@ -373,7 +540,15 @@ def sky_to_tangent(
     Returns
     -------
     x_arcsec, y_arcsec : tuple of numpy.ndarray of float64
-        Tangent-plane offsets in arcseconds with ``+x`` East (+RA) and ``+y`` North (+Dec).
+        Tangent-plane offsets in arcseconds with ``+x`` East (+RA) and ``+y`` North (+Dec),
+        matching the NumPy broadcast shape of all inputs.
+
+    Raises
+    ------
+    ValueError
+        If any coordinate is non-finite, any declination falls outside ``[-90, 90]`` deg,
+        or any target lies at or beyond 90 degrees from the tangent pointing
+        (``cos(c) <= 1e-12``).
     """
     ra, dec, ra0, dec0 = np.broadcast_arrays(
         np.asarray(ra_deg, dtype=np.float64),
@@ -437,7 +612,14 @@ def tangent_to_sky(
     Returns
     -------
     ra_deg, dec_deg : tuple of numpy.ndarray of float64
-        Sky coordinates in degrees with ``ra_deg in [0.0, 360.0)`` and ``dec_deg in [-90.0, 90.0]``.
+        Sky coordinates in degrees with ``ra_deg in [0.0, 360.0)`` and
+        ``dec_deg in [-90.0, 90.0]``, matching the NumPy broadcast shape of all inputs.
+
+    Raises
+    ------
+    ValueError
+        If any input coordinate is non-finite or ``dec0_deg`` falls outside
+        ``[-90, 90]`` deg.
     """
     x, y, ra0, dec0 = np.broadcast_arrays(
         np.asarray(x_arcsec, dtype=np.float64),
@@ -494,6 +676,16 @@ def assign_draw_slots(
     numpy.ndarray of int64
         Slot index per candidate (``0`` for non-colliding cells; ``0, 1, ...`` ordered
         by ascending ``(x, y)`` within each colliding cell, invariant to input order).
+
+    Raises
+    ------
+    TypeError
+        If ``cell_i`` or ``cell_j`` contains booleans or non-integer values.
+    OverflowError
+        If ``cell_i`` or ``cell_j`` contains integers outside signed ``int64`` range.
+    ValueError
+        If inputs are not all 1D with matching lengths, if ``x`` or ``y`` contains
+        non-finite values, or if duplicate ``(cell_i, cell_j, x, y)`` tuples exist.
     """
     ci = _as_int64_array(cell_i, name="cell_i")
     cj = _as_int64_array(cell_j, name="cell_j")
@@ -548,6 +740,13 @@ class KeyedSampler:
     obstable : ObsTable, optional
         Survey ``ObsTable`` providing visit pointings (``ra``, ``dec``) and PSF widths.
         Required for geometry and noise-field methods; optional for raw keyed draws.
+
+    Raises
+    ------
+    TypeError
+        If ``seed`` is a boolean or non-integer.
+    ValueError
+        If ``seed`` is negative or ``survey_name`` is empty/whitespace.
     """
 
     def __init__(
@@ -574,32 +773,108 @@ class KeyedSampler:
         survey_name: str,
         obstable: ObsTable | None = None,
     ) -> KeyedSampler:
-        """Construct a ``KeyedSampler`` by normalizing ``rng`` via :func:`seed_from_rng`."""
+        """Construct a ``KeyedSampler`` by normalizing ``rng`` via :func:`seed_from_rng`.
+
+        Parameters
+        ----------
+        rng : int, numpy.integer, numpy.random.Generator, or None
+            Master seed source normalized with :func:`seed_from_rng`.
+        survey_name : str
+            Non-empty survey name mixed into all draw keys.
+        obstable : ObsTable, optional
+            Survey ``ObsTable`` providing visit pointings and PSF widths.
+
+        Returns
+        -------
+        KeyedSampler
+            New stateless sampler bound to the normalized seed and survey metadata.
+
+        Raises
+        ------
+        TypeError
+            If ``rng`` is a boolean or unsupported type.
+        ValueError
+            If ``rng`` is a negative integer or ``survey_name`` is empty/whitespace.
+        """
         return cls(seed=seed_from_rng(rng), survey_name=survey_name, obstable=obstable)
 
     @property
     def seed(self) -> int:
-        """Return the immutable non-negative integer master seed."""
+        """Return the immutable non-negative integer master seed.
+
+        Returns
+        -------
+        int
+            Non-negative master seed mixed into all keyed draws.
+        """
         return self._seed
 
     @property
     def survey_name(self) -> str:
-        """Return the survey name mixed into all keys."""
+        """Return the survey name mixed into all draw keys.
+
+        Returns
+        -------
+        str
+            Non-empty survey identifier string.
+        """
         return self._survey_name
 
     @property
     def obstable(self) -> ObsTable | None:
-        """Return the attached survey ``ObsTable``, if any."""
+        """Return the attached survey ``ObsTable``, if any.
+
+        Returns
+        -------
+        ObsTable or None
+            Attached observation table, or ``None`` if constructed without one.
+        """
         return self._obstable
 
     def _require_obstable(self) -> ObsTable:
-        """Return the attached ObsTable or raise ValueError if None."""
+        """Return the attached ``ObsTable`` or raise if none was provided.
+
+        Returns
+        -------
+        ObsTable
+            Attached survey observation table.
+
+        Raises
+        ------
+        ValueError
+            If this sampler was initialized with ``obstable=None``.
+        """
         if self._obstable is None:
             raise ValueError("KeyedSampler requires an ObsTable for geometry and noise-field operations.")
         return self._obstable
 
     def _hash_coords(self, draw_name: str, obs_idx: ArrayLike, *coords: ArrayLike) -> NDArray[np.uint64]:
-        """Compute vectorized uint64 hashes for ``(obs_idx, *coords)``."""
+        """Compute vectorized ``uint64`` hashes for ``(obs_idx, *coords)``.
+
+        Parameters
+        ----------
+        draw_name : str
+            Validated draw stream identifier mixed into the header hash.
+        obs_idx : array-like of int
+            Non-negative visit indices broadcast with ``coords``.
+        *coords : array-like of int
+            Zero or more signed 64-bit integer coordinate arrays broadcast with ``obs_idx``.
+
+        Returns
+        -------
+        numpy.ndarray of uint64
+            Deterministic 64-bit unsigned hashes with the NumPy broadcast shape
+            (0D ``np.ndarray`` when all inputs are scalar).
+
+        Raises
+        ------
+        TypeError
+            If ``obs_idx`` or any coordinate contains booleans or non-integers.
+        OverflowError
+            If ``obs_idx`` or any coordinate contains integers outside signed ``int64`` range.
+        ValueError
+            If any ``obs_idx`` value is negative or inputs cannot be broadcast together.
+        """
         obs_arr = _as_int64_array(obs_idx, name="obs_idx")
         if obs_arr.size > 0 and int(np.min(obs_arr)) < 0:
             raise ValueError("obs_idx values must be non-negative.")
@@ -635,46 +910,214 @@ class KeyedSampler:
         Parameters
         ----------
         draw_name : str
-            Non-empty draw identifier not starting with a reserved prefix.
+            Non-empty draw identifier not starting with a reserved prefix in
+            ``RESERVED_DRAW_NAME_PREFIXES``.
         obs_idx : array-like of int
-            Non-negative visit indices.
+            Non-negative visit indices broadcast with ``coords``.
         *coords : array-like of int
-            Arbitrary signed integer coordinates broadcast with ``obs_idx``.
+            Arbitrary signed ``int64`` coordinates broadcast with ``obs_idx``.
 
         Returns
         -------
         numpy.ndarray of uint64
-            Deterministic 64-bit unsigned integer seeds with the broadcast shape.
+            Deterministic 64-bit unsigned integer seeds with the NumPy broadcast shape
+            (0D ``np.ndarray`` when all inputs are scalar).
+
+        Raises
+        ------
+        ValueError
+            If ``draw_name`` is empty/whitespace or uses a reserved prefix, if any
+            ``obs_idx`` is negative, or if coordinate shapes cannot broadcast.
+        TypeError
+            If ``obs_idx`` or any coordinate contains booleans or non-integer values.
+        OverflowError
+            If any integer coordinate lies outside signed ``int64`` range.
         """
         _validate_draw_name(draw_name, require_reserved=False)
         return self._hash_coords(draw_name, obs_idx, *coords)
 
     def uniform(self, draw_name: str, obs_idx: ArrayLike, *coords: ArrayLike) -> NDArray[np.float64]:
-        """Draw deterministic vectorized ``Uniform[0, 1)`` floats for public user stages."""
+        """Draw deterministic vectorized ``Uniform[0, 1)`` floats for public user stages.
+
+        Uses the top 53 bits of :meth:`seeds` mapped to ``[0.0, 1.0)`` with exact
+        ``2^-53`` spacing.
+
+        Parameters
+        ----------
+        draw_name : str
+            Non-empty draw identifier not starting with a reserved prefix in
+            ``RESERVED_DRAW_NAME_PREFIXES``.
+        obs_idx : array-like of int
+            Non-negative visit indices broadcast with ``coords``.
+        *coords : array-like of int
+            Arbitrary signed ``int64`` coordinates broadcast with ``obs_idx``.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            Uniform random draws in ``[0.0, 1.0)`` with the NumPy broadcast shape
+            (0D ``np.ndarray`` when all inputs are scalar).
+
+        Raises
+        ------
+        ValueError
+            If ``draw_name`` is invalid or reserved, if any ``obs_idx`` is negative,
+            or if coordinate shapes cannot broadcast.
+        TypeError
+            If ``obs_idx`` or any coordinate contains booleans or non-integer values.
+        OverflowError
+            If any integer coordinate lies outside signed ``int64`` range.
+        """
         return _u64_to_uniform(self.seeds(draw_name, obs_idx, *coords))
 
     def normal(self, draw_name: str, obs_idx: ArrayLike, *coords: ArrayLike) -> NDArray[np.float64]:
-        """Draw deterministic vectorized ``Normal(0, 1)`` floats for public user stages."""
+        """Draw deterministic vectorized ``Normal(0, 1)`` floats for public user stages.
+
+        Maps the top 52 bits of :meth:`seeds` via ``ndtri((k + 0.5) * 2^-52)`` for
+        exact symmetry and guaranteed finite values.
+
+        Parameters
+        ----------
+        draw_name : str
+            Non-empty draw identifier not starting with a reserved prefix in
+            ``RESERVED_DRAW_NAME_PREFIXES``.
+        obs_idx : array-like of int
+            Non-negative visit indices broadcast with ``coords``.
+        *coords : array-like of int
+            Arbitrary signed ``int64`` coordinates broadcast with ``obs_idx``.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            Standard normal draws ``N(0, 1)`` with the NumPy broadcast shape
+            (0D ``np.ndarray`` when all inputs are scalar).
+
+        Raises
+        ------
+        ValueError
+            If ``draw_name`` is invalid or reserved, if any ``obs_idx`` is negative,
+            or if coordinate shapes cannot broadcast.
+        TypeError
+            If ``obs_idx`` or any coordinate contains booleans or non-integer values.
+        OverflowError
+            If any integer coordinate lies outside signed ``int64`` range.
+        """
         return _u64_to_normal(self.seeds(draw_name, obs_idx, *coords))
 
     def _seeds(self, draw_name: str, obs_idx: ArrayLike, *coords: ArrayLike) -> NDArray[np.uint64]:
-        """Package-internal ``seeds`` helper requiring a reserved ``draw_name`` prefix."""
+        """Draw deterministic ``uint64`` seeds for package-internal reserved streams.
+
+        Parameters
+        ----------
+        draw_name : str
+            Non-empty draw identifier starting with a prefix in
+            ``RESERVED_DRAW_NAME_PREFIXES``.
+        obs_idx : array-like of int
+            Non-negative visit indices broadcast with ``coords``.
+        *coords : array-like of int
+            Arbitrary signed ``int64`` coordinates broadcast with ``obs_idx``.
+
+        Returns
+        -------
+        numpy.ndarray of uint64
+            Deterministic 64-bit unsigned integer seeds with the NumPy broadcast shape.
+
+        Raises
+        ------
+        ValueError
+            If ``draw_name`` does not use a reserved prefix, if any ``obs_idx`` is
+            negative, or if coordinate shapes cannot broadcast.
+        TypeError
+            If ``obs_idx`` or any coordinate contains booleans or non-integer values.
+        OverflowError
+            If any integer coordinate lies outside signed ``int64`` range.
+        """
         _validate_draw_name(draw_name, require_reserved=True)
         return self._hash_coords(draw_name, obs_idx, *coords)
 
     def _uniform(self, draw_name: str, obs_idx: ArrayLike, *coords: ArrayLike) -> NDArray[np.float64]:
-        """Package-internal ``uniform`` helper requiring a reserved ``draw_name`` prefix."""
+        """Draw deterministic ``Uniform[0, 1)`` floats for package-internal reserved streams.
+
+        Parameters
+        ----------
+        draw_name : str
+            Non-empty draw identifier starting with a prefix in
+            ``RESERVED_DRAW_NAME_PREFIXES``.
+        obs_idx : array-like of int
+            Non-negative visit indices broadcast with ``coords``.
+        *coords : array-like of int
+            Arbitrary signed ``int64`` coordinates broadcast with ``obs_idx``.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            Uniform draws in ``[0.0, 1.0)`` with the NumPy broadcast shape.
+
+        Raises
+        ------
+        ValueError
+            If ``draw_name`` does not use a reserved prefix, if any ``obs_idx`` is
+            negative, or if coordinate shapes cannot broadcast.
+        TypeError
+            If ``obs_idx`` or any coordinate contains booleans or non-integer values.
+        OverflowError
+            If any integer coordinate lies outside signed ``int64`` range.
+        """
         return _u64_to_uniform(self._seeds(draw_name, obs_idx, *coords))
 
     def _normal(self, draw_name: str, obs_idx: ArrayLike, *coords: ArrayLike) -> NDArray[np.float64]:
-        """Package-internal ``normal`` helper requiring a reserved ``draw_name`` prefix."""
+        """Draw deterministic ``Normal(0, 1)`` floats for package-internal reserved streams.
+
+        Parameters
+        ----------
+        draw_name : str
+            Non-empty draw identifier starting with a prefix in
+            ``RESERVED_DRAW_NAME_PREFIXES``.
+        obs_idx : array-like of int
+            Non-negative visit indices broadcast with ``coords``.
+        *coords : array-like of int
+            Arbitrary signed ``int64`` coordinates broadcast with ``obs_idx``.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            Standard normal draws ``N(0, 1)`` with the NumPy broadcast shape.
+
+        Raises
+        ------
+        ValueError
+            If ``draw_name`` does not use a reserved prefix, if any ``obs_idx`` is
+            negative, or if coordinate shapes cannot broadcast.
+        TypeError
+            If ``obs_idx`` or any coordinate contains booleans or non-integer values.
+        OverflowError
+            If any integer coordinate lies outside signed ``int64`` range.
+        """
         return _u64_to_normal(self._seeds(draw_name, obs_idx, *coords))
 
     def _lookup_visit_pointings(
         self,
         obs_idx_arr: NDArray[np.int64],
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Look up visit pointing ``(ra0, dec0)`` [deg] for an int64 ``obs_idx`` array."""
+        """Look up visit pointing ``(ra0, dec0)`` [deg] for an ``int64`` ``obs_idx`` array.
+
+        Parameters
+        ----------
+        obs_idx_arr : numpy.ndarray of int64
+            Visit row indices into the attached ``ObsTable``.
+
+        Returns
+        -------
+        ra0, dec0 : tuple of numpy.ndarray of float64
+            Visit pointing right ascension and declination in degrees matching
+            ``obs_idx_arr.shape``.
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached or any index lies outside
+            ``[0, len(obstable))``.
+        """
         obstable = self._require_obstable()
         n_obs = len(obstable)
         flat = obs_idx_arr.ravel()
@@ -702,7 +1145,25 @@ class KeyedSampler:
         return ra0, dec0
 
     def _lookup_visit_sigma(self, obs_idx_arr: NDArray[np.int64]) -> NDArray[np.float64]:
-        """Look up Gaussian PSF width ``sigma`` [arcsec] for an int64 ``obs_idx`` array."""
+        """Look up Gaussian PSF width ``sigma`` [arcsec] for an ``int64`` ``obs_idx`` array.
+
+        Parameters
+        ----------
+        obs_idx_arr : numpy.ndarray of int64
+            Visit row indices into the attached ``ObsTable``.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            Gaussian PSF standard deviation ``sigma`` in arcseconds matching
+            ``obs_idx_arr.shape``.
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached, any index is out of bounds, or PSF width
+            metadata is missing/invalid.
+        """
         obstable = self._require_obstable()
         flat = obs_idx_arr.ravel()
         if flat.size == 0:
@@ -719,7 +1180,33 @@ class KeyedSampler:
         dec: ArrayLike,
         obs_idx: ArrayLike,
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Project sky ``(ra, dec)`` [deg] onto the tangent plane of visit ``obs_idx``."""
+        """Project sky coordinates onto the gnomonic (TAN) tangent plane of visit ``obs_idx``.
+
+        Parameters
+        ----------
+        ra, dec : array-like of float
+            Target sky right ascension and declination in degrees
+            (``dec`` in ``[-90, 90]``), broadcast with ``obs_idx``.
+        obs_idx : array-like of int
+            Visit indices into the attached ``ObsTable``, broadcast with ``(ra, dec)``.
+
+        Returns
+        -------
+        x, y : tuple of numpy.ndarray of float64
+            Tangent-plane offsets in arcseconds (``+x`` East, ``+y`` North) with the
+            NumPy broadcast shape (0D ``np.ndarray`` for scalar inputs).
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached, any ``obs_idx`` is out of bounds, any
+            coordinate is non-finite or out of range, or a target lies at or beyond
+            90 degrees from the visit pointing.
+        TypeError
+            If ``obs_idx`` contains booleans or non-integer values.
+        OverflowError
+            If ``obs_idx`` contains integers outside signed ``int64`` range.
+        """
         obs_arr = _as_int64_array(obs_idx, name="obs_idx")
         ra_arr, dec_arr, obs_b = np.broadcast_arrays(
             np.asarray(ra, dtype=np.float64),
@@ -735,7 +1222,33 @@ class KeyedSampler:
         y: ArrayLike,
         obs_idx: ArrayLike,
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Invert tangent-plane ``(x, y)`` [arcsec] in visit ``obs_idx`` back to ``(ra, dec)`` [deg]."""
+        """Invert tangent-plane offsets in visit ``obs_idx`` back to sky coordinates.
+
+        Parameters
+        ----------
+        x, y : array-like of float
+            Tangent-plane offsets in arcseconds (``+x`` East, ``+y`` North),
+            broadcast with ``obs_idx``.
+        obs_idx : array-like of int
+            Visit indices into the attached ``ObsTable``, broadcast with ``(x, y)``.
+
+        Returns
+        -------
+        ra, dec : tuple of numpy.ndarray of float64
+            Sky right ascension in ``[0.0, 360.0)`` deg and declination in
+            ``[-90.0, 90.0]`` deg with the NumPy broadcast shape (0D ``np.ndarray``
+            for scalar inputs).
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached, any ``obs_idx`` is out of bounds, or any
+            coordinate is non-finite.
+        TypeError
+            If ``obs_idx`` contains booleans or non-integer values.
+        OverflowError
+            If ``obs_idx`` contains integers outside signed ``int64`` range.
+        """
         obs_arr = _as_int64_array(obs_idx, name="obs_idx")
         x_arr, y_arr, obs_b = np.broadcast_arrays(
             np.asarray(x, dtype=np.float64),
@@ -752,7 +1265,29 @@ class KeyedSampler:
         *,
         offset: float,
     ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
-        """Convert dimensionless lattice coordinates to int64 indices, guarding against overflow."""
+        """Convert dimensionless lattice coordinates to ``int64`` indices safely.
+
+        Parameters
+        ----------
+        u_x, u_y : numpy.ndarray of float64
+            Dimensionless lattice coordinates ``x / delta`` and ``y / delta``
+            [lattice cells].
+        offset : float
+            Additive offset applied before flooring (``0.0`` for cell floor,
+            ``0.5`` for nearest-lattice-point rounding).
+
+        Returns
+        -------
+        idx_i, idx_j : tuple of numpy.ndarray of int64
+            Integer lattice indices matching the input shape (0D ``np.ndarray``
+            for 0D inputs).
+
+        Raises
+        ------
+        ValueError
+            If ``|u_x|`` or ``|u_y|`` exceeds ``_MAX_LATTICE_COORD`` (preventing
+            ``int64`` overflow).
+        """
         if np.any((np.abs(u_x) > _MAX_LATTICE_COORD) | (np.abs(u_y) > _MAX_LATTICE_COORD)):
             raise ValueError(
                 "Lattice coordinates exceed safe int64 range; tangent offset is too large relative "
@@ -768,7 +1303,34 @@ class KeyedSampler:
         dec: ArrayLike,
         obs_idx: ArrayLike,
     ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
-        """Map sky ``(ra, dec)`` [deg] in visit ``obs_idx`` to ``0.75 * sigma`` lattice cell indices."""
+        """Map sky coordinates in visit ``obs_idx`` to ``0.75 * sigma`` lattice cell indices.
+
+        Parameters
+        ----------
+        ra, dec : array-like of float
+            Target sky right ascension and declination in degrees
+            (``dec`` in ``[-90, 90]``), broadcast with ``obs_idx``.
+        obs_idx : array-like of int
+            Visit indices into the attached ``ObsTable``, broadcast with ``(ra, dec)``.
+
+        Returns
+        -------
+        cell_i, cell_j : tuple of numpy.ndarray of int64
+            Signed integer lattice cell indices ``floor(x / (0.75 * sigma))`` and
+            ``floor(y / (0.75 * sigma))`` with the NumPy broadcast shape (0D
+            ``np.ndarray`` for scalar inputs).
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached, any ``obs_idx`` is out of bounds, PSF width
+            metadata is invalid, coordinates are invalid or beyond 90 deg from pointing,
+            or lattice coordinates exceed safe ``int64`` range.
+        TypeError
+            If ``obs_idx`` contains booleans or non-integer values.
+        OverflowError
+            If ``obs_idx`` contains integers outside signed ``int64`` range.
+        """
         obs_arr = _as_int64_array(obs_idx, name="obs_idx")
         ra_arr, dec_arr, obs_b = np.broadcast_arrays(
             np.asarray(ra, dtype=np.float64),
@@ -798,7 +1360,40 @@ class KeyedSampler:
         NDArray[np.float64] | None,
         NDArray[np.float64] | None,
     ]:
-        """Evaluate one bounded-memory chunk so intermediate stencil arrays free per iteration."""
+        """Evaluate one bounded-memory chunk of the tangent-plane noise field.
+
+        Isolating chunk evaluation in its own scope ensures intermediate ``(chunk, 169)``
+        stencil arrays are freed before the next chunk allocates.
+
+        Parameters
+        ----------
+        x_chunk, y_chunk : numpy.ndarray of float64
+            1D tangent-plane offsets in arcseconds for this chunk.
+        sig : numpy.ndarray of float64
+            1D Gaussian PSF widths ``sigma`` in arcseconds matching ``x_chunk``.
+        obs_chunk : numpy.ndarray of int64
+            1D visit indices matching ``x_chunk``.
+        compute_derivatives : bool
+            If True, compute analytical gradient and Hessian alongside field values.
+        inv_norm : float
+            Precomputed reciprocal normalization constant ``1.0 / _NOISE_FIELD_NORM``.
+
+        Returns
+        -------
+        val : numpy.ndarray of float64
+            1D noise field values [dimensionless].
+        dx, dy : numpy.ndarray of float64 or None
+            1D first spatial derivatives [arcsec^-1], or ``None`` when
+            ``compute_derivatives`` is False.
+        dxx, dyy, dxy : numpy.ndarray of float64 or None
+            1D second spatial derivatives [arcsec^-2], or ``None`` when
+            ``compute_derivatives`` is False.
+
+        Raises
+        ------
+        ValueError
+            If lattice coordinates exceed safe ``int64`` range.
+        """
         xt = x_chunk / sig
         yt = y_chunk / sig
         ic, jc = self._checked_lattice_indices(
@@ -853,7 +1448,40 @@ class KeyedSampler:
         NDArray[np.float64] | None,
         NDArray[np.float64] | None,
     ]:
-        """Evaluate tangent-plane noise field (and optional derivatives) in bounded memory chunks."""
+        """Evaluate tangent-plane noise field (and optional derivatives) in bounded memory chunks.
+
+        Parameters
+        ----------
+        x, y : array-like of float
+            Tangent-plane offsets in arcseconds (``+x`` East, ``+y`` North),
+            broadcast with ``obs_idx``.
+        obs_idx : array-like of int
+            Visit indices into the attached ``ObsTable``, broadcast with ``(x, y)``.
+        compute_derivatives : bool
+            If True, also compute analytical first and second tangent-plane derivatives.
+
+        Returns
+        -------
+        value : numpy.ndarray of float64
+            Noise field values [dimensionless] with the broadcast shape.
+        dx, dy : numpy.ndarray of float64 or None
+            First spatial derivatives [arcsec^-1], or ``None`` when
+            ``compute_derivatives`` is False.
+        dxx, dyy, dxy : numpy.ndarray of float64 or None
+            Second spatial derivatives [arcsec^-2], or ``None`` when
+            ``compute_derivatives`` is False.
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached, coordinates are non-finite, ``obs_idx`` is
+            out of bounds, PSF width metadata is invalid, or lattice coordinates exceed
+            safe ``int64`` range.
+        TypeError
+            If ``obs_idx`` contains booleans or non-integer values.
+        OverflowError
+            If ``obs_idx`` contains integers outside signed ``int64`` range.
+        """
         self._require_obstable()
         obs_arr = _as_int64_array(obs_idx, name="obs_idx")
         x_arr, y_arr, obs_b = np.broadcast_arrays(
@@ -953,7 +1581,33 @@ class KeyedSampler:
         y: ArrayLike,
         obs_idx: ArrayLike,
     ) -> NDArray[np.float64]:
-        """Evaluate the continuous visit noise field ``n(x, y)`` at tangent coordinates [arcsec]."""
+        """Evaluate the continuous visit noise field ``n(x, y)`` on the tangent plane.
+
+        Parameters
+        ----------
+        x, y : array-like of float
+            Tangent-plane offsets in arcseconds (``+x`` East, ``+y`` North),
+            broadcast with ``obs_idx``.
+        obs_idx : array-like of int
+            Visit indices into the attached ``ObsTable``, broadcast with ``(x, y)``.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            Unit-variance Gaussian noise field ``n(x, y)`` [dimensionless] with the
+            NumPy broadcast shape (0D ``np.ndarray`` for scalar inputs).
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached, ``x`` or ``y`` is non-finite, ``obs_idx`` is
+            out of bounds, PSF width metadata is invalid, or lattice coordinates exceed
+            safe ``int64`` range.
+        TypeError
+            If ``obs_idx`` contains booleans or non-integer values.
+        OverflowError
+            If ``obs_idx`` contains integers outside signed ``int64`` range.
+        """
         val, *_ = self._eval_noise_field_tangent(x, y, obs_idx, compute_derivatives=False)
         return val
 
@@ -963,7 +1617,35 @@ class KeyedSampler:
         y: ArrayLike,
         obs_idx: ArrayLike,
     ) -> NoiseFieldSample:
-        """Evaluate the noise field, gradient [arcsec^-1], and Hessian [arcsec^-2] on tangent plane."""
+        """Evaluate the noise field, gradient, and Hessian on the tangent plane.
+
+        Parameters
+        ----------
+        x, y : array-like of float
+            Tangent-plane offsets in arcseconds (``+x`` East, ``+y`` North),
+            broadcast with ``obs_idx``.
+        obs_idx : array-like of int
+            Visit indices into the attached ``ObsTable``, broadcast with ``(x, y)``.
+
+        Returns
+        -------
+        NoiseFieldSample
+            Container holding ``value`` [dimensionless], first tangent-plane derivatives
+            ``dx``, ``dy`` [arcsec^-1], and second tangent-plane derivatives ``dxx``,
+            ``dyy``, ``dxy`` [arcsec^-2], each with the NumPy broadcast shape (0D
+            ``np.ndarray`` for scalar inputs).
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached, ``x`` or ``y`` is non-finite, ``obs_idx`` is
+            out of bounds, PSF width metadata is invalid, or lattice coordinates exceed
+            safe ``int64`` range.
+        TypeError
+            If ``obs_idx`` contains booleans or non-integer values.
+        OverflowError
+            If ``obs_idx`` contains integers outside signed ``int64`` range.
+        """
         val, dx, dy, dxx, dyy, dxy = self._eval_noise_field_tangent(
             x,
             y,
@@ -979,7 +1661,37 @@ class KeyedSampler:
         dec: ArrayLike,
         obs_idx: ArrayLike,
     ) -> NDArray[np.float64]:
-        """Evaluate the continuous visit noise field ``n(ra, dec)`` at sky coordinates [deg]."""
+        """Evaluate the continuous visit noise field at sky coordinates ``(ra, dec)``.
+
+        Projects ``(ra, dec)`` onto each visit's gnomonic (TAN) tangent plane via
+        :meth:`sky_to_tangent` and delegates to :meth:`noise_field_tangent`.
+
+        Parameters
+        ----------
+        ra, dec : array-like of float
+            Target sky right ascension and declination in degrees
+            (``dec`` in ``[-90, 90]``), broadcast with ``obs_idx``.
+        obs_idx : array-like of int
+            Visit indices into the attached ``ObsTable``, broadcast with ``(ra, dec)``.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            Unit-variance Gaussian noise field [dimensionless] with the NumPy broadcast
+            shape (0D ``np.ndarray`` for scalar inputs).
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached, ``obs_idx`` is out of bounds, PSF width
+            metadata is invalid, coordinates are non-finite or out of range, targets lie
+            at or beyond 90 deg from pointing, or lattice coordinates exceed safe
+            ``int64`` range.
+        TypeError
+            If ``obs_idx`` contains booleans or non-integer values.
+        OverflowError
+            If ``obs_idx`` contains integers outside signed ``int64`` range.
+        """
         x, y = self.sky_to_tangent(ra, dec, obs_idx)
         return self.noise_field_tangent(x, y, obs_idx)
 
@@ -989,6 +1701,39 @@ class KeyedSampler:
         dec: ArrayLike,
         obs_idx: ArrayLike,
     ) -> NoiseFieldSample:
-        """Evaluate the noise field, gradient [arcsec^-1], and Hessian [arcsec^-2] at sky coords [deg]."""
+        """Evaluate the noise field, tangent-plane gradient, and Hessian at sky coordinates.
+
+        Input query coordinates are given on the sky in degrees, while the returned
+        derivatives are taken with respect to the visit's local tangent-plane axes
+        ``(x, y)`` in arcseconds (``+x`` East, ``+y`` North).
+
+        Parameters
+        ----------
+        ra, dec : array-like of float
+            Target sky right ascension and declination in degrees
+            (``dec`` in ``[-90, 90]``), broadcast with ``obs_idx``.
+        obs_idx : array-like of int
+            Visit indices into the attached ``ObsTable``, broadcast with ``(ra, dec)``.
+
+        Returns
+        -------
+        NoiseFieldSample
+            Container holding ``value`` [dimensionless], tangent-plane gradient ``dx``,
+            ``dy`` [arcsec^-1], and tangent-plane Hessian ``dxx``, ``dyy``, ``dxy``
+            [arcsec^-2], each with the NumPy broadcast shape (0D ``np.ndarray`` for
+            scalar inputs).
+
+        Raises
+        ------
+        ValueError
+            If no ``ObsTable`` is attached, ``obs_idx`` is out of bounds, PSF width
+            metadata is invalid, coordinates are non-finite or out of range, targets lie
+            at or beyond 90 deg from pointing, or lattice coordinates exceed safe
+            ``int64`` range.
+        TypeError
+            If ``obs_idx`` contains booleans or non-integer values.
+        OverflowError
+            If ``obs_idx`` contains integers outside signed ``int64`` range.
+        """
         x, y = self.sky_to_tangent(ra, dec, obs_idx)
         return self.noise_field_tangent_derivatives(x, y, obs_idx)

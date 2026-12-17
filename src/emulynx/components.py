@@ -66,6 +66,14 @@ class ClassRound:
         one ``ClassRound`` refer to the same physical system. Separate ``ClassRound``
         instances receive distinct ``round_idx`` values so restarting ``system_id``
         values never collide.
+
+    Raises
+    ------
+    TypeError
+        If ``parts`` is a single ``DataFrame``, is not a sequence, or contains any
+        non-``DataFrame`` entry.
+    ValueError
+        If ``parts`` is empty.
     """
 
     parts: tuple[pd.DataFrame, ...]
@@ -83,7 +91,14 @@ class ClassRound:
 
 
 def _empty_components_frame() -> pd.DataFrame:
-    """Return an empty components DataFrame with canonical schema and dtypes."""
+    """Return an empty components DataFrame with canonical schema and dtypes.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Zero-row DataFrame containing the canonical component columns with exact
+        ``int64``, ``StringDtype``, and ``float64`` dtypes.
+    """
     return pd.DataFrame(
         {
             "truth_id": pd.Series([], dtype=np.int64),
@@ -98,7 +113,14 @@ def _empty_components_frame() -> pd.DataFrame:
 
 
 def _empty_observations_frame() -> pd.DataFrame:
-    """Return an empty observations DataFrame with canonical schema and dtypes."""
+    """Return an empty observations DataFrame with canonical schema and dtypes.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Zero-row DataFrame containing the canonical observation columns with exact
+        ``int64``, ``StringDtype``, and ``float64`` dtypes.
+    """
     return pd.DataFrame(
         {
             "truth_id": pd.Series([], dtype=np.int64),
@@ -144,11 +166,20 @@ class ComponentTable:
     params: dict[str, pd.DataFrame]
 
     def __len__(self) -> int:
-        """Return the number of active components."""
+        """Return the number of active components.
+
+        Returns
+        -------
+        int
+            Number of rows in ``self.components``.
+        """
         return len(self.components)
 
     def select(self, truth_ids: Sequence[int] | NDArray[np.integer[Any]]) -> ComponentTable:
         """Return a sub-table containing only the requested ``truth_id`` values.
+
+        Mutable ``object``-dtype parameter entries are deep-copied so mutating the
+        returned sub-table never affects the parent ``ComponentTable``.
 
         Parameters
         ----------
@@ -160,6 +191,17 @@ class ComponentTable:
         -------
         ComponentTable
             Sub-table restricted to the requested ``truth_id`` values.
+
+        Raises
+        ------
+        KeyError
+            If any requested ``truth_id`` is not present in this table.
+        TypeError
+            If ``truth_ids`` contains booleans or non-integer values.
+        OverflowError
+            If any requested ID falls outside signed ``int64`` range.
+        ValueError
+            If ``truth_ids`` is not 1D.
         """
         ids_arr = _validate_int_sequence(truth_ids, name="truth_ids")
         if ids_arr.size == 0:
@@ -205,14 +247,48 @@ class ComponentTable:
 
 
 def _escape_class_label(class_label: str) -> str:
-    """Validate and escape ``\\`` and ``:`` inside ``class_label`` for collision-free IDs."""
+    """Validate and escape ``\\`` and ``:`` inside ``class_label`` for collision-free IDs.
+
+    Parameters
+    ----------
+    class_label : str
+        Non-empty input class label string.
+
+    Returns
+    -------
+    str
+        Escaped class label safe to embed before ``:`` delimiters.
+
+    Raises
+    ------
+    ValueError
+        If ``class_label`` is not a non-empty string.
+    """
     if not isinstance(class_label, str) or not class_label:
         raise ValueError("class_label must be a non-empty string.")
     return class_label.replace("\\", "\\\\").replace(":", "\\:")
 
 
 def _validate_nonneg_int(val: Any, *, name: str) -> int:
-    """Validate a Python/NumPy non-negative integer (rejecting booleans)."""
+    """Validate a Python or NumPy non-negative integer (rejecting booleans).
+
+    Parameters
+    ----------
+    val : Any
+        Candidate integer value to validate.
+    name : str
+        Parameter name included in validation error messages.
+
+    Returns
+    -------
+    int
+        Validated non-negative Python ``int``.
+
+    Raises
+    ------
+    ValueError
+        If ``val`` is a boolean, not an integer, or negative.
+    """
     if isinstance(val, bool | np.bool_) or not isinstance(val, int | np.integer):
         raise ValueError(f"{name} must be a non-negative integer, got {val!r}.")
     ival = int(val)
@@ -222,7 +298,27 @@ def _validate_nonneg_int(val: Any, *, name: str) -> int:
 
 
 def _classify_group_val(raw_group_val: Any) -> tuple[str, str]:
-    """Validate a raw ``group_col`` scalar and return ``(kind, formatted_str)``."""
+    """Validate a raw ``group_col`` scalar and return its logical kind and string form.
+
+    Parameters
+    ----------
+    raw_group_val : Any
+        Scalar grouping identifier extracted from ``params[group_col]`` (Python/NumPy
+        integer, non-empty string, or valid PyArrow scalar).
+
+    Returns
+    -------
+    kind : {'int', 'str'}
+        Logical scalar kind used to enforce homogeneity across rows and parts.
+    formatted_str : str
+        Canonical string representation of ``raw_group_val``.
+
+    Raises
+    ------
+    ValueError
+        If ``raw_group_val`` is null/NA, a boolean, an empty string, a float, or a
+        non-scalar container.
+    """
     if raw_group_val is None or raw_group_val is pd.NA:
         raise ValueError("group_col value cannot be null/NA.")
     if isinstance(raw_group_val, bool | np.bool_):
@@ -258,6 +354,12 @@ def format_grouped_id(class_label: str, round_idx: int, raw_group_val: Any) -> s
     -------
     str
         Opaque collision-free ``group_id`` string (e.g. ``"glSNIa:r0:42"``).
+
+    Raises
+    ------
+    ValueError
+        If ``class_label`` is empty, ``round_idx`` is not a non-negative integer, or
+        ``raw_group_val`` is null, boolean, empty string, float, or non-scalar.
     """
     escaped = _escape_class_label(class_label)
     r_idx = _validate_nonneg_int(round_idx, name="round_idx")
@@ -282,6 +384,12 @@ def format_singleton_group_id(class_label: str, round_idx: int, ordinal: int) ->
     -------
     str
         Opaque collision-free singleton ``group_id`` string (e.g. ``"SNIa:s0:7"``).
+
+    Raises
+    ------
+    ValueError
+        If ``class_label`` is empty or ``round_idx`` / ``ordinal`` is not a
+        non-negative integer.
     """
     escaped = _escape_class_label(class_label)
     r_idx = _validate_nonneg_int(round_idx, name="round_idx")
@@ -290,7 +398,29 @@ def format_singleton_group_id(class_label: str, round_idx: int, ordinal: int) ->
 
 
 def _parse_param_pattern(pattern: str, *, class_label: str) -> tuple[bool, str]:
-    """Validate a parameter pattern and return ``(is_wildcard, target)``."""
+    """Validate a parameter pattern and return ``(is_wildcard, target)``.
+
+    Parameters
+    ----------
+    pattern : str
+        Exact ``'<node>.<param>'`` or wildcard ``'<node>.*'`` pattern string.
+    class_label : str
+        Class label included in validation error messages.
+
+    Returns
+    -------
+    is_wildcard : bool
+        True if ``pattern`` is a ``'<node>.*'`` wildcard, False for an exact field name.
+    target : str
+        Node prefix ``'<node>'`` for wildcards, or the exact ``'<node>.<param>'`` field
+        name otherwise.
+
+    Raises
+    ------
+    ValueError
+        If ``pattern`` is empty, lacks ``'.'``, has an empty node or parameter segment,
+        or uses an unsupported wildcard form.
+    """
     if not isinstance(pattern, str) or not pattern or "." not in pattern:
         raise ValueError(
             f"Invalid params pattern {pattern!r} for class '{class_label}': "
@@ -334,6 +464,12 @@ def resolve_param_patterns(
     -------
     tuple of str
         Deduplicated matched field names in deterministic sorted order.
+
+    Raises
+    ------
+    ValueError
+        If any pattern has invalid syntax, an exact field is absent from
+        ``available_fields``, or a wildcard pattern matches zero fields.
     """
     available_set = set(available_fields)
     matched: set[str] = set()
@@ -355,12 +491,36 @@ def resolve_param_patterns(
 
 
 def _is_arrow_struct_series(series: pd.Series) -> bool:
-    """Return True if ``series`` is backed by a PyArrow StructArray / ChunkedArray."""
+    """Return True if ``series`` is backed by a PyArrow ``StructArray`` or ``ChunkedArray``.
+
+    Parameters
+    ----------
+    series : pandas.Series
+        Candidate ``params`` column Series.
+
+    Returns
+    -------
+    bool
+        True when ``series.dtype`` is a ``pandas.ArrowDtype`` wrapping a PyArrow
+        ``StructType``.
+    """
     return isinstance(series.dtype, pd.ArrowDtype) and bool(pa.types.is_struct(series.dtype.pyarrow_dtype))
 
 
 def _deepcopy_params_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Copy a params DataFrame, deep-copying any object-dtype elements for mutation isolation."""
+    """Copy a parameter DataFrame, deep-copying any ``object``-dtype elements.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Parameter DataFrame to copy for mutation isolation.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Independent copy of ``df`` whose ``object``-dtype cells share no mutable
+        containers with the input.
+    """
     out = df.copy()
     for col in out.columns:
         if out[col].dtype == object:
@@ -375,7 +535,29 @@ def _deepcopy_params_df(df: pd.DataFrame) -> pd.DataFrame:
 def _validate_int_sequence(
     values: Sequence[int] | NDArray[np.integer[Any]], *, name: str
 ) -> NDArray[np.int64]:
-    """Convert a 1D integer sequence to int64, rejecting booleans, floats, and overflow."""
+    """Convert a 1D integer sequence to ``int64``, rejecting booleans, floats, and overflow.
+
+    Parameters
+    ----------
+    values : sequence of int or numpy.ndarray of int
+        1D integer values (any byte order) lying in ``[-2**63, 2**63 - 1]``.
+    name : str
+        Parameter name included in validation error messages.
+
+    Returns
+    -------
+    numpy.ndarray of int64
+        1D native-endian signed 64-bit integer array.
+
+    Raises
+    ------
+    ValueError
+        If ``values`` is not 1D.
+    TypeError
+        If ``values`` contains booleans or non-integer elements.
+    OverflowError
+        If any integer value falls outside signed ``int64`` range.
+    """
     if isinstance(values, list | tuple) and len(values) == 0:
         return np.empty(0, dtype=np.int64)
     arr = np.asarray(values)
@@ -409,7 +591,28 @@ def _get_param_field_names(
     frame: pd.DataFrame,
     row_indices: NDArray[np.int64] | None = None,
 ) -> tuple[str, ...]:
-    """Discover available parameter field names from Arrow Struct or dict ``params``."""
+    """Discover available parameter field names from Arrow Struct or dict ``params``.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Input frame containing a PyArrow Struct or dict-Series ``params`` column.
+    row_indices : numpy.ndarray of int64, optional
+        Positional row indices inspected on the dict-Series fallback path. Ignored for
+        PyArrow Struct columns whose schema is column-level.
+
+    Returns
+    -------
+    tuple of str
+        Available parameter field names (struct field order for Arrow; sorted union of
+        keys across selected rows for dict Series).
+
+    Raises
+    ------
+    ValueError
+        If ``frame`` lacks a ``'params'`` column or any selected dict-Series row is not
+        a mapping.
+    """
     if "params" not in frame.columns:
         raise ValueError("Input frame is missing required 'params' column.")
     params_col = frame["params"]
@@ -451,6 +654,18 @@ def extract_params_columns(
     -------
     dict of str to pandas.Series
         Mapping from field name to extracted ``Series`` (0-based ``RangeIndex``).
+
+    Raises
+    ------
+    ValueError
+        If ``'params'`` is missing when ``field_names`` is non-empty, if ``row_indices``
+        is not 1D or out of bounds ``[0, len(frame))``, if any requested field is absent,
+        if any selected row has a null/non-mapping ``params`` entry, or if dict-backed
+        values within a field mix incompatible logical types.
+    TypeError
+        If ``row_indices`` contains booleans or non-integer values.
+    OverflowError
+        If ``row_indices`` contains integers outside signed ``int64`` range.
     """
     names = list(field_names)
     if not names:
@@ -511,7 +726,19 @@ def extract_params_columns(
 
 
 def _classify_dict_param_val(val: Any) -> str:
-    """Classify a non-null dict parameter value into a logical kind."""
+    """Classify a non-null dict parameter value into a logical kind.
+
+    Parameters
+    ----------
+    val : Any
+        Non-null Python or NumPy parameter value.
+
+    Returns
+    -------
+    {'bool', 'int', 'float', 'str', 'vector', 'other'}
+        Logical type tag used to enforce lossless Series construction and cross-part
+        compatibility.
+    """
     if isinstance(val, bool | np.bool_):
         return "bool"
     if isinstance(val, int | np.integer):
@@ -531,7 +758,32 @@ def _build_dict_param_series(
     index: pd.Index | None = None,
     context: str,
 ) -> pd.Series:
-    """Build a lossless, mutation-isolated Series from dict-backed parameter values."""
+    """Build a lossless, mutation-isolated Series from dict-backed parameter values.
+
+    Preserves exact ``int64`` / arbitrary-precision Python integers alongside missing
+    values (avoiding lossy ``float64`` coercion) and deep-copies mutable sequence or
+    object entries.
+
+    Parameters
+    ----------
+    values : sequence of Any
+        Extracted Python/NumPy parameter values for one column.
+    index : pandas.Index, optional
+        Explicit index assigned to the resulting ``Series``.
+    context : str
+        Human-readable label (e.g. class and field name) used in error messages.
+
+    Returns
+    -------
+    pandas.Series
+        Typed, mutation-isolated pandas ``Series`` preserving the values' logical kind.
+
+    Raises
+    ------
+    ValueError
+        If non-null values mix incompatible logical types (e.g. numeric vs string,
+        boolean vs numeric, or vector vs scalar).
+    """
     kinds: set[str] = set()
     has_null = False
     for val in values:
@@ -587,7 +839,18 @@ def _build_dict_param_series(
 
 
 def _is_scalar_na(val: Any) -> bool:
-    """Return True if scalar ``val`` is None, pd.NA, or float NaN."""
+    """Return True if scalar ``val`` is ``None``, ``pd.NA``, or float ``NaN``.
+
+    Parameters
+    ----------
+    val : Any
+        Candidate scalar or container value. Non-scalar containers always return False.
+
+    Returns
+    -------
+    bool
+        True if ``val`` represents a missing scalar value.
+    """
     if val is None or val is pd.NA:
         return True
     if isinstance(val, float | np.floating):
@@ -596,12 +859,35 @@ def _is_scalar_na(val: Any) -> bool:
 
 
 def _is_sequence_param(val: Any) -> bool:
-    """Return True if ``val`` is a vector/list parameter rather than a scalar."""
+    """Return True if ``val`` is a vector/list parameter rather than a scalar.
+
+    Parameters
+    ----------
+    val : Any
+        Candidate parameter value.
+
+    Returns
+    -------
+    bool
+        True if ``val`` is a ``list``, ``tuple``, or ``numpy.ndarray``.
+    """
     return isinstance(val, list | tuple | np.ndarray)
 
 
 def _param_values_equal(a: Any, b: Any) -> bool:
-    """Compare two extracted parameter values with NaN==NaN and logical list-shape equality."""
+    """Compare two extracted parameter values with ``NaN == NaN`` and logical list equality.
+
+    Parameters
+    ----------
+    a, b : Any
+        Extracted parameter scalars, PyArrow scalars, or vector values to compare.
+
+    Returns
+    -------
+    bool
+        True if ``a`` and ``b`` are logically equal (exact integer/float arithmetic,
+        ``NA == NA``, ``NaN == NaN``, and elementwise equality across sequences).
+    """
     if isinstance(a, pa.Scalar):
         a = a.as_py()
     if isinstance(b, pa.Scalar):
@@ -653,6 +939,13 @@ def validate_group_invariant_params(
         Per-class parameter DataFrames indexed by ``truth_id``.
     group_invariant_patterns : mapping of str to sequence of str
         Exact or ``'<node>.*'`` patterns required to be constant per ``group_id``.
+
+    Raises
+    ------
+    ValueError
+        If an active class with invariant patterns is missing from ``params_by_class``,
+        if any pattern fails to resolve, or if two components sharing a ``group_id``
+        disagree on any matched parameter.
     """
     if len(components) == 0 or not group_invariant_patterns:
         return
@@ -691,7 +984,27 @@ def validate_group_invariant_params(
 
 
 def _series_to_strict_int64(series: pd.Series, *, name: str) -> NDArray[np.int64]:
-    """Convert a pandas Series (including nullable Int64Dtype) to strict non-null int64."""
+    """Convert a pandas Series (including nullable ``Int64Dtype``) to strict non-null ``int64``.
+
+    Parameters
+    ----------
+    series : pandas.Series
+        Input integer-valued Series (standard NumPy integer, nullable ``Int64Dtype``,
+        PyArrow integer, or object Series of Python integers).
+    name : str
+        Column name included in validation error messages.
+
+    Returns
+    -------
+    numpy.ndarray of int64
+        1D native-endian non-null signed 64-bit integer array.
+
+    Raises
+    ------
+    ValueError
+        If ``series`` contains nulls/NA, booleans, floats, non-integer values, or
+        integers outside signed ``int64`` range.
+    """
     if bool(series.isna().any()):
         raise ValueError(f"Column '{name}' contains null/NA values.")
     if pd.api.types.is_bool_dtype(series.dtype):
@@ -722,7 +1035,29 @@ def _series_to_strict_int64(series: pd.Series, *, name: str) -> NDArray[np.int64
 
 
 def _flatten_lightcurve_positional(frame: pd.DataFrame) -> pd.DataFrame:
-    """Return flattened lightcurve DataFrame indexed by positional row ``0..len(frame)-1``."""
+    """Return a flattened light-curve DataFrame indexed by positional row ``0..len(frame)-1``.
+
+    Extracts only the five required nested fields (``mjd``, ``filter``,
+    ``flux_perfect``, ``survey_idx``, ``obs_idx``) without touching ignored columns
+    such as ``flux``, ``fluxerr``, or ``is_saturated``.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Input frame containing a ``nested_pandas`` ``lightcurve`` column.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Flattened observation DataFrame whose index entries are positional row offsets
+        into ``frame`` (empty typed DataFrame if there are no observations).
+
+    Raises
+    ------
+    ValueError
+        If ``frame['lightcurve']`` is not a ``nested_pandas`` ``NestedSeries`` or is
+        missing any required light-curve subfield.
+    """
     lc_series = frame["lightcurve"].reset_index(drop=True)
     if not hasattr(lc_series, "nest"):
         raise ValueError("Input frame 'lightcurve' column must be a nested_pandas NestedSeries.")
@@ -753,7 +1088,35 @@ def _concat_param_series(
     class_label: str,
     field_name: str,
 ) -> pd.Series:
-    """Concatenate a parameter field across active parts with Arrow List/FixedSizeList unification."""
+    """Concatenate a parameter field across active parts with Arrow list unification.
+
+    Preserves exact ``pd.ArrowDtype`` when all parts share the same Arrow type,
+    unifies mixed ``FixedSizeListType`` / ``ListType`` parts with identical value types
+    into ``pa.list_(val_type)``, and enforces lossless logical-type compatibility on
+    the dict-Series fallback path.
+
+    Parameters
+    ----------
+    parts_series : sequence of pandas.Series
+        Non-empty sequence of per-part extracted parameter Series for one field.
+    truth_ids : numpy.ndarray of int64
+        Canonical ``truth_id`` index assigned to the concatenated Series.
+    class_label : str
+        Class label included in error messages.
+    field_name : str
+        Parameter field name included in error messages.
+
+    Returns
+    -------
+    pandas.Series
+        Concatenated parameter Series indexed by ``truth_ids`` (named ``'truth_id'``).
+
+    Raises
+    ------
+    ValueError
+        If parts mix Arrow and dict representations, incompatible Arrow types, or
+        incompatible dict-Series logical types.
+    """
     arrow_flags = [isinstance(s.dtype, pd.ArrowDtype) for s in parts_series]
     if any(arrow_flags) and not all(arrow_flags):
         raise ValueError(
@@ -806,7 +1169,27 @@ def _concat_param_series(
 def _normalize_class_inputs(
     class_inputs: Mapping[str, pd.DataFrame | Sequence[ClassRound]],
 ) -> dict[str, tuple[ClassRound, ...]]:
-    """Validate and normalize per-class inputs to ``{class_label: tuple[ClassRound, ...]}``."""
+    """Validate and normalize per-class inputs to ``{class_label: tuple[ClassRound, ...]}``.
+
+    Parameters
+    ----------
+    class_inputs : mapping of str to pandas.DataFrame or sequence of ClassRound
+        Raw per-class inputs passed to :func:`build_component_table`.
+
+    Returns
+    -------
+    dict of str to tuple of ClassRound
+        Normalized mapping where each single DataFrame is wrapped in a one-part
+        ``ClassRound`` and each sequence of ``ClassRound`` is stored as a tuple.
+
+    Raises
+    ------
+    ValueError
+        If any class label key is not a non-empty string.
+    TypeError
+        If a class value is a bare sequence of DataFrames (ambiguous parts vs rounds)
+        or any type other than ``DataFrame`` or sequence of ``ClassRound``.
+    """
     normalized: dict[str, tuple[ClassRound, ...]] = {}
     for class_label, raw_val in class_inputs.items():
         if not isinstance(class_label, str) or not class_label:
@@ -868,6 +1251,20 @@ def build_component_table(
     -------
     ComponentTable
         Canonical per-survey component table, flattened observations, and projected params.
+
+    Raises
+    ------
+    TypeError
+        If any entry in ``class_inputs`` is a bare sequence of DataFrames or has an
+        unsupported type.
+    ValueError
+        If ``survey_idx`` is not a non-negative integer, if class labels or ``group_cols``
+        keys/patterns are invalid, if required outer or nested columns are missing, if
+        ``id`` / ``survey_idx`` / ``obs_idx`` / ``ra`` / ``dec`` / ``mjd`` /
+        ``flux_perfect`` / ``filter`` fail validation, if duplicate ``id`` or
+        ``(component, obs_idx)`` pairs occur, if ``group_col`` mixes scalar kinds, or if
+        parameter schemas, cross-part dtypes, or ``group_invariant_params`` fail
+        validation.
     """
     target_survey = _validate_nonneg_int(survey_idx, name="survey_idx")
     normalized_inputs = _normalize_class_inputs(class_inputs)
