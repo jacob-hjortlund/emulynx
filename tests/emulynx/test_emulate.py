@@ -1410,6 +1410,26 @@ def test_emulate_products_executor_invariance_and_validation(
         with pytest.raises(TypeError, match="num_jobs"):
             emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, num_jobs=bad_type)  # type: ignore[arg-type]
 
+    # 8. Custom executor returning dropped or duplicated regions raises RuntimeError (no silent data loss).
+    class _DroppingExecutor:
+        def map(self, fn: Callable[[Any], Any], iterable: Iterable[Any]) -> list[Any]:
+            return [fn(item) for item in list(iterable)[:-1]]
+
+    class _DuplicatingExecutor:
+        def map(self, fn: Callable[[Any], Any], iterable: Iterable[Any]) -> list[Any]:
+            items = list(iterable)
+            first = fn(items[0])
+            return [first for _ in items]
+
+    with pytest.raises(RuntimeError, match="mismatched regions"):
+        emulate_products(
+            {"SNIa": nf}, survey, emulators={"lsst": emu}, executor=_DroppingExecutor(), progress_bar=False
+        )
+    with pytest.raises(RuntimeError, match="mismatched regions"):
+        emulate_products(
+            {"SNIa": nf}, survey, emulators={"lsst": emu}, executor=_DuplicatingExecutor(), progress_bar=False
+        )
+
 
 def test_emulate_products_scene_order_invariance(
     make_nested_frame: Callable[..., NestedFrame],

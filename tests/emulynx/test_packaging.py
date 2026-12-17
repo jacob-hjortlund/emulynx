@@ -1,7 +1,9 @@
+import ast
 import importlib
 import importlib.util
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import emulynx
@@ -88,6 +90,29 @@ def test_no_optional_extras_imported() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_no_direct_cloudpickle_imports_and_core_deps_declared() -> None:
+    """Core source modules never import cloudpickle directly, and direct HEALPix deps are declared."""
+    repo_root = Path(__file__).resolve().parents[2]
+    src_root = repo_root / "src" / "emulynx"
+    for py_path in sorted(src_root.rglob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "cloudpickle" and not alias.name.startswith("cloudpickle."), (
+                        f"Direct cloudpickle import forbidden in {py_path}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                assert node.module != "cloudpickle" and not node.module.startswith("cloudpickle."), (
+                    f"Direct cloudpickle import forbidden in {py_path}"
+                )
+
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = pyproject["project"]["dependencies"]
+    dep_names = {d.split(">=")[0].split(">")[0].split("<")[0].split("=")[0].strip() for d in deps}
+    assert {"astropy", "cdshealpix", "hats"}.issubset(dep_names)
 
 
 def test_asv_benchmarks_smoke() -> None:

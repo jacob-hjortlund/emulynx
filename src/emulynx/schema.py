@@ -15,7 +15,13 @@ from nested_pandas import NestedDtype, NestedFrame, NestedSeries
 from numpy.typing import ArrayLike, NDArray
 
 from .exceptions import RegionBorderError
-from .hats_io import angular_separation_arcsec, canonicalize_sky_coords, objects_in_region_mask
+from .hats_io import (
+    angular_separation_arcsec,
+    angular_separation_arcsec_unit,
+    canonicalize_sky_coords,
+    objects_in_region_mask,
+    sky_to_unit_vectors,
+)
 from .pipeline_emulator import SceneExecutionResult
 from .sampler import sky_to_tangent
 from .workspace import (
@@ -662,8 +668,9 @@ def _validate_object_within_margin(
     local_object_id: int | None,
     obj_ra: float,
     obj_dec: float,
-    comp_ra: NDArray[np.float64],
-    comp_dec: NDArray[np.float64],
+    comp_ra_canon: NDArray[np.float64],
+    comp_dec_canon: NDArray[np.float64],
+    comp_xyz: NDArray[np.float64] | None,
     margin: float,
     margin_limit: float,
 ) -> None:
@@ -677,8 +684,11 @@ def _validate_object_within_margin(
         Scene-local object identifier (``None`` for promoted unassociated detections).
     obj_ra, obj_dec : float
         Object final right ascension and declination in degrees [deg].
-    comp_ra, comp_dec : numpy.ndarray of float64
-        1D sky coordinates of all components in the scene in degrees [deg].
+    comp_ra_canon, comp_dec_canon : numpy.ndarray of float64
+        Pre-canonicalized 1D sky coordinates of all components in the scene in degrees [deg].
+    comp_xyz : numpy.ndarray of float64, optional
+        Precomputed 3D unit vectors of all scene components (shape ``(K, 3)``) when
+        ``margin > 0`` and ``K > 0``.
     margin : float
         Configured ``SceneStage.margin`` in arcseconds [arcsec].
     margin_limit : float
@@ -702,7 +712,7 @@ def _validate_object_within_margin(
             f"Object (scene_id={scene_id}, local_object_id={local_object_id}) has out-of-range "
             f"declination dec={obj_dec} deg (expected [-90, 90])."
         )
-    if comp_ra.size == 0:
+    if comp_ra_canon.size == 0:
         raise RegionBorderError(
             f"Object (scene_id={scene_id}, local_object_id={local_object_id}) at "
             f"(ra={obj_ra}, dec={obj_dec}) belongs to a scene with zero components "
@@ -713,10 +723,11 @@ def _validate_object_within_margin(
         # one scene component so 1-ULP shifts across a HEALPix edge never round to d_min == 0.0
         # and silently drop during region containment filtering.
         obj_ra_c, obj_dec_c = canonicalize_sky_coords(obj_ra, obj_dec)
-        comp_ra_c, comp_dec_c = canonicalize_sky_coords(comp_ra, comp_dec)
-        exact_match = bool(np.any((comp_ra_c == obj_ra_c) & (comp_dec_c == obj_dec_c)))
+        exact_match = bool(np.any((comp_ra_canon == obj_ra_c) & (comp_dec_canon == obj_dec_c)))
         if not exact_match:
-            d_min = float(np.min(angular_separation_arcsec(obj_ra_c, obj_dec_c, comp_ra_c, comp_dec_c)))
+            d_min = float(
+                np.min(angular_separation_arcsec(obj_ra_c, obj_dec_c, comp_ra_canon, comp_dec_canon))
+            )
             raise RegionBorderError(
                 f"Object (scene_id={scene_id}, local_object_id={local_object_id}) at "
                 f"(ra={obj_ra:.17g}, dec={obj_dec:.17g}) does not match any scene component "
@@ -724,7 +735,9 @@ def _validate_object_within_margin(
             )
         return
 
-    d_min = float(np.min(angular_separation_arcsec(obj_ra, obj_dec, comp_ra, comp_dec)))
+    assert comp_xyz is not None
+    obj_xyz = sky_to_unit_vectors(obj_ra, obj_dec)
+    d_min = float(np.min(angular_separation_arcsec_unit(obj_xyz, comp_xyz)))
     if d_min > margin_limit:
         raise RegionBorderError(
             f"Object (scene_id={scene_id}, local_object_id={local_object_id}) at "
@@ -837,8 +850,16 @@ def assemble_region_output(
     for scene_res in scene_results:
         comp_df = scene_res.components.components
         scene_min_tid = int(comp_df["truth_id"].min()) if len(comp_df) > 0 else -1
-        scene_comp_ra = comp_df["ra"].to_numpy(dtype=np.float64)
-        scene_comp_dec = comp_df["dec"].to_numpy(dtype=np.float64)
+        scene_comp_ra_c = np.empty(0, dtype=np.float64)
+        scene_comp_dec_c = np.empty(0, dtype=np.float64)
+        scene_comp_xyz: NDArray[np.float64] | None = None
+        if margin_f is not None and len(comp_df) > 0:
+            scene_comp_ra_c, scene_comp_dec_c = canonicalize_sky_coords(
+                comp_df["ra"].to_numpy(dtype=np.float64),
+                comp_df["dec"].to_numpy(dtype=np.float64),
+            )
+            if margin_f > 0.0:
+                scene_comp_xyz = sky_to_unit_vectors(scene_comp_ra_c, scene_comp_dec_c)
         scene_obs_by_visit = _group_positive_obs_by_visit(scene_res.components.observations)
 
         hist_det = _apply_detection_links(
@@ -908,8 +929,9 @@ def assemble_region_output(
                         local_object_id=oid,
                         obj_ra=obj_ra,
                         obj_dec=obj_dec,
-                        comp_ra=scene_comp_ra,
-                        comp_dec=scene_comp_dec,
+                        comp_ra_canon=scene_comp_ra_c,
+                        comp_dec_canon=scene_comp_dec_c,
+                        comp_xyz=scene_comp_xyz,
                         margin=margin_f,
                         margin_limit=margin_limit,
                     )
@@ -1010,8 +1032,9 @@ def assemble_region_output(
                     local_object_id=None,
                     obj_ra=det_ra,
                     obj_dec=det_dec,
-                    comp_ra=scene_comp_ra,
-                    comp_dec=scene_comp_dec,
+                    comp_ra_canon=scene_comp_ra_c,
+                    comp_dec_canon=scene_comp_dec_c,
+                    comp_xyz=scene_comp_xyz,
                     margin=margin_f,
                     margin_limit=margin_limit,
                 )

@@ -41,9 +41,9 @@ DEFAULT_MAX_HATS_ORDER: int = 10
 MAX_HATS_ORDER: int = 10
 """Hard upper cap on HEALPix order for dense HATS alignment histograms."""
 
-_ARCSEC_PER_RAD: float = 180.0 * 3600.0 / math.pi
 _FULL_SKY_ARCSEC: float = 180.0 * 3600.0
 _MAX_CDSHEALPIX_ORDER: int = 29
+_STAGE2_BATCH_SIZE: int = 4096
 
 # Worst-case distance from a HEALPix cell to outside its 1-ring (sheared polar-cap
 # seam cells) is ~0.676 * resol across orders 0-12; 0.5 gives a strict safety margin
@@ -523,91 +523,116 @@ def _select_filter_order(m_safe_arcsec: float) -> int:
     return k_filter
 
 
-def _covering_pixels_at_order(
-    u0: NDArray[np.float64],
-    ra_canon: float,
-    dec_canon: float,
+def _covering_pixels_batch(
+    cand_u: NDArray[np.float64],
+    cand_sids: NDArray[np.int64],
     r_safe_rad: float,
     effective_order: int,
     k_filter: int,
-    precomputed_nbs: NDArray[np.int64] | None,
+    boundary_nbs: NDArray[np.int64] | None,
 ) -> NDArray[np.int64]:
-    """Return a zero-false-negative superset of pixels covering ``(u0, r_safe_rad)``.
+    """Return unique ``(effective_order_pixel, scene_id)`` pairs covering a batch of candidates.
 
-    Uses triangle-inequality hierarchical circumradius tree pruning with
-    ``_SAFE_CIRCUMRADIUS_FACTOR = 1.35`` and single-threaded ``cdshealpix`` calls.
+    Runs a chunked, vectorized triangle-inequality hierarchical circumradius descent
+    with ``_SAFE_CIRCUMRADIUS_FACTOR = 1.35``, deduplicating HEALPix center lookups
+    per order and using single-threaded ``cdshealpix`` calls.
 
     Parameters
     ----------
-    u0 : numpy.ndarray of float64
-        Canonical 3D unit vector of the component (shape ``(3,)``).
-    ra_canon, dec_canon : float
-        Canonical sky coordinates of the component in degrees [deg].
+    cand_u : numpy.ndarray of float64
+        Canonical 3D unit vectors of boundary candidates with shape ``(M, 3)``.
+    cand_sids : numpy.ndarray of int64
+        Scene label for each boundary candidate with shape ``(M,)``.
     r_safe_rad : float
         Conservative covering radius in radians [rad].
     effective_order : int
         Target HEALPix order of the partition.
     k_filter : int
         Filter order from :func:`_select_filter_order` (``-1`` if margin exceeds order-0 width).
-    precomputed_nbs : numpy.ndarray of int64, optional
-        Precomputed length-9 neighbor row at ``k_filter`` when available.
+    boundary_nbs : numpy.ndarray of int64, optional
+        Precomputed ``(M, 9)`` neighbor matrix at ``k_filter`` when ``k_filter >= 0``,
+        or ``None`` when ``k_filter < 0``.
 
     Returns
     -------
     numpy.ndarray of int64
-        Unique nested HEALPix pixel indices at ``effective_order`` guaranteed to cover
-        every sky point within ``r_safe_rad`` of ``u0``.
+        2D array of shape ``(K, 2)`` containing unique ``(effective_order_pixel, scene_id)``
+        pairs guaranteed to cover every sky point within ``r_safe_rad`` of any candidate.
     """
-    if k_filter >= effective_order:
-        if precomputed_nbs is not None:
-            cands = precomputed_nbs[precomputed_nbs >= 0]
-        else:
-            p0 = _radec_to_healpix_canon(
-                k_filter, np.array([ra_canon], dtype=np.float64), np.array([dec_canon], dtype=np.float64)
-            )
-            nbs = cdshealpix.neighbours(p0, k_filter, num_threads=1)[0]
-            cands = np.asarray(nbs[nbs >= 0], dtype=np.int64)
+    n_cand = cand_u.shape[0]
+    if n_cand == 0:
+        return np.empty((0, 2), dtype=np.int64)
+
+    if k_filter >= 0:
         start_order = k_filter
-        leaf_order = min(_MAX_CDSHEALPIX_ORDER, k_filter + 3)
+        leaf_order = (
+            min(_MAX_CDSHEALPIX_ORDER, k_filter + 3) if k_filter >= effective_order else effective_order
+        )
     else:
-        if k_filter >= 0:
-            if precomputed_nbs is not None:
-                cands = precomputed_nbs[precomputed_nbs >= 0]
-            else:
-                p0 = _radec_to_healpix_canon(
-                    k_filter,
-                    np.array([ra_canon], dtype=np.float64),
-                    np.array([dec_canon], dtype=np.float64),
-                )
-                nbs = cdshealpix.neighbours(p0, k_filter, num_threads=1)[0]
-                cands = np.asarray(nbs[nbs >= 0], dtype=np.int64)
-            start_order = k_filter
-        else:
-            cands = np.arange(12, dtype=np.int64)
-            start_order = 0
+        start_order = 0
         leaf_order = effective_order
 
     child_offsets = np.arange(4, dtype=np.int64)
-    for order in range(start_order, leaf_order + 1):
-        if cands.size == 0:
-            break
-        clon, clat = cdshealpix.healpix_to_lonlat(cands, order, num_threads=1)
-        lon_rad = np.asarray(clon.rad, dtype=np.float64)
-        lat_rad = np.asarray(clat.rad, dtype=np.float64)
-        cos_lat = np.cos(lat_rad)
-        cxyz = np.stack((cos_lat * np.cos(lon_rad), cos_lat * np.sin(lon_rad), np.sin(lat_rad)), axis=-1)
-        cross_norm = np.linalg.norm(np.cross(cxyz, u0), axis=-1)
-        dot = np.sum(cxyz * u0, axis=-1)
-        dist_rad = np.arctan2(cross_norm, dot)
+    base_order0 = np.arange(12, dtype=np.int64)
+    rmax_by_order = {
+        order: _SAFE_CIRCUMRADIUS_FACTOR * math.radians(float(hp.order2resol(order, arcmin=True)) / 60.0)
+        for order in range(start_order, leaf_order + 1)
+    }
+    pair_chunks: list[NDArray[np.int64]] = []
 
-        rmax_rad = _SAFE_CIRCUMRADIUS_FACTOR * math.radians(float(hp.order2resol(order, arcmin=True)) / 60.0)
-        cands = cands[dist_rad <= r_safe_rad + rmax_rad]
-        if order < leaf_order and cands.size > 0:
-            cands = (cands[:, None] * 4 + child_offsets[None, :]).ravel()
+    for start in range(0, n_cand, _STAGE2_BATCH_SIZE):
+        stop = min(start + _STAGE2_BATCH_SIZE, n_cand)
+        b_u = cand_u[start:stop]
+        b_sids = cand_sids[start:stop]
+        b_size = stop - start
 
-    if leaf_order > effective_order and cands.size > 0:
-        cands = np.unique(cands >> (2 * (leaf_order - effective_order)))
-    return np.asarray(cands, dtype=np.int64)
+        if k_filter >= 0:
+            assert boundary_nbs is not None
+            b_nbs = boundary_nbs[start:stop]
+            valid_rows, valid_cols = np.nonzero(b_nbs >= 0)
+            owner_idx = np.asarray(valid_rows, dtype=np.int64)
+            cands = np.asarray(b_nbs[valid_rows, valid_cols], dtype=np.int64)
+        else:
+            owner_idx = np.repeat(np.arange(b_size, dtype=np.int64), 12)
+            cands = np.tile(base_order0, b_size)
+
+        for order in range(start_order, leaf_order + 1):
+            if cands.size == 0:
+                break
+            uniq_cands, inv_raw = np.unique(cands, return_inverse=True)
+            inv = np.asarray(inv_raw, dtype=np.int64).reshape(-1)
+            clon, clat = cdshealpix.healpix_to_lonlat(uniq_cands, order, num_threads=1)
+            lon_rad = np.asarray(clon.rad, dtype=np.float64)
+            lat_rad = np.asarray(clat.rad, dtype=np.float64)
+            cos_lat = np.cos(lat_rad)
+            uniq_cxyz = np.stack(
+                (cos_lat * np.cos(lon_rad), cos_lat * np.sin(lon_rad), np.sin(lat_rad)),
+                axis=-1,
+            )
+            cxyz = uniq_cxyz[inv]
+            u_owners = b_u[owner_idx]
+            cross_norm = np.linalg.norm(np.cross(cxyz, u_owners), axis=-1)
+            dot = np.sum(cxyz * u_owners, axis=-1)
+            dist_rad = np.arctan2(cross_norm, dot)
+
+            keep = dist_rad <= r_safe_rad + rmax_by_order[order]
+            cands = cands[keep]
+            owner_idx = owner_idx[keep]
+            if order < leaf_order and cands.size > 0:
+                cands = (cands[:, None] * 4 + child_offsets[None, :]).ravel()
+                owner_idx = np.repeat(owner_idx, 4)
+
+        if cands.size > 0:
+            if leaf_order > effective_order:
+                cands = cands >> (2 * (leaf_order - effective_order))
+            chunk_pairs = np.column_stack((cands, b_sids[owner_idx]))
+            pair_chunks.append(np.unique(chunk_pairs, axis=0))
+
+    if not pair_chunks:
+        return np.empty((0, 2), dtype=np.int64)
+    if len(pair_chunks) == 1:
+        return pair_chunks[0]
+    return np.unique(np.vstack(pair_chunks), axis=0)
 
 
 def partition_sky(
@@ -776,12 +801,15 @@ def partition_sky(
             k_filter = _select_filter_order(m_safe)
 
             # Stage 1: fast O(N) vectorized interior rejection using 1-ring neighbours at k_filter.
-            precomputed_nbs_map: dict[int, NDArray[np.int64]] = {}
+            boundary_nbs: NDArray[np.int64] | None = None
             if k_filter < 0:
                 boundary_indices = np.arange(n_comp, dtype=np.int64)
             else:
-                boundary_mask = comp_reg_order > k_filter
-                check_idx = np.flatnonzero(~boundary_mask)
+                deep_mask = comp_reg_order > k_filter
+                check_idx = np.flatnonzero(~deep_mask)
+                deep_idx = np.flatnonzero(deep_mask)
+                idx_parts: list[NDArray[np.int64]] = []
+                nbs_parts: list[NDArray[np.int64]] = []
                 if check_idx.size > 0:
                     sub_pix = _radec_to_healpix_canon(k_filter, ra_c[check_idx], dec_c[check_idx])
                     nbs = np.asarray(cdshealpix.neighbours(sub_pix, k_filter, num_threads=1), dtype=np.int64)
@@ -790,34 +818,40 @@ def partition_sky(
                     all_same = np.all((nbs < 0) | (ancestors == comp_reg_pixel[check_idx, None]), axis=1)
                     fail_local = np.flatnonzero(~all_same)
                     if fail_local.size > 0:
-                        fail_global = check_idx[fail_local]
-                        boundary_mask[fail_global] = True
-                        for loc_i, glob_i in zip(fail_local.tolist(), fail_global.tolist(), strict=True):
-                            precomputed_nbs_map[glob_i] = nbs[loc_i]
-                boundary_indices = np.flatnonzero(boundary_mask)
+                        idx_parts.append(check_idx[fail_local])
+                        nbs_parts.append(nbs[fail_local])
+                if deep_idx.size > 0:
+                    deep_pix = _radec_to_healpix_canon(k_filter, ra_c[deep_idx], dec_c[deep_idx])
+                    deep_nbs = np.asarray(
+                        cdshealpix.neighbours(deep_pix, k_filter, num_threads=1), dtype=np.int64
+                    )
+                    idx_parts.append(deep_idx)
+                    nbs_parts.append(deep_nbs)
+                if idx_parts:
+                    boundary_indices = np.concatenate(idx_parts)
+                    boundary_nbs = np.vstack(nbs_parts)
+                else:
+                    boundary_indices = np.empty(0, dtype=np.int64)
 
-            # Stage 2: zero-false-negative hierarchical circumradius search on boundary candidates.
+            # Stage 2: batched zero-false-negative hierarchical circumradius search on candidates.
             if boundary_indices.size > 0:
                 cand_u = sky_to_unit_vectors(ra_c[boundary_indices], dec_c[boundary_indices])
-                for pos, comp_i in enumerate(boundary_indices.tolist()):
-                    touched_eff = _covering_pixels_at_order(
-                        u0=cand_u[pos],
-                        ra_canon=float(ra_c[comp_i]),
-                        dec_canon=float(dec_c[comp_i]),
-                        r_safe_rad=r_safe_rad,
-                        effective_order=effective_order,
-                        k_filter=k_filter,
-                        precomputed_nbs=precomputed_nbs_map.get(comp_i),
-                    )
-                    sid = int(labels_arr[comp_i])
-                    for q in touched_eff.tolist():
-                        ao = int(align_order[q])
-                        if ao >= 0:
-                            target_reg = (ao, int(align_pixel[q]))
-                        else:
-                            target_reg = (effective_order, q)
-                            empty_margin_regions.add(target_reg)
-                        region_scene_sets.setdefault(target_reg, set()).add(sid)
+                touched_pairs = _covering_pixels_batch(
+                    cand_u=cand_u,
+                    cand_sids=labels_arr[boundary_indices],
+                    r_safe_rad=r_safe_rad,
+                    effective_order=effective_order,
+                    k_filter=k_filter,
+                    boundary_nbs=boundary_nbs,
+                )
+                for q, sid in touched_pairs.tolist():
+                    ao = int(align_order[q])
+                    if ao >= 0:
+                        target_reg = (ao, int(align_pixel[q]))
+                    else:
+                        target_reg = (effective_order, q)
+                        empty_margin_regions.add(target_reg)
+                    region_scene_sets.setdefault(target_reg, set()).add(sid)
 
     regions = tuple(sorted(region_scene_sets.keys()))
     region_scene_ids: dict[tuple[int, int], tuple[int, ...]] = {

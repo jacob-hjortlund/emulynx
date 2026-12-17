@@ -281,12 +281,27 @@ class _SceneTableSlicer:
                 int(self._obs_starts[pos0]) : int(self._obs_stops[pos0])
             ].reset_index(drop=True)
         else:
-            obs_positions = [
-                row_pos
-                for comp_pos in comp_positions
-                for row_pos in range(int(self._obs_starts[comp_pos]), int(self._obs_stops[comp_pos]))
-            ]
-            scene_obs = self._comp_table.observations.iloc[obs_positions].reset_index(drop=True)
+            comp_pos_arr = np.asarray(comp_positions, dtype=np.int64)
+            starts = self._obs_starts[comp_pos_arr]
+            lengths = self._obs_stops[comp_pos_arr] - starts
+            total_obs = int(np.sum(lengths))
+            if total_obs == 0:
+                scene_obs = self._comp_table.observations.iloc[:0].reset_index(drop=True)
+            else:
+                nonzero = lengths > 0
+                nz_starts = starts[nonzero]
+                nz_lengths = lengths[nonzero]
+                if nz_starts.size == 1:
+                    s0 = int(nz_starts[0])
+                    scene_obs = self._comp_table.observations.iloc[s0 : s0 + int(nz_lengths[0])].reset_index(
+                        drop=True
+                    )
+                else:
+                    offsets = np.cumsum(nz_lengths) - nz_lengths
+                    obs_idx_arr = np.repeat(nz_starts - offsets, nz_lengths) + np.arange(
+                        total_obs, dtype=np.int64
+                    )
+                    scene_obs = self._comp_table.observations.iloc[obs_idx_arr].reset_index(drop=True)
 
         scene_params: dict[str, pd.DataFrame] = {}
         active_classes = scene_comps["class_label"].unique().tolist()
@@ -574,7 +589,12 @@ def _execute_region_tasks(
 
     if num_jobs is not None and num_jobs > 1 and n_tasks > 1:
         n_workers = min(num_jobs, n_tasks)
-        with joblib.Parallel(n_jobs=n_workers, backend="loky", mmap_mode="c") as parallel:
+        with joblib.Parallel(
+            n_jobs=n_workers,
+            backend="loky",
+            mmap_mode="c",
+            return_as="generator",
+        ) as parallel:
             return _collect_mapped(JoblibExecutor(parallel))
 
     results: list[tuple[tuple[int, int], NestedFrame]] = []
@@ -809,8 +829,17 @@ def emulate_products(
             progress_bar=progress_bar,
             survey_name=info.survey_name,
         )
-        # Sort explicitly by (order, pixel) so unordered executors preserve ascending object_id.
+        # Sort explicitly by (order, pixel) so unordered executors preserve ascending object_id,
+        # and verify returned regions match submitted tasks one-to-one.
         region_outputs.sort(key=lambda pair: pair[0])
+        expected_regions = [task.region for task in tasks]
+        returned_regions = [reg for reg, _ in region_outputs]
+        if returned_regions != expected_regions:
+            raise RuntimeError(
+                f"Executor returned mismatched regions for survey '{info.survey_name}': "
+                f"expected {len(expected_regions)} unique regions ({expected_regions[:5]}), "
+                f"got {len(returned_regions)} ({returned_regions[:5]})."
+            )
         sorted_frames = [frame for _, frame in region_outputs]
 
         if len(sorted_frames) == 1:
