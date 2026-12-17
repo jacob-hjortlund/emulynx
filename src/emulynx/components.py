@@ -922,6 +922,97 @@ def _param_values_equal(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
+def _find_first_group_mismatch(
+    series: pd.Series,
+    check_pos: NDArray[np.int64],
+    ref_pos: NDArray[np.int64],
+) -> int | None:
+    """Return the first positional row in ``check_pos`` disagreeing with its group reference.
+
+    Uses vectorized PyArrow, NumPy, or pandas masked-array comparisons for scalar
+    dtypes (with ``NaN == NaN`` and ``NA == NA`` semantics) and falls back to
+    elementwise :func:`_param_values_equal` for nested list or ``object`` columns.
+
+    Parameters
+    ----------
+    series : pandas.Series
+        Parameter column positionally aligned with the class's active components.
+    check_pos : numpy.ndarray of int64
+        Positional indices of non-reference rows belonging to multi-member groups.
+    ref_pos : numpy.ndarray of int64
+        Positional indices of each checked row's canonical first group member
+        (same length as ``check_pos``).
+
+    Returns
+    -------
+    int or None
+        Positional index of the first mismatching row, or ``None`` if every checked
+        row matches its group reference.
+    """
+    dtype = series.dtype
+
+    # Fast path 1: non-nested PyArrow scalar columns (int/uint/float/bool/string/binary/null).
+    if isinstance(dtype, pd.ArrowDtype) and not pa.types.is_nested(dtype.pyarrow_dtype):
+        pa_type = dtype.pyarrow_dtype
+        if pa.types.is_null(pa_type):
+            return None
+        pa_arr: pa.Array | pa.ChunkedArray = pa.array(series)
+        cur = pc.take(pa_arr, pa.array(check_pos, type=pa.int64()))
+        ref = pc.take(pa_arr, pa.array(ref_pos, type=pa.int64()))
+        if pa.types.is_floating(pa_type):
+            cur_na = pc.is_null(cur, nan_is_null=True).to_numpy(zero_copy_only=False).astype(np.bool_)
+            ref_na = pc.is_null(ref, nan_is_null=True).to_numpy(zero_copy_only=False).astype(np.bool_)
+        else:
+            cur_na = pc.is_null(cur).to_numpy(zero_copy_only=False).astype(np.bool_)
+            ref_na = pc.is_null(ref).to_numpy(zero_copy_only=False).astype(np.bool_)
+        eq = pc.fill_null(pc.equal(cur, ref), False).to_numpy(zero_copy_only=False).astype(np.bool_)
+        mismatch = (cur_na != ref_na) | (~cur_na & ~eq)
+        if bool(np.any(mismatch)):
+            return int(check_pos[int(np.flatnonzero(mismatch)[0])])
+        return None
+
+    # Fast path 2: standard NumPy scalar numeric/bool arrays.
+    if isinstance(dtype, np.dtype) and dtype.kind in ("b", "i", "u", "f"):
+        arr = series.to_numpy()
+        cur_np = arr[check_pos]
+        ref_np = arr[ref_pos]
+        if dtype.kind == "f":
+            cur_na = np.isnan(cur_np)
+            ref_na = np.isnan(ref_np)
+            mismatch = (cur_na != ref_na) | (~cur_na & (cur_np != ref_np))
+        else:
+            mismatch = cur_np != ref_np
+        if bool(np.any(mismatch)):
+            return int(check_pos[int(np.flatnonzero(mismatch)[0])])
+        return None
+
+    # Fast path 3: pandas nullable scalar ExtensionArrays (Int64/Float64/Boolean/String).
+    if isinstance(dtype, pd.StringDtype) or (
+        not isinstance(dtype, pd.ArrowDtype | np.dtype)
+        and (
+            pd.api.types.is_integer_dtype(dtype)
+            or pd.api.types.is_float_dtype(dtype)
+            or pd.api.types.is_bool_dtype(dtype)
+        )
+    ):
+        cur_s = series.iloc[check_pos].reset_index(drop=True)
+        ref_s = series.iloc[ref_pos].reset_index(drop=True)
+        cur_na = cur_s.isna().to_numpy(dtype=np.bool_)
+        ref_na = ref_s.isna().to_numpy(dtype=np.bool_)
+        eq = (cur_s == ref_s).fillna(False).to_numpy(dtype=np.bool_)
+        mismatch = (cur_na != ref_na) | (~cur_na & ~eq)
+        if bool(np.any(mismatch)):
+            return int(check_pos[int(np.flatnonzero(mismatch)[0])])
+        return None
+
+    # Pre-aligned elementwise fallback for vector/list/object columns (no per-group .loc).
+    col_values = series.tolist()
+    for pos, rpos in zip(check_pos.tolist(), ref_pos.tolist(), strict=True):
+        if not _param_values_equal(col_values[rpos], col_values[pos]):
+            return int(pos)
+    return None
+
+
 def validate_group_invariant_params(
     components: pd.DataFrame,
     params_by_class: Mapping[str, pd.DataFrame],
@@ -968,21 +1059,41 @@ def validate_group_invariant_params(
             class_label=class_label,
         )
         cls_comps = components.loc[components["class_label"] == class_label, ["truth_id", "group_id"]]
-        for gid, grp in cls_comps.groupby("group_id", sort=False):
-            if len(grp) < 2:
-                continue
-            grp_ids = grp["truth_id"].to_numpy(dtype=np.int64)
-            grp_df = cls_params.loc[grp_ids]
-            for field_name in matched_fields:
-                col_values = grp_df[field_name].tolist()
-                ref = col_values[0]
-                for other in col_values[1:]:
-                    if not _param_values_equal(ref, other):
-                        node_name = field_name.split(".", 1)[0]
-                        raise ValueError(
-                            f"Group-invariant parameter mismatch for node '{node_name}', "
-                            f"field '{field_name}', class '{class_label}', group_id '{gid}'."
-                        )
+        n_cls = len(cls_comps)
+        if n_cls < 2:
+            continue
+
+        codes_raw, uniques = pd.factorize(cls_comps["group_id"], sort=False)
+        if len(uniques) == n_cls:
+            continue
+
+        codes = np.asarray(codes_raw, dtype=np.int64)
+        row_positions = np.arange(n_cls, dtype=np.int64)
+        first_pos = np.full(len(uniques), n_cls, dtype=np.int64)
+        np.minimum.at(first_pos, codes, row_positions)
+        row_ref_positions = first_pos[codes]
+        check_pos = np.flatnonzero(row_positions != row_ref_positions).astype(np.int64, copy=False)
+        ref_pos = row_ref_positions[check_pos]
+
+        cls_truth_ids = cls_comps["truth_id"].to_numpy(dtype=np.int64)
+        if (
+            len(cls_params) == n_cls
+            and pd.api.types.is_integer_dtype(cls_params.index.dtype)
+            and np.array_equal(cls_params.index.to_numpy(dtype=np.int64), cls_truth_ids)
+        ):
+            aligned_params = cls_params
+        else:
+            aligned_params = cls_params.loc[cls_truth_ids]
+
+        for field_name in matched_fields:
+            bad_pos = _find_first_group_mismatch(aligned_params[field_name], check_pos, ref_pos)
+            if bad_pos is not None:
+                gid = uniques[codes[bad_pos]]
+                node_name = field_name.split(".", 1)[0]
+                raise ValueError(
+                    f"Group-invariant parameter mismatch for node '{node_name}', "
+                    f"field '{field_name}', class '{class_label}', group_id '{gid}'."
+                )
 
 
 def _series_to_strict_int64(series: pd.Series, *, name: str) -> NDArray[np.int64]:

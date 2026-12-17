@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 
 import numpy as np
@@ -1155,3 +1156,141 @@ def test_lightcurvelynx_simulate_lightcurves_integration() -> None:
     assert float(ct.observations["flux_perfect"].min()) >= 0.0
     assert "src.redshift" in ct.params["glSNIa"].columns
     assert "sn.redshift" in ct.params["SNIa"].columns
+
+
+def test_validate_group_invariant_params_vectorized_scale_and_edge_cases() -> None:
+    """Vectorized scalar group-invariant check handles 100k systems in <1s and all scalar dtypes."""
+    # Edge cases across Arrow, nullable pandas, and NumPy scalar dtypes (plus reordered params index)
+    comps = pd.DataFrame(
+        {
+            "truth_id": np.array([10, 20, 30, 40, 50], dtype=np.int64),
+            "class_label": pd.Series(["glSNIa"] * 5, dtype=pd.StringDtype()),
+            "group_id": pd.Series(["g0", "g0", "g0", "g1", "g1"], dtype=pd.StringDtype()),
+        }
+    )
+    # Intentionally reverse params index order to verify alignment by truth_id
+    rev_idx = pd.Index([50, 40, 30, 20, 10], name="truth_id")
+    params_df = pd.DataFrame(
+        {
+            "src.arrow_flt": pd.Series(
+                pa.array([1.5, 1.5, float("nan"), None, float("nan")], type=pa.float64()),
+                dtype=pd.ArrowDtype(pa.float64()),
+                index=rev_idx,
+            ),
+            "src.arrow_int": pd.Series(
+                pa.array([(1 << 53) + 1, (1 << 53) + 1, None, None, None], type=pa.int64()),
+                dtype=pd.ArrowDtype(pa.int64()),
+                index=rev_idx,
+            ),
+            "src.arrow_str": pd.Series(
+                pa.array(["galA", "galA", None, None, None], type=pa.string()),
+                dtype=pd.ArrowDtype(pa.string()),
+                index=rev_idx,
+            ),
+            "src.arrow_bool": pd.Series(
+                pa.array([True, True, False, False, False], type=pa.bool_()),
+                dtype=pd.ArrowDtype(pa.bool_()),
+                index=rev_idx,
+            ),
+            "src.arrow_null": pd.Series(
+                pa.array([None, None, None, None, None], type=pa.null()),
+                dtype=pd.ArrowDtype(pa.null()),
+                index=rev_idx,
+            ),
+            "src.pd_int": pd.Series(
+                [(1 << 53) + 2, (1 << 53) + 2, pd.NA, pd.NA, pd.NA],
+                dtype=pd.Int64Dtype(),
+                index=rev_idx,
+            ),
+            "src.pd_flt": pd.Series(
+                [2.5, 2.5, np.nan, pd.NA, np.nan],
+                dtype=pd.Float64Dtype(),
+                index=rev_idx,
+            ),
+            "src.pd_bool": pd.Series(
+                [False, False, pd.NA, pd.NA, pd.NA],
+                dtype=pd.BooleanDtype(),
+                index=rev_idx,
+            ),
+            "src.pd_str": pd.Series(
+                ["s1", "s1", pd.NA, pd.NA, pd.NA],
+                dtype=pd.StringDtype(),
+                index=rev_idx,
+            ),
+            "src.np_flt": pd.Series([3.0, 3.0, np.nan, np.nan, np.nan], dtype=np.float64, index=rev_idx),
+            "src.np_int": pd.Series([7, 7, 9, 9, 9], dtype=np.int64, index=rev_idx),
+            "src.np_bool": pd.Series([True, True, False, False, False], dtype=np.bool_, index=rev_idx),
+        },
+        index=rev_idx,
+    )
+    validate_group_invariant_params(comps, {"glSNIa": params_df}, {"glSNIa": ("src.*",)})
+
+    # Detect NaN vs finite mismatch on Arrow float64
+    bad_nan = params_df.copy()
+    bad_nan["src.arrow_flt"] = pd.Series(
+        pa.array([1.5, 1.5, 0.0, None, float("nan")], type=pa.float64()),
+        dtype=pd.ArrowDtype(pa.float64()),
+        index=rev_idx,
+    )
+    with pytest.raises(ValueError, match="src.arrow_flt.*glSNIa.*g0"):
+        validate_group_invariant_params(comps, {"glSNIa": bad_nan}, {"glSNIa": ("src.arrow_flt",)})
+
+    # Detect >2**53 adjacent int mismatch on Arrow int64
+    bad_int = params_df.copy()
+    bad_int["src.arrow_int"] = pd.Series(
+        pa.array([(1 << 53) + 1, 1 << 53, None, None, None], type=pa.int64()),
+        dtype=pd.ArrowDtype(pa.int64()),
+        index=rev_idx,
+    )
+    with pytest.raises(ValueError, match="src.arrow_int.*glSNIa.*g1"):
+        validate_group_invariant_params(comps, {"glSNIa": bad_int}, {"glSNIa": ("src.arrow_int",)})
+
+    # Scale test: 100,000 lensed systems (200,000 components) validated in < 1.0 s
+    n_systems = 100_000
+    n_rows = 2 * n_systems
+    truth_ids = np.arange(n_rows, dtype=np.int64)
+    sys_ids = np.repeat(np.arange(n_systems, dtype=np.int64), 2)
+    gids = pd.Series([f"glSNIa:r0:{k}" for k in sys_ids], dtype=pd.StringDtype())
+    large_comps = pd.DataFrame(
+        {
+            "truth_id": truth_ids,
+            "class_label": pd.Series(["glSNIa"] * n_rows, dtype=pd.StringDtype()),
+            "group_id": gids,
+        }
+    )
+    z_vals = np.repeat(np.linspace(0.1, 1.5, n_systems, dtype=np.float64), 2)
+    z_vals[0:2] = np.nan
+    big_int = np.repeat(np.arange(n_systems, dtype=np.int64) + (1 << 53), 2)
+    large_params = pd.DataFrame(
+        {
+            "src.z": pd.Series(pa.array(z_vals), dtype=pd.ArrowDtype(pa.float64()), index=truth_ids),
+            "src.key": pd.Series(pa.array(big_int), dtype=pd.ArrowDtype(pa.int64()), index=truth_ids),
+            "lens.theta_e": pd.Series(z_vals + 0.5, dtype=np.float64, index=truth_ids),
+        },
+        index=pd.Index(truth_ids, name="truth_id"),
+    )
+
+    t0 = time.perf_counter()
+    validate_group_invariant_params(
+        large_comps,
+        {"glSNIa": large_params},
+        {"glSNIa": ("src.*", "lens.theta_e")},
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, f"100k-system group-invariant validation took {elapsed:.2f}s (expected < 1.0s)"
+
+    # Single mismatch in system #99,999 must be caught quickly and name the exact group_id
+    bad_z = z_vals.copy()
+    bad_z[-1] += 1e-6
+    large_params_bad = large_params.copy()
+    large_params_bad["src.z"] = pd.Series(
+        pa.array(bad_z), dtype=pd.ArrowDtype(pa.float64()), index=large_params.index
+    )
+    t1 = time.perf_counter()
+    with pytest.raises(ValueError, match="src.z.*glSNIa.*glSNIa:r0:99999"):
+        validate_group_invariant_params(
+            large_comps,
+            {"glSNIa": large_params_bad},
+            {"glSNIa": ("src.z",)},
+        )
+    assert time.perf_counter() - t1 < 1.0
