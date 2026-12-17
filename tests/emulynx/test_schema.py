@@ -13,7 +13,9 @@ from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
 from lightcurvelynx.obstable.obs_table import ObsTable
 from nested_pandas import NestedFrame
 
-from emulynx.components import build_component_table
+from emulynx.components import ComponentTable, build_component_table
+from emulynx.exceptions import RegionBorderError
+from emulynx.hats_io import objects_in_region_mask
 from emulynx.pipeline_emulator import SceneExecutionResult
 from emulynx.sampler import sky_to_tangent, tangent_to_sky
 from emulynx.schema import (
@@ -805,3 +807,387 @@ def test_review_regressions_half_nan_forced_dups_strict_links_and_64bit_ints(
     assert int(lc_flat["big_u"].iloc[0]) == big_u64
     assert pd.isna(lc_flat["big_i"].iloc[1])
     assert pd.isna(lc_flat["big_u"].iloc[1])
+
+
+def test_assemble_region_output_border_filtering_and_payload_pruning(
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Border filtering keeps only in-region objects, assigns contiguous ranks, and prunes payloads."""
+    dec_edge = math.degrees(math.asin(2.0 / 3.0))
+    ra_s0, dec_s0 = 0.0, dec_edge - 50.0 / 3600.0  # firmly inside (0, 4)
+    ra_s1_comp, dec_s1_comp = 0.0, dec_edge - 2.0 / 3600.0  # inside (0, 4), 2" south of edge
+    ra_s1_obj, dec_s1_obj = 0.0, dec_edge + 3.0 / 3600.0  # shifted 5" north into (0, 0)
+    obstable = ObsTable(
+        pd.DataFrame({"ra": [0.0], "dec": [dec_edge], "time": [60000.0], "filter": ["r"]}),
+        pixel_scale=0.2,
+        survey_name="border_test",
+    )
+
+    nf0 = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": ra_s0,
+                "dec": dec_s0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 0},
+                ],
+            }
+        ]
+    )
+    nf1 = make_nested_frame(
+        [
+            {
+                "id": 1,
+                "ra": ra_s1_comp,
+                "dec": dec_s1_comp,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 120.0, "survey_idx": 0, "obs_idx": 0},
+                ],
+            }
+        ]
+    )
+    ct0 = build_component_table({"SNIa": nf0}, survey_idx=0)
+    ct1 = build_component_table({"SNIa": nf1}, survey_idx=0)
+
+    v0 = VisitContext(
+        obs_idx=0, mjd=60000.0, filter="r", pixel_scale=0.2, rotation=0.0, psf_sigma=0.3, sigma_f=None
+    )
+
+    objs0 = pd.DataFrame(
+        {
+            "scene_id": [0],
+            "local_object_id": [0],
+            "ra": [ra_s0],
+            "dec": [dec_s0],
+            "ra_err": [0.02],
+            "dec_err": [0.02],
+            "n_detections": [1],
+            "first_mjd": [60000.0],
+            "last_mjd": [60000.0],
+        }
+    )
+    hist0 = SceneHistory()
+    hist0._append_visit(
+        v0,
+        pd.DataFrame(
+            {
+                "scene_id": [0],
+                "obs_idx": [0],
+                "ra": [ra_s0],
+                "dec": [dec_s0],
+                "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+            }
+        ),
+        None,
+        objs0,
+        scene_id=0,
+    )
+    payloads0 = [
+        _PendingPayload(
+            stage_index=1,
+            stage_key="det",
+            row_ref=DetectionRowRef(0, "obs_idx", 0),
+            payload="s0_det",
+            registration_seq=0,
+            resolved_history_det_idx=0,
+        ),
+        _PendingPayload(
+            stage_index=2,
+            stage_key="obj",
+            row_ref=ObjectRowRef(0, obs_idx=0),
+            payload="s0_obj",
+            registration_seq=1,
+        ),
+    ]
+
+    objs1 = pd.DataFrame(
+        {
+            "scene_id": [1],
+            "local_object_id": [0],
+            "ra": [ra_s1_obj],
+            "dec": [dec_s1_obj],
+            "ra_err": [0.02],
+            "dec_err": [0.02],
+            "n_detections": [1],
+            "first_mjd": [60000.0],
+            "last_mjd": [60000.0],
+        }
+    )
+    hist1 = SceneHistory()
+    hist1._append_visit(
+        v0,
+        pd.DataFrame(
+            {
+                "scene_id": [1],
+                "obs_idx": [0],
+                "ra": [ra_s1_obj],
+                "dec": [dec_s1_obj],
+                "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+            }
+        ),
+        None,
+        objs1,
+        scene_id=1,
+    )
+    payloads1 = [
+        _PendingPayload(
+            stage_index=1,
+            stage_key="det",
+            row_ref=DetectionRowRef(0, "obs_idx", 0),
+            payload="s1_det",
+            registration_seq=0,
+            resolved_history_det_idx=0,
+        ),
+        _PendingPayload(
+            stage_index=2,
+            stage_key="obj",
+            row_ref=ObjectRowRef(0, obs_idx=0),
+            payload="s1_obj",
+            registration_seq=1,
+        ),
+    ]
+
+    scene_results = [
+        SceneExecutionResult(0, ct0, objs0, None, hist0, {}, payloads0),
+        SceneExecutionResult(1, ct1, objs1, None, hist1, {}, payloads1),
+    ]
+
+    # Region (0, 4) keeps ONLY Scene 0 and its payloads; Scene 1 + payloads are pruned.
+    f4, p4 = assemble_region_output(
+        scene_results,
+        declared_columns=(),
+        obstable=obstable,
+        stamp_size=51,
+        region=(0, 4),
+        n_stages=3,
+        margin=10.0,
+    )
+    assert len(f4) == 1
+    assert int(f4["object_id"].iloc[0]) == encode_object_id(0, 4, 0)
+    assert float(f4["dec"].iloc[0]) == pytest.approx(dec_s0)
+    assert [rp.payload for rp in p4[1]] == ["s0_det"]
+    assert [rp.payload for rp in p4[2]] == ["s0_obj"]
+
+    # Region (0, 0) on the exact same scene_results keeps ONLY Scene 1 and its payloads.
+    f0, p0 = assemble_region_output(
+        scene_results,
+        declared_columns=(),
+        obstable=obstable,
+        stamp_size=51,
+        region=(0, 0),
+        n_stages=3,
+        margin=10.0,
+    )
+    assert len(f0) == 1
+    assert int(f0["object_id"].iloc[0]) == encode_object_id(0, 0, 0)
+    assert float(f0["dec"].iloc[0]) == pytest.approx(dec_s1_obj)
+    assert [rp.payload for rp in p0[1]] == ["s1_det"]
+    assert [rp.payload for rp in p0[2]] == ["s1_obj"]
+
+
+def test_assemble_region_output_border_errors_and_boundary_tolerance(
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Out-of-margin, invalid-coord, and 0-component objects raise RegionBorderError; exact bounds pass."""
+    obstable = ObsTable(
+        pd.DataFrame(
+            {
+                "ra": [180.0, 45.5, 0.0],
+                "dec": [0.0, 0.0, 89.5],
+                "time": [60000.0, 60001.0, 60002.0],
+                "filter": ["r", "r", "r"],
+            }
+        ),
+        pixel_scale=0.2,
+        survey_name="border_err_test",
+    )
+
+    def _single_scene(
+        comp_ra: float,
+        comp_dec: float,
+        obj_ra: float,
+        obj_dec: float,
+        *,
+        obs_idx: int = 0,
+        promoted: bool = False,
+    ) -> SceneExecutionResult:
+        mjd_val = 60000.0 + float(obs_idx)
+        v_ctx = VisitContext(
+            obs_idx=obs_idx,
+            mjd=mjd_val,
+            filter="r",
+            pixel_scale=0.2,
+            rotation=0.0,
+            psf_sigma=0.3,
+            sigma_f=None,
+        )
+        nf = make_nested_frame(
+            [
+                {
+                    "id": 0,
+                    "ra": comp_ra,
+                    "dec": comp_dec,
+                    "lightcurve": [
+                        {
+                            "mjd": mjd_val,
+                            "filter": "r",
+                            "flux_perfect": 100.0,
+                            "survey_idx": 0,
+                            "obs_idx": obs_idx,
+                        },
+                    ],
+                }
+            ]
+        )
+        ct = build_component_table({"SNIa": nf}, survey_idx=0)
+        hist = SceneHistory()
+        if promoted:
+            hist._append_visit(
+                v_ctx,
+                pd.DataFrame({"scene_id": [0], "obs_idx": [obs_idx], "ra": [obj_ra], "dec": [obj_dec]}),
+                None,
+                None,
+                scene_id=0,
+            )
+            return SceneExecutionResult(0, ct, None, None, hist, {}, [])
+        objs = pd.DataFrame(
+            {
+                "scene_id": [0],
+                "local_object_id": [0],
+                "ra": [obj_ra],
+                "dec": [obj_dec],
+                "ra_err": [0.02],
+                "dec_err": [0.02],
+                "n_detections": [1],
+                "first_mjd": [mjd_val],
+                "last_mjd": [mjd_val],
+            }
+        )
+        hist._append_visit(
+            v_ctx,
+            pd.DataFrame(
+                {
+                    "scene_id": [0],
+                    "obs_idx": [obs_idx],
+                    "ra": [obj_ra],
+                    "dec": [obj_dec],
+                    "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+                }
+            ),
+            None,
+            objs,
+            scene_id=0,
+        )
+        return SceneExecutionResult(0, ct, objs, None, hist, {}, [])
+
+    # 1. Explicit object shifted 10.5" > margin=10.0" raises RegionBorderError (even if inside region).
+    with pytest.raises(RegionBorderError, match="margin"):
+        assemble_region_output(
+            [_single_scene(180.0, 0.0, 180.0 + 10.5 / 3600.0, 0.0, obs_idx=0)],
+            declared_columns=(),
+            obstable=obstable,
+            stamp_size=51,
+            region=(0, 6),
+            n_stages=1,
+            margin=10.0,
+        )
+
+    # 2. Promoted unassociated detection shifted 10.5" > margin=10.0" raises RegionBorderError.
+    with pytest.raises(RegionBorderError, match="margin"):
+        assemble_region_output(
+            [_single_scene(180.0, 0.0, 180.0 + 10.5 / 3600.0, 0.0, obs_idx=0, promoted=True)],
+            declared_columns=(),
+            obstable=obstable,
+            stamp_size=51,
+            region=(0, 6),
+            n_stages=1,
+            margin=10.0,
+        )
+
+    # 3. Non-finite coordinates and |dec| > 90 raise RegionBorderError.
+    for bad_ra, bad_dec in ((float("nan"), 0.0), (0.0, float("inf")), (180.0, 90.5), (180.0, -90.5)):
+        with pytest.raises(RegionBorderError):
+            assemble_region_output(
+                [_single_scene(180.0, 0.0, bad_ra, bad_dec, obs_idx=0)],
+                declared_columns=(),
+                obstable=obstable,
+                stamp_size=51,
+                region=(0, 6),
+                n_stages=1,
+                margin=10.0,
+            )
+
+    # 4. Object in a 0-component scene raises RegionBorderError.
+    empty_ct = ComponentTable(
+        survey_idx=0,
+        components=build_component_table(
+            {"SNIa": make_nested_frame([{"id": 0, "ra": 0.0, "dec": 0.0, "lightcurve": []}])}, survey_idx=0
+        ).components,
+        observations=build_component_table(
+            {"SNIa": make_nested_frame([{"id": 0, "ra": 0.0, "dec": 0.0, "lightcurve": []}])}, survey_idx=0
+        ).observations,
+        params={},
+    )
+    sr_zero_comp = _single_scene(180.0, 0.0, 180.0, 0.0, obs_idx=0)
+    sr_zero_comp = SceneExecutionResult(0, empty_ct, sr_zero_comp.objects, None, sr_zero_comp.history, {}, [])
+    with pytest.raises(RegionBorderError):
+        assemble_region_output(
+            [sr_zero_comp],
+            declared_columns=(),
+            obstable=obstable,
+            stamp_size=51,
+            region=(0, 6),
+            n_stages=1,
+            margin=10.0,
+        )
+
+    # 5. Exact float-boundary displacement: (45, 0) -> (46, 0) passes at margin=3600.0".
+    f_1deg, _ = assemble_region_output(
+        [_single_scene(45.0, 0.0, 46.0, 0.0, obs_idx=1)],
+        declared_columns=(),
+        obstable=obstable,
+        stamp_size=51,
+        region=(0, 5),
+        n_stages=1,
+        margin=3600.0,
+    )
+    assert len(f_1deg) == 1
+
+    # 6. Review Focus #2: margin=0.0 passes exact pole equivalence (0, 90) -> (90, 90), rejects tiny shift.
+    pole_reg = (0, 0)
+    assert objects_in_region_mask(np.array([0.0]), np.array([90.0]), pole_reg).tolist() == [True]
+    f_pole, _ = assemble_region_output(
+        [_single_scene(0.0, 90.0, 90.0, 90.0, obs_idx=2)],
+        declared_columns=(),
+        obstable=obstable,
+        stamp_size=51,
+        region=pole_reg,
+        n_stages=1,
+        margin=0.0,
+    )
+    assert len(f_pole) == 1
+
+    with pytest.raises(RegionBorderError):
+        assemble_region_output(
+            [_single_scene(180.0, 0.0, 180.0 + 1e-4 / 3600.0, 0.0, obs_idx=0)],
+            declared_columns=(),
+            obstable=obstable,
+            stamp_size=51,
+            region=(0, 6),
+            n_stages=1,
+            margin=0.0,
+        )
+
+    # 7. Invalid margin argument raises ValueError.
+    for bad_margin in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="margin"):
+            assemble_region_output(
+                [],
+                declared_columns=(),
+                obstable=obstable,
+                stamp_size=51,
+                region=(0, 0),
+                n_stages=1,
+                margin=bad_margin,  # type: ignore[arg-type]
+            )
