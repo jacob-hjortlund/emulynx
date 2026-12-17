@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import math
 import pickle
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
 from lightcurvelynx.obstable.obs_table import ObsTable
+from lightcurvelynx.survey_info import SurveyInfo
+from nested_pandas import NestedFrame
 
-from emulynx.sampler import FWHM_TO_SIGMA, compute_psf_sigma
+from emulynx.components import build_component_table
+from emulynx.exceptions import WorkspaceAccessError
+from emulynx.sampler import FWHM_TO_SIGMA, KeyedSampler, compute_psf_sigma
 from emulynx.workspace import (
     FORBIDDEN_STAGE_COLUMN_NAMES,
     FRAMEWORK_PROVIDED_PRODUCTS,
@@ -28,6 +34,7 @@ from emulynx.workspace import (
     SceneContext,
     SceneHistory,
     VisitContext,
+    Workspace,
     empty_candidates_frame,
     empty_detection_links_frame,
     empty_detections_frame,
@@ -335,3 +342,371 @@ def test_gaussian_psf_model(simple_obstable: ObsTable, seeing_only_obstable: Obs
         PSFGridSpec(shape=(11, 11), pixel_scale=-0.2)
     with pytest.raises(ValueError):
         PSFGridSpec(shape=(11, 11), pixel_scale=0.2, oversampling=0)
+
+
+class _DummyStage:
+    """Minimal stage-like test double for exercising Workspace contracts directly."""
+
+    def __init__(
+        self,
+        *,
+        scope: str = "visit",
+        on_demand: bool = False,
+        reads: tuple[str, ...] = (),
+        writes: tuple[str, ...] = (),
+        fn: Callable[[Workspace], None] | None = None,
+    ) -> None:
+        self.scope = scope
+        self.on_demand = on_demand
+        self.reads = reads
+        self.writes = writes
+        self._fn = fn
+        self.calls: int = 0
+
+    def run(self, work: Workspace) -> None:
+        self.calls += 1
+        if self._fn is not None:
+            self._fn(work)
+
+
+def _make_workspace(
+    simple_obstable: ObsTable,
+    make_nested_frame: Callable[..., NestedFrame],
+    *,
+    extra_lifetimes: dict[str, Any] | None = None,
+) -> Workspace:
+    """Build a minimal valid Workspace for unit testing."""
+    nf = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 180.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 0},
+                    {"mjd": 60001.0, "filter": "g", "flux_perfect": 120.0, "survey_idx": 0, "obs_idx": 1},
+                ],
+            }
+        ]
+    )
+    ct = build_component_table({"SNIa": nf}, survey_idx=0)
+    survey_info = SurveyInfo(
+        simple_obstable, passbands=None, noise_model=None, survey_name="none", validate=False
+    )
+    sampler = KeyedSampler(seed=7, survey_name="none", obstable=simple_obstable)
+    lifetimes = {k: v.lifetime for k, v in STANDARD_PRODUCTS.items()}
+    if extra_lifetimes:
+        lifetimes.update(extra_lifetimes)
+    return Workspace(
+        components=ct,
+        survey_info=survey_info,
+        sampler=sampler,
+        stamp_size=51,
+        scene=SceneContext(scene_id=0, region=(0, 0)),
+        product_lifetimes=lifetimes,
+    )
+
+
+def test_workspace_guard_outside_stage_and_undeclared_access(
+    simple_obstable: ObsTable,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Workspace blocks access outside active stage frames, undeclared reads/writes, and read-only writes."""
+    work = _make_workspace(simple_obstable, make_nested_frame)
+    assert work.stamp_size == 51
+    assert work.stage_dir is None
+    assert work.visit is None
+
+    with pytest.raises(WorkspaceAccessError):
+        _ = work["components"]
+    with pytest.raises(WorkspaceAccessError):
+        work["detections"] = empty_detections_frame()
+    with pytest.raises(WorkspaceAccessError):
+        work.defer_payload("k", ObjectRowRef(0), "p")
+    with pytest.raises(WorkspaceAccessError):
+        work.add_nested_rows("tbl", [{"local_object_id": 0}])
+
+    st = _DummyStage(reads=("components",), writes=("detections",))
+    with work._stage_scope(
+        1, st, reads=frozenset({"components"}), writes=frozenset({"detections"}), nested_specs={}
+    ):
+        assert len(work["components"]) == 1
+        with pytest.raises(WorkspaceAccessError, match="_DummyStage.*objects"):
+            _ = work["objects"]
+        with pytest.raises(WorkspaceAccessError, match="_DummyStage.*forced"):
+            work["forced"] = empty_forced_frame()
+        with pytest.raises(WorkspaceAccessError, match="read-only"):
+            work["components"] = None
+        with pytest.raises(WorkspaceAccessError, match="read-only"):
+            work["history"] = None
+
+    # Unwritten scene product returns None; unwritten visit product raises WorkspaceAccessError
+    reader = _DummyStage(reads=("objects", "detections"))
+    with work._stage_scope(
+        2, reader, reads=frozenset({"objects", "detections"}), writes=frozenset(), nested_specs={}
+    ):
+        assert work["objects"] is None
+        with pytest.raises(WorkspaceAccessError, match="detections"):
+            _ = work["detections"]
+
+
+def test_workspace_readonly_dataframe_mutation_isolation(
+    simple_obstable: ObsTable,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Read-only DataFrame access returns a deep copy preventing in-place mutation under pandas>=2.2."""
+    work = _make_workspace(simple_obstable, make_nested_frame)
+    writer = _DummyStage(writes=("detections",))
+    det = pd.DataFrame({"scene_id": [0], "obs_idx": [0], "flux": [50.0]})
+    with work._stage_scope(1, writer, reads=frozenset(), writes=frozenset({"detections"}), nested_specs={}):
+        work["detections"] = det
+
+    # Pure reader cannot mutate workspace's stored detections via .loc in-place edit
+    pure_reader = _DummyStage(reads=("detections",))
+    with work._stage_scope(
+        2, pure_reader, reads=frozenset({"detections"}), writes=frozenset(), nested_specs={}
+    ):
+        view = work["detections"]
+        view.loc[0, "flux"] = -999.0
+
+    # Reader+writer sees uncorrupted 50.0 and can update directly
+    rw_stage = _DummyStage(reads=("detections",), writes=("detections",))
+    with work._stage_scope(
+        3, rw_stage, reads=frozenset({"detections"}), writes=frozenset({"detections"}), nested_specs={}
+    ):
+        df = work["detections"]
+        assert df.loc[0, "flux"] == pytest.approx(50.0)
+
+
+def test_workspace_nested_on_demand_unset_none_and_scene_cache(
+    simple_obstable: ObsTable,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Nested 4-deep on_demand preserves visit=None in scene stages, respects explicit None, and caches."""
+    work = _make_workspace(
+        simple_obstable,
+        make_nested_frame,
+        extra_lifetimes={"_tmpl_cache": "scene"},
+    )
+    observed_visits: dict[str, VisitContext | None] = {}
+
+    def run_a(w: Workspace) -> None:
+        observed_visits["A"] = w.visit
+        w["static_light"] = "static_cache"
+
+    def run_b(w: Workspace) -> None:
+        observed_visits["B"] = w.visit
+        # Self-read of unwritten scene cache returns None without re-triggering (Review Focus #1)
+        cache = w["_tmpl_cache"]
+        if cache is None:
+            cache = {"built": 0}
+        assert w["static_light"] == "static_cache"
+        cache["built"] += 1
+        w["_tmpl_cache"] = cache
+        w["template"] = f"tmpl_{cache['built']}"
+
+    def run_c(w: Workspace) -> None:
+        observed_visits["C"] = w.visit
+        tmpl = w["template"]
+        w["difference_image"] = f"diff({tmpl})"
+
+    def run_d(w: Workspace) -> None:
+        observed_visits["D"] = w.visit
+        assert w["difference_image"] == f"diff(tmpl_{stage_b.calls})"
+        # Second read in same visit must NOT re-trigger C or B
+        assert w["difference_image"] == f"diff(tmpl_{stage_b.calls})"
+
+    stage_a = _DummyStage(scope="scene", on_demand=True, writes=("static_light",), fn=run_a)
+    stage_b = _DummyStage(
+        scope="visit",
+        on_demand=True,
+        reads=("static_light", "_tmpl_cache"),
+        writes=("template", "_tmpl_cache"),
+        fn=run_b,
+    )
+    stage_c = _DummyStage(
+        scope="visit",
+        on_demand=True,
+        reads=("template",),
+        writes=("difference_image",),
+        fn=run_c,
+    )
+    stage_d = _DummyStage(scope="visit", reads=("difference_image",), fn=run_d)
+
+    work._register_on_demand(
+        "static_light",
+        stage_index=1,
+        stage=stage_a,
+        reads=frozenset(),
+        writes=frozenset({"static_light"}),
+        nested_specs={},
+        scope="scene",
+    )
+    for prod in ("template", "_tmpl_cache"):
+        work._register_on_demand(
+            prod,
+            stage_index=2,
+            stage=stage_b,
+            reads=frozenset({"static_light", "_tmpl_cache"}),
+            writes=frozenset({"template", "_tmpl_cache"}),
+            nested_specs={},
+            scope="visit",
+        )
+    work._register_on_demand(
+        "difference_image",
+        stage_index=3,
+        stage=stage_c,
+        reads=frozenset({"template"}),
+        writes=frozenset({"difference_image"}),
+        nested_specs={},
+        scope="visit",
+    )
+
+    v0 = VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None)
+    v1 = VisitContext(1, 60001.0, "g", 0.2, 0.0, 0.4, None)
+
+    work._set_visit(v0)
+    with work._stage_scope(
+        4, stage_d, reads=frozenset({"difference_image"}), writes=frozenset(), nested_specs={}
+    ):
+        stage_d.run(work)
+
+    assert stage_a.calls == 1
+    assert stage_b.calls == 1
+    assert stage_c.calls == 1
+    assert observed_visits["A"] is None
+    assert observed_visits["B"] == v0
+    assert observed_visits["C"] == v0
+    assert observed_visits["D"] == v0
+
+    # Visit 2: visit products clear, scene products (static_light & _tmpl_cache) persist!
+    work._clear_visit_products()
+    work._set_visit(v1)
+    with work._stage_scope(
+        4, stage_d, reads=frozenset({"difference_image"}), writes=frozenset(), nested_specs={}
+    ):
+        stage_d.run(work)
+
+    assert stage_a.calls == 1  # scene-lifetime product was NOT recomputed
+    assert stage_b.calls == 2  # visit-lifetime template re-triggered and saw persisted _tmpl_cache
+    assert stage_c.calls == 2
+    assert work._get_internal("_tmpl_cache") == {"built": 2}
+
+    # Explicit None written by an on_demand stage must NOT re-trigger on second read
+    none_calls = 0
+
+    def write_none(w: Workspace) -> None:
+        nonlocal none_calls
+        none_calls += 1
+        w["science_image"] = None
+
+    none_stage = _DummyStage(scope="visit", on_demand=True, writes=("science_image",), fn=write_none)
+    work._register_on_demand(
+        "science_image",
+        stage_index=5,
+        stage=none_stage,
+        reads=frozenset(),
+        writes=frozenset({"science_image"}),
+        nested_specs={},
+        scope="visit",
+    )
+    reader_none = _DummyStage(reads=("science_image",))
+    with work._stage_scope(
+        6, reader_none, reads=frozenset({"science_image"}), writes=frozenset(), nested_specs={}
+    ):
+        assert work["science_image"] is None
+        assert work["science_image"] is None
+    assert none_calls == 1
+
+    # On-demand stage failing to write its requested product raises WorkspaceAccessError
+    broken_stage = _DummyStage(scope="visit", on_demand=True, writes=("warped_template",), fn=lambda _w: None)
+    work._register_on_demand(
+        "warped_template",
+        stage_index=7,
+        stage=broken_stage,
+        reads=frozenset(),
+        writes=frozenset({"warped_template"}),
+        nested_specs={},
+        scope="visit",
+    )
+    reader_broken = _DummyStage(reads=("warped_template",))
+    with work._stage_scope(
+        8, reader_broken, reads=frozenset({"warped_template"}), writes=frozenset(), nested_specs={}
+    ):
+        with pytest.raises(WorkspaceAccessError, match="without writing"):
+            _ = work["warped_template"]
+
+
+def test_workspace_defer_payload_and_add_nested_rows(
+    simple_obstable: ObsTable,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Workspace validates add_nested_rows schemas and resolves/discards DetectionRowRef payloads."""
+    work = _make_workspace(simple_obstable, make_nested_frame)
+    nested_spec = ColumnSpec(
+        "band_updates",
+        "nested",
+        subcolumns={"obs_idx": np.int64, "filter": str, "flux_mean": np.float64},
+    )
+    st = _DummyStage(writes=("detections",))
+
+    with work._stage_scope(
+        1,
+        st,
+        reads=frozenset(),
+        writes=frozenset({"detections"}),
+        nested_specs={"band_updates": nested_spec},
+    ):
+        # Undeclared table rejected
+        with pytest.raises(WorkspaceAccessError, match="unknown_tbl"):
+            work.add_nested_rows("unknown_tbl", [{"local_object_id": 0}])
+        # Missing local_object_id rejected
+        with pytest.raises(WorkspaceAccessError, match="local_object_id"):
+            work.add_nested_rows("band_updates", [{"obs_idx": 0}])
+        # Undeclared subcolumn rejected
+        with pytest.raises(WorkspaceAccessError, match="bogus"):
+            work.add_nested_rows("band_updates", [{"local_object_id": 0, "bogus": 1.0}])
+
+        # Omitted declared subcolumn filled with NA/NaN; non-contiguous DataFrame index handled
+        rows_df = pd.DataFrame({"local_object_id": [0], "obs_idx": [1]}, index=[99])
+        work.add_nested_rows("band_updates", rows_df)
+        rows_df.loc[99, "obs_idx"] = -1  # verify deep-copy isolation
+
+        # Register two DetectionRowRef payloads (one survives, one dropped by vetting) + one ObjectRowRef
+        work.defer_payload(
+            "stamps", DetectionRowRef(obs_idx=0, column="_det_key", value="keep"), "payload_keep"
+        )
+        work.defer_payload(
+            "stamps", DetectionRowRef(obs_idx=0, column="_det_key", value="drop"), "payload_drop"
+        )
+        work.defer_payload(
+            "forced", ObjectRowRef(local_object_id=0, obs_idx=0, skip_if_detected=True), "payload_f"
+        )
+
+    snap = work._nested_rows_snapshot()
+    assert len(snap["band_updates"]) == 1
+    chunk = snap["band_updates"][0]
+    assert list(chunk.index) == [0]
+    assert int(chunk.loc[0, "obs_idx"]) == 1
+    assert pd.isna(chunk.loc[0, "filter"])
+    assert pd.isna(chunk.loc[0, "flux_mean"])
+
+    # Visit end: filtered DataFrame with non-contiguous index [5] keeps only "_det_key == 'keep'"
+    surviving = pd.DataFrame(
+        {"scene_id": [0], "obs_idx": [0], "ra": [180.0], "dec": [0.0], "_det_key": ["keep"]},
+        index=[5],
+    )
+    work._resolve_visit_detection_payloads(obs_idx=0, det_df=surviving, det_start_idx=10)
+    finalized = work._finalize_scene_payloads()
+    assert len(finalized) == 2
+    assert finalized[0].payload == "payload_keep"
+    assert finalized[0].resolved_history_det_idx == 10
+    assert finalized[1].payload == "payload_f"
+
+    # Duplicate matching rows for a DetectionRowRef must raise WorkspaceAccessError
+    work2 = _make_workspace(simple_obstable, make_nested_frame)
+    with work2._stage_scope(1, st, reads=frozenset(), writes=frozenset(), nested_specs={}):
+        work2.defer_payload("stamps", DetectionRowRef(obs_idx=0, column="_det_key", value="dup"), "p")
+    dup_df = pd.DataFrame({"_det_key": ["dup", "dup"]}, index=[2, 8])
+    with pytest.raises(WorkspaceAccessError, match="multiple"):
+        work2._resolve_visit_detection_payloads(obs_idx=0, det_df=dup_df, det_start_idx=0)

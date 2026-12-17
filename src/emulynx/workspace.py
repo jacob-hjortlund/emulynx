@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -13,10 +15,13 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 from lightcurvelynx.obstable.obs_table import ObsTable
+from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import ArrayLike, NDArray
 from scipy.special import erf
 
-from .sampler import FWHM_TO_SIGMA, compute_psf_sigma
+from .components import ComponentTable
+from .exceptions import WorkspaceAccessError
+from .sampler import FWHM_TO_SIGMA, KeyedSampler, compute_psf_sigma
 
 __all__ = [
     "FORBIDDEN_STAGE_COLUMN_NAMES",
@@ -37,6 +42,7 @@ __all__ = [
     "SceneContext",
     "SceneHistory",
     "VisitContext",
+    "Workspace",
     "empty_candidates_frame",
     "empty_detection_links_frame",
     "empty_detections_frame",
@@ -1218,3 +1224,658 @@ class GaussianPSFModel(PSFModel):
         if not math.isfinite(total) or total <= 0.0:
             raise ValueError("Rendered GaussianPSFModel has non-positive total weight on the requested grid.")
         return np.asarray(img / total, dtype=np.float64)
+
+
+_UNSET: Any = object()
+"""Internal sentinel distinguishing an unwritten product from an explicitly written ``None``."""
+
+
+@dataclass(frozen=True)
+class _ActiveFrame:
+    """Stack frame tracking the currently executing stage and its declared workspace permissions."""
+
+    stage_index: int
+    stage: Any
+    reads: frozenset[str]
+    writes: frozenset[str]
+    nested_specs: Mapping[str, ColumnSpec]
+    saved_visit: VisitContext | None
+
+
+@dataclass(frozen=True)
+class _OnDemandEntry:
+    """Registered lazy producer for a product within the active scene or visit-loop block."""
+
+    stage_index: int
+    stage: Any
+    reads: frozenset[str]
+    writes: frozenset[str]
+    nested_specs: Mapping[str, ColumnSpec]
+    scope: str
+
+
+@dataclass
+class _PendingPayload:
+    """Internal deferred payload record awaiting visit/scene/region survival resolution."""
+
+    stage_index: int
+    stage_key: str
+    row_ref: DetectionRowRef | ObjectRowRef
+    payload: Any
+    registration_seq: int
+    resolved_history_det_idx: int | None = None
+
+
+def _cast_series_to_dtype(values: pd.Series, dtype: Any) -> pd.Series:
+    """Cast a pandas Series to a normalized nullable output dtype cleanly.
+
+    Parameters
+    ----------
+    values : pandas.Series
+        Input values (may contain ``None``, ``pd.NA``, or ``np.nan``).
+    dtype : Any
+        Normalized output dtype produced by :func:`normalize_output_dtype`.
+
+    Returns
+    -------
+    pandas.Series
+        Series cast to ``dtype`` with 0-based ``RangeIndex``.
+    """
+    reset = values.reset_index(drop=True)
+    if isinstance(dtype, pd.ArrowDtype):
+        return pd.Series(pa.array(reset.tolist(), type=dtype.pyarrow_dtype), dtype=dtype)
+    return reset.astype(dtype)
+
+
+def _match_detection_rows(det_df: pd.DataFrame, column: str, value: Any) -> list[int]:
+    """Return positional row offsets in ``det_df`` where ``det_df[column] == value``.
+
+    Parameters
+    ----------
+    det_df : pandas.DataFrame
+        Detection DataFrame (indexed positionally after ``reset_index(drop=True)``).
+    column : str
+        Column name to inspect.
+    value : Any
+        Target scalar value to match (non-null).
+
+    Returns
+    -------
+    list of int
+        Positional offsets ``0..len(det_df)-1`` matching ``value``.
+    """
+    if column not in det_df.columns or len(det_df) == 0:
+        return []
+    col_vals = det_df[column].tolist()
+    matches: list[int] = []
+    for pos, item in enumerate(col_vals):
+        if item is None or item is pd.NA:
+            continue
+        if isinstance(item, float | np.floating) and math.isnan(float(item)):
+            continue
+        if item == value:
+            matches.append(pos)
+    return matches
+
+
+class Workspace:
+    """Per-scene working container enforcing declared stage product and payload contracts.
+
+    Parameters
+    ----------
+    components : ComponentTable
+        Active scene's components slice (exposed read-only as ``work["components"]``).
+    survey_info : SurveyInfo
+        Active survey metadata and observation table.
+    sampler : KeyedSampler
+        Stateless survey keyed sampler (exposed as ``work.sampler``).
+    stamp_size : int
+        Square cutout width in pixels [px] from ``PipelineEmulator``.
+    scene : SceneContext
+        Diagnostic scene and region identifiers (must never key a random draw).
+    product_lifetimes : mapping of str to {'visit', 'scene'}, optional
+        Lifetime registry for all standard and custom products in the emulator.
+        Defaults to all standard products in ``STANDARD_PRODUCTS``.
+    psf : PSFModel, optional
+        Initial scene PSF model (defaults to ``GaussianPSFModel(survey_info.obstable)``).
+    stage_dir : pathlib.Path, optional
+        Auxiliary per-survey directory for stage-owned region files (``None`` when
+        returning in-memory frames).
+    """
+
+    def __init__(
+        self,
+        components: ComponentTable,
+        survey_info: SurveyInfo,
+        sampler: KeyedSampler,
+        *,
+        stamp_size: int,
+        scene: SceneContext,
+        product_lifetimes: Mapping[str, ProductLifetime] | None = None,
+        psf: PSFModel | None = None,
+        stage_dir: Path | None = None,
+    ) -> None:
+        self._survey_info: SurveyInfo = survey_info
+        self._sampler: KeyedSampler = sampler
+        self._stamp_size: int = int(stamp_size)
+        self._scene: SceneContext = scene
+        self._stage_dir: Path | None = stage_dir
+        self._visit: VisitContext | None = None
+
+        lifetimes: dict[str, ProductLifetime] = {
+            name: spec.lifetime for name, spec in STANDARD_PRODUCTS.items()
+        }
+        if product_lifetimes is not None:
+            lifetimes.update(product_lifetimes)
+        self._product_lifetimes: dict[str, ProductLifetime] = lifetimes
+
+        self._history: SceneHistory = SceneHistory()
+        self._products: dict[str, Any] = {
+            "components": components,
+            "psf": psf if psf is not None else GaussianPSFModel(survey_info.obstable),
+            "history": self._history,
+        }
+        self._stage_stack: list[_ActiveFrame] = []
+        self._on_demand_producers: dict[str, _OnDemandEntry] = {}
+        self._nested_rows: dict[str, list[pd.DataFrame]] = {}
+        self._pending_detection_payloads: list[_PendingPayload] = []
+        self._resolved_scene_payloads: list[_PendingPayload] = []
+        self._payload_seq: int = 0
+
+    @property
+    def visit(self) -> VisitContext | None:
+        """Return the active visit context, or ``None`` inside per-scene stages.
+
+        Returns
+        -------
+        VisitContext or None
+            Active visit metadata and shared tabular error scale, or ``None``.
+        """
+        return self._visit
+
+    @property
+    def survey_info(self) -> SurveyInfo:
+        """Return the active survey's ``SurveyInfo``.
+
+        Returns
+        -------
+        SurveyInfo
+            Survey metadata, observation table, passbands, and noise model.
+        """
+        return self._survey_info
+
+    @property
+    def sampler(self) -> KeyedSampler:
+        """Return the survey's stateless keyed sampler.
+
+        Returns
+        -------
+        KeyedSampler
+            Execution-independent keyed random sampler.
+        """
+        return self._sampler
+
+    @property
+    def stamp_size(self) -> int:
+        """Return the emulator's square cutout width in pixels [px].
+
+        Returns
+        -------
+        int
+            Square cutout width in pixels.
+        """
+        return self._stamp_size
+
+    @property
+    def scene(self) -> SceneContext:
+        """Return diagnostic identifiers for the active scene and region.
+
+        Returns
+        -------
+        SceneContext
+            Scene and region identifiers (diagnostic only; never key a random draw).
+        """
+        return self._scene
+
+    @property
+    def stage_dir(self) -> Path | None:
+        """Return the survey-scoped auxiliary directory for stage files, or ``None``.
+
+        Returns
+        -------
+        pathlib.Path or None
+            Auxiliary directory path when writing files, else ``None``.
+        """
+        return self._stage_dir
+
+    def _current_frame(self) -> _ActiveFrame:
+        """Return the active stage stack frame or raise ``WorkspaceAccessError``."""
+        if not self._stage_stack:
+            raise WorkspaceAccessError(
+                "Workspace products and payload helpers may only be accessed while a stage is executing."
+            )
+        return self._stage_stack[-1]
+
+    @contextmanager
+    def _stage_scope(
+        self,
+        stage_index: int,
+        stage: Any,
+        *,
+        reads: frozenset[str],
+        writes: frozenset[str],
+        nested_specs: Mapping[str, ColumnSpec],
+    ) -> Iterator[None]:
+        """Push an active stage permission frame onto the workspace stack and restore on exit.
+
+        Parameters
+        ----------
+        stage_index : int
+            0-based index of ``stage`` in ``PipelineEmulator.stages``.
+        stage : Stage
+            Executing stage instance.
+        reads : frozenset of str
+            Declared readable product names for ``stage``.
+        writes : frozenset of str
+            Declared writable product names for ``stage``.
+        nested_specs : mapping of str to ColumnSpec
+            Stage-declared ``row_kind='nested'`` column specs keyed by table name.
+
+        Yields
+        ------
+        None
+        """
+        saved_visit = self._visit
+        frame = _ActiveFrame(
+            stage_index=stage_index,
+            stage=stage,
+            reads=reads,
+            writes=writes,
+            nested_specs=nested_specs,
+            saved_visit=saved_visit,
+        )
+        self._stage_stack.append(frame)
+        if getattr(stage, "scope", "visit") == "scene":
+            self._visit = None
+        try:
+            yield
+        finally:
+            self._stage_stack.pop()
+            self._visit = saved_visit
+
+    def _set_visit(self, visit: VisitContext | None) -> None:
+        """Set the active ``VisitContext`` for the current visit loop iteration."""
+        self._visit = visit
+
+    def _register_on_demand(
+        self,
+        product_name: str,
+        *,
+        stage_index: int,
+        stage: Any,
+        reads: frozenset[str],
+        writes: frozenset[str],
+        nested_specs: Mapping[str, ColumnSpec],
+        scope: str,
+    ) -> None:
+        """Register an ``on_demand=True`` stage as the lazy producer for ``product_name``."""
+        self._on_demand_producers[product_name] = _OnDemandEntry(
+            stage_index=stage_index,
+            stage=stage,
+            reads=reads,
+            writes=writes,
+            nested_specs=nested_specs,
+            scope=scope,
+        )
+
+    def _clear_visit_on_demand(self) -> None:
+        """Unregister all ``scope='visit'`` on-demand producers at the end of a visit-loop block."""
+        to_remove = [name for name, entry in self._on_demand_producers.items() if entry.scope == "visit"]
+        for name in to_remove:
+            del self._on_demand_producers[name]
+
+    def _clear_visit_products(self) -> None:
+        """Reset every ``visit``-lifetime product back to ``_UNSET``."""
+        to_clear = [name for name in self._products if self._product_lifetimes.get(name) == "visit"]
+        for name in to_clear:
+            del self._products[name]
+
+    def _get_internal(self, name: str) -> Any:
+        """Read a workspace product directly for framework orchestration (``None`` if unset)."""
+        val = self._products.get(name, _UNSET)
+        return None if val is _UNSET else val
+
+    def _append_visit_history(self, visit: VisitContext) -> tuple[int, int]:
+        """Archive the current visit's surviving detections and forced rows into ``SceneHistory``."""
+        detections = self._get_internal("detections")
+        forced = self._get_internal("forced")
+        objects = self._get_internal("objects")
+        return self._history._append_visit(
+            visit,
+            detections,
+            forced,
+            objects,
+            scene_id=self._scene.scene_id,
+        )
+
+    def _resolve_visit_detection_payloads(
+        self,
+        obs_idx: int,
+        det_df: pd.DataFrame | None,
+        det_start_idx: int,
+    ) -> None:
+        """Resolve pending ``DetectionRowRef`` payloads for ``obs_idx`` against surviving detections.
+
+        Parameters
+        ----------
+        obs_idx : int
+            Completed visit index.
+        det_df : pandas.DataFrame or None
+            Surviving post-vetting, post-association detection rows for ``obs_idx``.
+        det_start_idx : int
+            Starting ``history_det_idx`` assigned when ``det_df`` was archived into history.
+
+        Raises
+        ------
+        WorkspaceAccessError
+            If a ``DetectionRowRef`` matches more than one surviving detection row.
+        """
+        if not self._pending_detection_payloads:
+            return
+        remaining: list[_PendingPayload] = []
+        det_reset = det_df.reset_index(drop=True) if det_df is not None else None
+        for pending in self._pending_detection_payloads:
+            ref = pending.row_ref
+            assert isinstance(ref, DetectionRowRef)
+            if ref.obs_idx != obs_idx:
+                remaining.append(pending)
+                continue
+            if det_reset is None or len(det_reset) == 0:
+                continue
+            matches = _match_detection_rows(det_reset, ref.column, ref.value)
+            if len(matches) == 0:
+                continue
+            if len(matches) > 1:
+                raise WorkspaceAccessError(
+                    f"DetectionRowRef(obs_idx={ref.obs_idx}, column={ref.column!r}, value={ref.value!r}) "
+                    f"matched multiple ({len(matches)}) surviving detections."
+                )
+            pending.resolved_history_det_idx = det_start_idx + matches[0]
+            self._resolved_scene_payloads.append(pending)
+        self._pending_detection_payloads = remaining
+
+    def _finalize_scene_payloads(self) -> list[_PendingPayload]:
+        """Resolve any remaining scene-level ``DetectionRowRef`` payloads against ``SceneHistory``.
+
+        Returns
+        -------
+        list of _PendingPayload
+            All surviving scene deferred payloads sorted by registration sequence.
+
+        Raises
+        ------
+        WorkspaceAccessError
+            If a deferred ``DetectionRowRef`` matches multiple archived detections in its visit.
+        """
+        if self._pending_detection_payloads:
+            hist_det = self._history.detections
+            for pending in self._pending_detection_payloads:
+                ref = pending.row_ref
+                assert isinstance(ref, DetectionRowRef)
+                if len(hist_det) == 0 or "obs_idx" not in hist_det.columns:
+                    continue
+                visit_mask = hist_det["obs_idx"] == ref.obs_idx
+                visit_rows = hist_det.loc[visit_mask]
+                if len(visit_rows) == 0:
+                    continue
+                matches = _match_detection_rows(visit_rows, ref.column, ref.value)
+                if len(matches) == 0:
+                    continue
+                if len(matches) > 1:
+                    raise WorkspaceAccessError(
+                        f"DetectionRowRef(obs_idx={ref.obs_idx}, column={ref.column!r}, "
+                        f"value={ref.value!r}) matched multiple ({len(matches)}) archived detections."
+                    )
+                pending.resolved_history_det_idx = int(visit_rows.index[matches[0]])
+                self._resolved_scene_payloads.append(pending)
+            self._pending_detection_payloads = []
+        return sorted(self._resolved_scene_payloads, key=lambda item: item.registration_seq)
+
+    def _nested_rows_snapshot(self) -> dict[str, list[pd.DataFrame]]:
+        """Return the accumulated per-table stage nested row buffers."""
+        return {name: list(chunks) for name, chunks in self._nested_rows.items()}
+
+    def __getitem__(self, name: str) -> Any:
+        """Read a declared workspace product, triggering ``on_demand`` producers lazily if unset.
+
+        Parameters
+        ----------
+        name : str
+            Product name declared in the active stage's ``reads``.
+
+        Returns
+        -------
+        Any
+            Stored product value (deep-copied for read-only ``pandas.DataFrame`` products
+            not in the active stage's ``writes``).
+
+        Raises
+        ------
+        WorkspaceAccessError
+            If no stage is active, ``name`` is not in the active stage's ``reads``,
+            a re-entrant ``on_demand`` cycle occurs, an ``on_demand`` producer finishes
+            without writing ``name``, or a non-on-demand ``visit``-lifetime product was
+            never written in the current visit.
+        """
+        frame = self._current_frame()
+        if name not in frame.reads:
+            raise WorkspaceAccessError(
+                f"Stage {frame.stage.__class__.__name__} attempted to read undeclared product {name!r}."
+            )
+
+        val = self._products.get(name, _UNSET)
+        if val is _UNSET:
+            entry = self._on_demand_producers.get(name)
+            lifetime = self._product_lifetimes.get(name)
+            if entry is not None:
+                if entry.stage is frame.stage:
+                    if lifetime == "scene":
+                        return None
+                    raise WorkspaceAccessError(
+                        f"On-demand stage {frame.stage.__class__.__name__} attempted to self-read "
+                        f"unwritten visit-lifetime product {name!r}."
+                    )
+                if any(active.stage is entry.stage for active in self._stage_stack):
+                    raise WorkspaceAccessError(
+                        f"Re-entrant on-demand cycle detected while resolving product {name!r} "
+                        f"via stage {entry.stage.__class__.__name__}."
+                    )
+                with self._stage_scope(
+                    entry.stage_index,
+                    entry.stage,
+                    reads=entry.reads,
+                    writes=entry.writes,
+                    nested_specs=entry.nested_specs,
+                ):
+                    entry.stage.run(self)
+                val = self._products.get(name, _UNSET)
+                if val is _UNSET:
+                    raise WorkspaceAccessError(
+                        f"On-demand stage {entry.stage.__class__.__name__} finished without writing "
+                        f"requested product {name!r}."
+                    )
+            elif lifetime == "scene":
+                return None
+            else:
+                raise WorkspaceAccessError(
+                    f"Visit-lifetime product {name!r} was never written by an earlier stage in this visit."
+                )
+
+        if isinstance(val, pd.DataFrame) and name not in frame.writes:
+            return val.copy(deep=True)
+        return val
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        """Write a declared workspace product.
+
+        Parameters
+        ----------
+        name : str
+            Product name declared in the active stage's ``writes``.
+        value : Any
+            Product value (may be ``None``).
+
+        Raises
+        ------
+        WorkspaceAccessError
+            If no stage is active, ``name`` is a read-only framework product, or ``name``
+            is not in the active stage's ``writes``.
+        """
+        frame = self._current_frame()
+        if name in FRAMEWORK_READONLY_PRODUCTS:
+            raise WorkspaceAccessError(
+                f"Stage {frame.stage.__class__.__name__} cannot write read-only framework product {name!r}."
+            )
+        if name not in frame.writes:
+            raise WorkspaceAccessError(
+                f"Stage {frame.stage.__class__.__name__} attempted to write undeclared product {name!r}."
+            )
+        self._products[name] = value
+
+    def defer_payload(
+        self,
+        stage_key: str,
+        row_ref: DetectionRowRef | ObjectRowRef,
+        payload: Any,
+    ) -> None:
+        """Register an auxiliary payload for post-filtering delivery to ``Stage.finalize_region``.
+
+        Parameters
+        ----------
+        stage_key : str
+            Non-empty stage-defined tag identifying the payload category.
+        row_ref : DetectionRowRef or ObjectRowRef
+            Scene-local row reference linking ``payload`` to a detection or object row.
+        payload : Any
+            Arbitrary stage-defined auxiliary payload (e.g., quantized cutout arrays).
+
+        Raises
+        ------
+        WorkspaceAccessError
+            If no stage is active.
+        ValueError
+            If ``stage_key`` is empty/whitespace.
+        TypeError
+            If ``row_ref`` is neither ``DetectionRowRef`` nor ``ObjectRowRef``.
+        """
+        frame = self._current_frame()
+        _validate_nonempty_name(stage_key, label="stage_key")
+        if not isinstance(row_ref, DetectionRowRef | ObjectRowRef):
+            raise TypeError(f"row_ref must be DetectionRowRef or ObjectRowRef, got {type(row_ref).__name__}.")
+        pending = _PendingPayload(
+            stage_index=frame.stage_index,
+            stage_key=stage_key,
+            row_ref=row_ref,
+            payload=payload,
+            registration_seq=self._payload_seq,
+        )
+        self._payload_seq += 1
+        if isinstance(row_ref, DetectionRowRef):
+            self._pending_detection_payloads.append(pending)
+        else:
+            self._resolved_scene_payloads.append(pending)
+
+    def add_nested_rows(
+        self,
+        table_name: str,
+        rows: pd.DataFrame | Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Append rows to a stage-declared ``row_kind='nested'`` object table.
+
+        Parameters
+        ----------
+        table_name : str
+            Nested table name declared in the active stage's ``columns`` with
+            ``row_kind='nested'``.
+        rows : pandas.DataFrame or sequence of mapping
+            Rows to append. Must contain ``"local_object_id"`` and only columns declared
+            in ``ColumnSpec.subcolumns``; omitted declared subcolumns are filled with
+            missing values cast to their normalized nullable dtype.
+
+        Raises
+        ------
+        WorkspaceAccessError
+            If no stage is active, ``table_name`` is not declared by the active stage,
+            ``"local_object_id"`` is missing/null/non-integer, or undeclared columns appear.
+        TypeError
+            If ``rows`` is neither a ``DataFrame`` nor a sequence of mappings.
+        """
+        frame = self._current_frame()
+        spec = frame.nested_specs.get(table_name)
+        if spec is None or spec.subcolumns is None:
+            raise WorkspaceAccessError(
+                f"Stage {frame.stage.__class__.__name__} attempted to append rows to undeclared "
+                f"nested table {table_name!r}."
+            )
+
+        if isinstance(rows, pd.DataFrame):
+            df = rows.reset_index(drop=True).copy(deep=True)
+        elif isinstance(rows, Sequence) and not isinstance(rows, str | bytes):
+            if len(rows) == 0:
+                return
+            for idx, item in enumerate(rows):
+                if not isinstance(item, Mapping):
+                    raise TypeError(
+                        f"add_nested_rows row {idx} must be a mapping, got {type(item).__name__}."
+                    )
+            df = pd.DataFrame(list(rows))
+        else:
+            raise TypeError(f"rows must be a DataFrame or sequence of mappings, got {type(rows).__name__}.")
+
+        if len(df) == 0:
+            return
+        if "local_object_id" not in df.columns:
+            raise WorkspaceAccessError(
+                f"Rows passed to add_nested_rows({table_name!r}) must contain 'local_object_id'."
+            )
+
+        declared_map = spec.subcolumns_dict()
+        extra_cols = [c for c in df.columns if c != "local_object_id" and c not in declared_map]
+        if extra_cols:
+            raise WorkspaceAccessError(
+                f"Undeclared subcolumns {extra_cols} passed to add_nested_rows({table_name!r})."
+            )
+
+        oid_series = df["local_object_id"]
+        if bool(oid_series.isna().any()):
+            raise WorkspaceAccessError(f"Null 'local_object_id' in add_nested_rows({table_name!r}).")
+        if pd.api.types.is_bool_dtype(oid_series.dtype) or not pd.api.types.is_integer_dtype(
+            oid_series.dtype
+        ):
+            oid_vals = oid_series.tolist()
+            parsed_oids: list[int] = []
+            for item in oid_vals:
+                if isinstance(item, bool | np.bool_) or not isinstance(item, int | np.integer):
+                    raise WorkspaceAccessError(
+                        f"Non-integer 'local_object_id' value {item!r} in add_nested_rows({table_name!r})."
+                    )
+                parsed_oids.append(int(item))
+            out_cols: dict[str, pd.Series] = {"local_object_id": pd.Series(parsed_oids, dtype=np.int64)}
+        else:
+            out_cols = {"local_object_id": pd.Series(oid_series.to_numpy(dtype=np.int64), dtype=np.int64)}
+
+        n_rows = len(df)
+        for sub_name, sub_dtype in spec.subcolumns:
+            if sub_name in df.columns:
+                out_cols[sub_name] = _cast_series_to_dtype(df[sub_name], sub_dtype)
+            else:
+                if isinstance(sub_dtype, np.dtype) and sub_dtype.kind == "f":
+                    out_cols[sub_name] = pd.Series(np.full(n_rows, np.nan, dtype=sub_dtype), dtype=sub_dtype)
+                elif isinstance(sub_dtype, pd.ArrowDtype):
+                    out_cols[sub_name] = pd.Series(
+                        pa.nulls(n_rows, type=sub_dtype.pyarrow_dtype), dtype=sub_dtype
+                    )
+                else:
+                    out_cols[sub_name] = pd.Series([pd.NA] * n_rows, dtype=sub_dtype)
+
+        self._nested_rows.setdefault(table_name, []).append(pd.DataFrame(out_cols))
