@@ -647,10 +647,10 @@ def test_component_table_select(
     with pytest.raises(KeyError):
         ct.select([0, 99])
 
-    # Empty ComponentTable.select(non_empty) must raise KeyError, never IndexError
-    with pytest.raises(KeyError):
+    # Empty ComponentTable.select(non_empty) must raise KeyError naming empty table, never IndexError
+    with pytest.raises(KeyError, match="empty ComponentTable"):
         build_component_table({}).select([0])
-    with pytest.raises(KeyError):
+    with pytest.raises(KeyError, match="empty ComponentTable"):
         empty_sub.select([0])
 
 

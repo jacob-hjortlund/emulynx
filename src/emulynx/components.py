@@ -215,7 +215,9 @@ class ComponentTable:
         unique_ids = np.unique(ids_arr)
         existing_ids = self.components["truth_id"].to_numpy(dtype=np.int64)
         if existing_ids.size == 0:
-            raise KeyError(f"Unknown truth_id values requested in select(): {unique_ids.tolist()}.")
+            raise KeyError(
+                f"Cannot select truth_id values {unique_ids.tolist()} from an empty ComponentTable."
+            )
         positions = np.searchsorted(existing_ids, unique_ids)
         missing_mask = (positions >= existing_ids.size) | (
             existing_ids[np.minimum(positions, existing_ids.size - 1)] != unique_ids
