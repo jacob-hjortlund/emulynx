@@ -1,0 +1,313 @@
+"""Unit tests for emulynx.stages base classes."""
+
+from __future__ import annotations
+
+import pickle
+from collections.abc import Callable
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pytest
+from lightcurvelynx.survey_info import SurveyInfo
+from nested_pandas import NestedFrame
+
+from emulynx.components import build_component_table
+from emulynx.exceptions import WorkspaceAccessError
+from emulynx.sampler import KeyedSampler
+from emulynx.stages import (
+    AssociationStage,
+    BaseVettingStage,
+    CandidatesStage,
+    DetectionStage,
+    ForcedPhotometryStage,
+    ForcedSelectionStage,
+    MeasurementStage,
+    ObjectUpdateStage,
+    PSFStage,
+    SceneStage,
+    ScienceAndDifferenceStage,
+    Stage,
+    StaticLightStage,
+    TemplatesStage,
+)
+from emulynx.workspace import (
+    ColumnSpec,
+    GaussianPSFModel,
+    SceneContext,
+    VisitContext,
+    Workspace,
+)
+
+
+def _make_stage_workspace(
+    survey_info: SurveyInfo,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> Workspace:
+    """Construct a minimal single-component Workspace for testing base stage execution."""
+    nf = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 180.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 0},
+                    {"mjd": 60001.0, "filter": "g", "flux_perfect": 120.0, "survey_idx": 0, "obs_idx": 1},
+                ],
+            }
+        ]
+    )
+    ct = build_component_table({"SNIa": nf}, survey_idx=0)
+    sampler = KeyedSampler(seed=11, survey_name=survey_info.survey_name, obstable=survey_info.obstable)
+    return Workspace(
+        components=ct,
+        survey_info=survey_info,
+        sampler=sampler,
+        stamp_size=51,
+        scene=SceneContext(scene_id=0, region=(0, 0)),
+    )
+
+
+def _run_stage_in_workspace(work: Workspace, stage: Stage, stage_idx: int = 1) -> None:
+    """Execute ``stage.run(work)`` inside its declared Workspace permission frame."""
+    writes = frozenset(w if isinstance(w, str) else w.name for w in stage.writes)
+    reads = frozenset(stage.reads)
+    nested = {c.name: c for c in stage.resolve_columns(stamp_size=work.stamp_size) if c.row_kind == "nested"}
+    with work._stage_scope(stage_idx, stage, reads=reads, writes=writes, nested_specs=nested):
+        stage.run(work)
+
+
+def test_base_stage_defaults_and_resolve_columns(
+    simple_survey_info: SurveyInfo,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Base Stage exposes clean defaults, resolve_columns override hook, and NotImplementedError run()."""
+    base = Stage()
+    assert base.scope == "visit"
+    assert base.on_demand is False
+    assert base.reads == ()
+    assert base.writes == ()
+    assert base.provides_columns == {}
+    assert base.reads_columns == {}
+    assert base.columns == ()
+    assert base.params == {}
+    assert base.group_invariant_params == {}
+    assert base.resolve_columns(stamp_size=51) == ()
+
+    # Default compatibility and finalize_region are no-ops
+    base.check_compatibility(
+        simple_survey_info, stamp_size=51, output_path=None, group_cols={}, class_labels=()
+    )
+    base.finalize_region([], stage_dir=None, region=(0, 0))
+
+    work = _make_stage_workspace(simple_survey_info, make_nested_frame)
+    with pytest.raises(NotImplementedError):
+        base.run(work)
+
+    class _StampStage(Stage):
+        writes = ("detections",)
+
+        def resolve_columns(self, *, stamp_size: int) -> tuple[ColumnSpec, ...]:
+            return (ColumnSpec("diff_stamp", "detection", pa.list_(pa.float32(), stamp_size * stamp_size)),)
+
+    st = _StampStage()
+    resolved = st.resolve_columns(stamp_size=11)
+    assert len(resolved) == 1
+    assert resolved[0].dtype == pd.ArrowDtype(pa.list_(pa.float32(), 121))
+
+
+def test_scene_stage_validation_grouping_and_run_rejection(
+    simple_survey_info: SurveyInfo,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """SceneStage validates args, assigns singleton scene labels, and forbids run(work)."""
+    ss = SceneStage(max_rows_per_region=50_000, margin=12.5)
+    assert ss.scope == "survey"
+    assert ss.on_demand is False
+    assert ss.max_rows_per_region == 50_000
+    assert ss.margin == 12.5
+
+    labels = ss.group(np.array([10.0, 20.0, 30.0]), np.array([-5.0, 0.0, 5.0]))
+    assert labels.dtype == np.int64
+    np.testing.assert_array_equal(labels, np.array([0, 1, 2], dtype=np.int64))
+    empty = ss.group(np.array([], dtype=np.float64), np.array([], dtype=np.float64))
+    assert empty.shape == (0,) and empty.dtype == np.int64
+
+    with pytest.raises(ValueError):
+        ss.group(np.array([[10.0]]), np.array([[0.0]]))
+    with pytest.raises(ValueError):
+        ss.group(np.array([10.0, 20.0]), np.array([0.0]))
+
+    for bad_max in (0, -10, True, 1.5):
+        with pytest.raises(ValueError):
+            SceneStage(max_rows_per_region=bad_max)  # type: ignore[arg-type]
+    for bad_margin in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            SceneStage(margin=bad_margin)  # type: ignore[arg-type]
+
+    work = _make_stage_workspace(simple_survey_info, make_nested_frame)
+    with pytest.raises(WorkspaceAccessError):
+        ss.run(work)
+
+
+def test_all_twelve_base_stage_classes_metadata_pickle_and_minimal_run(
+    simple_survey_info: SurveyInfo,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """All 12 base stage classes match spec declarations, pickle cleanly, and execute minimally."""
+    all_stages: list[Stage] = [
+        SceneStage(),
+        PSFStage(),
+        StaticLightStage(),
+        CandidatesStage(),
+        DetectionStage(),
+        TemplatesStage(),
+        ScienceAndDifferenceStage(),
+        MeasurementStage(),
+        BaseVettingStage(),
+        AssociationStage(),
+        ObjectUpdateStage(),
+        ForcedSelectionStage(),
+        ForcedPhotometryStage(),
+    ]
+    for st in all_stages:
+        restored = pickle.loads(pickle.dumps(st))
+        assert type(restored) is type(st)
+
+    assert PSFStage.scope == "scene" and PSFStage.reads == () and PSFStage.writes == ("psf",)
+    assert StaticLightStage.scope == "scene" and StaticLightStage.on_demand is True
+    assert TemplatesStage.scope == "visit" and TemplatesStage.on_demand is True
+    assert ScienceAndDifferenceStage.scope == "visit" and ScienceAndDifferenceStage.on_demand is True
+    assert ScienceAndDifferenceStage.reads == ("template",)
+    assert ObjectUpdateStage.reads_columns == {
+        "detections": ("local_object_id",),
+        "objects": ("local_object_id",),
+    }
+    assert ForcedSelectionStage.reads == ("objects", "history")
+
+    work = _make_stage_workspace(simple_survey_info, make_nested_frame)
+    initial_psf = work._get_internal("psf")
+    assert isinstance(initial_psf, GaussianPSFModel)
+
+    _run_stage_in_workspace(work, PSFStage(), 1)
+    assert work._get_internal("psf") is initial_psf
+
+    _run_stage_in_workspace(work, StaticLightStage(), 2)
+    assert work._get_internal("static_light") is None
+
+    v0 = VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None)
+    work._set_visit(v0)
+
+    _run_stage_in_workspace(work, CandidatesStage(), 3)
+    assert len(work._get_internal("candidates")) == 0
+
+    _run_stage_in_workspace(work, DetectionStage(), 4)
+    assert len(work._get_internal("detections")) == 0
+
+    _run_stage_in_workspace(work, TemplatesStage(), 5)
+    assert work._get_internal("template") is None
+
+    _run_stage_in_workspace(work, ScienceAndDifferenceStage(), 6)
+    assert work._get_internal("science_image") is None
+    assert work._get_internal("warped_template") is None
+    assert work._get_internal("difference_image") is None
+
+    _run_stage_in_workspace(work, MeasurementStage(), 7)
+    _run_stage_in_workspace(work, BaseVettingStage(), 8)
+    _run_stage_in_workspace(work, AssociationStage(), 9)
+    assert len(work._get_internal("objects")) == 0
+
+    _run_stage_in_workspace(work, ObjectUpdateStage(), 10)
+    _run_stage_in_workspace(work, ForcedSelectionStage(), 11)
+    assert len(work._get_internal("forced_targets")) == 0
+
+    _run_stage_in_workspace(work, ForcedPhotometryStage(), 12)
+    assert len(work._get_internal("forced")) == 0
+
+
+def test_association_stage_and_object_update_stage_non_contiguous_indices(
+    simple_survey_info: SurveyInfo,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """AssociationStage and ObjectUpdateStage track objects across visits with filtered indices."""
+    work = _make_stage_workspace(simple_survey_info, make_nested_frame)
+    assoc = AssociationStage()
+    updater = ObjectUpdateStage()
+
+    # Visit 0: two detections with non-contiguous index [4, 9] (Review Focus #4)
+    v0 = VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None)
+    work._set_visit(v0)
+    det0 = pd.DataFrame(
+        {
+            "scene_id": [0, 0],
+            "obs_idx": [0, 0],
+            "ra": [180.0, 180.001],
+            "dec": [0.0, 0.001],
+            "ra_err": [0.02, 0.03],
+            "dec_err": [0.02, 0.03],
+            "snr": [12.0, 8.0],
+        },
+        index=[4, 9],
+    )
+    work._products["detections"] = det0
+    _run_stage_in_workspace(work, assoc, 1)
+
+    det0_after = work._get_internal("detections")
+    obj0_after = work._get_internal("objects")
+    assert list(det0_after["local_object_id"]) == [0, 1]
+    assert list(obj0_after["local_object_id"]) == [0, 1]
+    assert list(obj0_after["n_detections"]) == [1, 1]
+    assert list(obj0_after["first_mjd"]) == [60000.0, 60000.0]
+
+    _run_stage_in_workspace(work, updater, 2)
+    work._append_visit_history(v0)
+    work._clear_visit_products()
+
+    # Visit 1: simulate an existing object (local_object_id=0) receiving a second detection
+    # at a shifted position -> ObjectUpdateStage updates n_detections/last_mjd and keeps first (ra, dec)
+    v1 = VisitContext(1, 60005.0, "g", 0.2, 0.0, 0.4, None)
+    work._set_visit(v1)
+    det1 = pd.DataFrame(
+        {
+            "scene_id": [0],
+            "obs_idx": [1],
+            "ra": [180.0005],
+            "dec": [0.0005],
+            "ra_err": [0.05],
+            "dec_err": [0.05],
+            "snr": [15.0],
+            "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+        },
+        index=[17],
+    )
+    work._products["detections"] = det1
+    _run_stage_in_workspace(work, updater, 2)
+
+    obj1_after = work._get_internal("objects")
+    row0 = obj1_after.loc[obj1_after["local_object_id"] == 0].iloc[0]
+    row1 = obj1_after.loc[obj1_after["local_object_id"] == 1].iloc[0]
+    assert int(row0["n_detections"]) == 2
+    assert float(row0["first_mjd"]) == pytest.approx(60000.0)
+    assert float(row0["last_mjd"]) == pytest.approx(60005.0)
+    assert float(row0["ra"]) == pytest.approx(180.0)  # first position preserved
+    assert float(row0["dec"]) == pytest.approx(0.0)
+    assert int(row1["n_detections"]) == 1
+
+    # Visit 2: AssociationStage increments local_object_id starting from max(existing)+1 = 2
+    v2 = VisitContext(2, 60010.0, "i", 0.2, 0.0, 0.3, None)
+    work._set_visit(v2)
+    det2 = pd.DataFrame(
+        {
+            "scene_id": [0],
+            "obs_idx": [2],
+            "ra": [180.002],
+            "dec": [0.002],
+            "snr": [9.0],
+        },
+        index=[31],
+    )
+    work._products["detections"] = det2
+    _run_stage_in_workspace(work, assoc, 1)
+    assert list(work._get_internal("detections")["local_object_id"]) == [2]
+    assert list(work._get_internal("objects")["local_object_id"]) == [0, 1, 2]
