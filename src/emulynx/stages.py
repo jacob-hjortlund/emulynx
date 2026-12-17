@@ -13,6 +13,7 @@ from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 
 from .exceptions import WorkspaceAccessError
+from .hats_io import DEFAULT_MAX_HATS_ORDER, MAX_HATS_ORDER
 from .workspace import (
     ColumnSpec,
     ProductSpec,
@@ -189,12 +190,15 @@ class SceneStage(Stage):
     margin : float, default 10.0
         Sky border margin in arcseconds [arcsec] used for whole-scene region evaluation.
         Must be finite and non-negative.
+    max_order : int, default 10
+        Maximum HEALPix order in ``[0, 10]`` allowed for HATS region alignment.
 
     Raises
     ------
     ValueError
-        If ``max_rows_per_region`` is not a positive integer (booleans rejected) or
-        ``margin`` is non-finite, negative, or a boolean.
+        If ``max_rows_per_region`` is not a positive integer (booleans rejected),
+        ``margin`` is non-finite, negative, or a boolean, or ``max_order`` is not
+        an integer in ``[0, MAX_HATS_ORDER]``.
     """
 
     scope: StageScope = "survey"
@@ -202,7 +206,13 @@ class SceneStage(Stage):
     reads: tuple[str, ...] = ()
     writes: tuple[str | ProductSpec, ...] = ()
 
-    def __init__(self, *, max_rows_per_region: int = 100_000, margin: float = 10.0) -> None:
+    def __init__(
+        self,
+        *,
+        max_rows_per_region: int = 100_000,
+        margin: float = 10.0,
+        max_order: int = DEFAULT_MAX_HATS_ORDER,
+    ) -> None:
         if (
             isinstance(max_rows_per_region, bool | np.bool_)
             or not isinstance(max_rows_per_region, int | np.integer)
@@ -214,8 +224,16 @@ class SceneStage(Stage):
         margin_f = float(margin)
         if not math.isfinite(margin_f) or margin_f < 0.0:
             raise ValueError(f"margin must be finite and non-negative [arcsec], got {margin_f}.")
+        if (
+            isinstance(max_order, bool | np.bool_)
+            or not isinstance(max_order, int | np.integer)
+            or int(max_order) < 0
+            or int(max_order) > MAX_HATS_ORDER
+        ):
+            raise ValueError(f"max_order must be an integer in [0, {MAX_HATS_ORDER}], got {max_order!r}.")
         self.max_rows_per_region: int = int(max_rows_per_region)
         self.margin: float = margin_f
+        self.max_order: int = int(max_order)
 
     def group(self, ra: NDArray[np.float64], dec: NDArray[np.float64]) -> NDArray[np.int64]:
         """Assign a 1D integer scene label to every active component.
