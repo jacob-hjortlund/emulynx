@@ -1037,10 +1037,12 @@ def _assert_nested_catalogs_equal(
 
     nested_cols = [c for c in a_ord.columns if c in ("lightcurve", "truth", "band_updates")]
     outer_drop = [*drop_cols, *nested_cols]
-    pd.testing.assert_frame_equal(a_ord.drop(columns=outer_drop), b_ord.drop(columns=outer_drop))
+    pd.testing.assert_frame_equal(
+        a_ord.drop(columns=outer_drop), b_ord.drop(columns=outer_drop), check_exact=True
+    )
     for i in range(len(a_ord)):
         for ncol in nested_cols:
-            pd.testing.assert_frame_equal(a_ord[ncol].iloc[i], b_ord[ncol].iloc[i])
+            pd.testing.assert_frame_equal(a_ord[ncol].iloc[i], b_ord[ncol].iloc[i], check_exact=True)
 
 
 def _build_multi_cluster_frame(make_nested_frame: Callable[..., NestedFrame]) -> NestedFrame:
@@ -1048,8 +1050,9 @@ def _build_multi_cluster_frame(make_nested_frame: Callable[..., NestedFrame]) ->
     rng = np.random.default_rng(31415)
     rows: list[dict[str, Any]] = []
     cid = 0
-    # 12 tight 2-component FoF blends + 16 isolated sources across a 20x20 deg patch around (180, 0).
-    for _ in range(12):
+    # 10 tight 2-component FoF blends across the 20x20 deg patch + 2 deliberately border-straddling
+    # 2-component blends right across the RA=180 deg / Dec=0 deg HEALPix boundary + 16 isolated sources.
+    for _ in range(10):
         ra0 = float(rng.uniform(170.0, 190.0))
         dec0 = float(rng.uniform(-10.0, 10.0))
         for k in range(2):
@@ -1058,6 +1061,32 @@ def _build_multi_cluster_frame(make_nested_frame: Callable[..., NestedFrame]) ->
                     "id": cid,
                     "ra": ra0 + (k * 3.0) / 3600.0,
                     "dec": dec0,
+                    "lightcurve": [
+                        {
+                            "mjd": 60000.0,
+                            "filter": "r",
+                            "flux_perfect": 100.0 + 5.0 * cid,
+                            "survey_idx": 0,
+                            "obs_idx": 0,
+                        },
+                        {
+                            "mjd": 60001.0,
+                            "filter": "g",
+                            "flux_perfect": 0.0,
+                            "survey_idx": 0,
+                            "obs_idx": 1,
+                        },
+                    ],
+                }
+            )
+            cid += 1
+    for b_ra, b_dec in ((180.0, -0.5 / 3600.0), (180.0 - 0.5 / 3600.0, 1.0)):
+        for k in range(2):
+            rows.append(
+                {
+                    "id": cid,
+                    "ra": b_ra + (k * 3.0) / 3600.0,
+                    "dec": b_dec + (k * 1.0) / 3600.0,
                     "lightcurve": [
                         {
                             "mjd": 60000.0,
@@ -1199,6 +1228,17 @@ def test_emulate_products_multi_row_limit_value_parity(
         {"SNIa": nf}, survey, emulators={"lsst": _make_emu(5)}, rng=77, progress_bar=False
     )["lsst"]
 
+    # Confirm complete-scene replication genuinely occurs across multiple regions under the fine partition.
+    from emulynx.hats_io import partition_sky as _partition_sky
+
+    fof_check = FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=5, max_order=4)
+    ra_np = nf["ra"].to_numpy(dtype=np.float64)
+    dec_np = nf["dec"].to_numpy(dtype=np.float64)
+    labels_check = fof_check.group(ra_np, dec_np)
+    fine_part = _partition_sky(ra_np, dec_np, labels_check, max_rows_per_region=5, margin=10.0, max_order=4)
+    total_replicated = sum(len(sids) for sids in fine_part.region_scene_ids.values())
+    assert total_replicated > int(labels_check.max()) + 1
+
     assert len(out_coarse) == 28  # 12 blended pairs + 16 isolated components
     assert set(out_coarse["object_id"].tolist()) != set(out_fine["object_id"].tolist())
     assert list(out_fine["object_id"]) == sorted(out_fine["object_id"].tolist())
@@ -1262,6 +1302,9 @@ def test_emulate_products_executor_invariance_and_validation(
     ]
     assert len(ref) == 28
     assert list(ref["object_id"]) == sorted(ref["object_id"].tolist())
+    # Confirm multiple distinct HATS regions are spanned so num_jobs=2 genuinely exercises parallel loky.
+    distinct_regions = {decode_object_id(int(oid))[:2] for oid in ref["object_id"].tolist()}
+    assert len(distinct_regions) > 1
 
     # 1. num_jobs=1 (serial)
     out_j1 = emulate_products(
@@ -1324,6 +1367,42 @@ def test_emulate_products_executor_invariance_and_validation(
     with joblib.Parallel(n_jobs=2, backend="threading") as t_par:
         with pytest.raises(ValueError, match="threading"):
             emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, executor=JoblibExecutor(t_par))
+    # Unentered threading / prefer="threads" JoblibExecutor must also be rejected upfront.
+    with pytest.raises(ValueError, match="threading"):
+        emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": emu},
+            executor=JoblibExecutor(joblib.Parallel(n_jobs=2, backend="threading")),
+        )
+    with pytest.raises(ValueError, match="threading"):
+        emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": emu},
+            executor=JoblibExecutor(joblib.Parallel(n_jobs=2, prefer="threads")),
+        )
+    # Fork-backed JoblibExecutor must be rejected just like fork ProcessPoolExecutor.
+    if "fork" in multiprocessing.get_all_start_methods():
+        with pytest.raises(ValueError, match="fork"):
+            emulate_products(
+                {"SNIa": nf},
+                survey,
+                emulators={"lsst": emu},
+                executor=JoblibExecutor(
+                    joblib.Parallel(n_jobs=2, backend=multiprocessing.get_context("fork"))
+                ),
+            )
+    # Sequential JoblibExecutor remains safe and produces identical output.
+    out_seq = emulate_products(
+        {"SNIa": nf},
+        survey,
+        emulators={"lsst": emu},
+        rng=2026,
+        executor=JoblibExecutor(joblib.Parallel(n_jobs=1, backend="sequential")),
+        progress_bar=False,
+    )["lsst"]
+    _assert_nested_catalogs_equal(ref, out_seq)
     for bad_val in (0, -2):
         with pytest.raises(ValueError, match="num_jobs"):
             emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, num_jobs=bad_val)

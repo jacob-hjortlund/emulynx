@@ -95,13 +95,43 @@ def test_fof_group_boundaries_wraparound_poles_and_chains() -> None:
     lbl_above = fof.group(np.array([0.0, 10.001 / 3600.0]), np.array([0.0, 0.0]))
     assert lbl_above[0] != lbl_above[1]
 
-    # Exact antipodes at 180 deg do NOT link; >180 deg DO link.
+    # Exact antipodes at 180 deg do NOT link across orientations; >180 deg DO link.
     fof_180 = FriendsOfFriendsScenes(interaction_radius=180.0 * 3600.0)
-    lbl_anti = fof_180.group(np.array([10.0, 190.0]), np.array([0.0, 0.0]))
-    assert lbl_anti[0] != lbl_anti[1]
+    for (r1, d1), (r2, d2) in (
+        ((10.0, 0.0), (190.0, 0.0)),
+        ((60.0, 0.0), (240.0, 0.0)),
+        ((10.0, 30.0), (190.0, -30.0)),
+        ((0.0, 90.0), (0.0, -90.0)),
+    ):
+        lbl_anti = fof_180.group(np.array([r1, r2]), np.array([d1, d2]))
+        assert lbl_anti[0] != lbl_anti[1], (
+            f"Exact antipode ({r1},{d1})-({r2},{d2}) should not link at 180 deg"
+        )
     fof_over = FriendsOfFriendsScenes(interaction_radius=180.1 * 3600.0)
-    lbl_over = fof_over.group(np.array([10.0, 190.0]), np.array([0.0, 0.0]))
+    lbl_over = fof_over.group(np.array([60.0, 240.0]), np.array([0.0, 0.0]))
     assert lbl_over[0] == lbl_over[1]
+
+    # Rotated exact 1 deg (3600") and 90 deg (324000") strict < boundary invariance.
+    fof_1deg = FriendsOfFriendsScenes(interaction_radius=3600.0)
+    for (r1, d1), (r2, d2) in (
+        ((3.0, 0.0), (4.0, 0.0)),
+        ((120.0, 0.0), (121.0, 0.0)),
+        ((359.5, 0.0), (0.5, 0.0)),
+        ((10.0, 20.0), (10.0, 21.0)),
+    ):
+        lbl_1deg = fof_1deg.group(np.array([r1, r2]), np.array([d1, d2]))
+        assert lbl_1deg[0] != lbl_1deg[1], f'Exact 1 deg pair ({r1},{d1})-({r2},{d2}) must not link at 3600"'
+    fof_90deg = FriendsOfFriendsScenes(interaction_radius=324000.0)
+    lbl_90 = fof_90deg.group(np.array([37.0, 127.0]), np.array([45.0, 0.0]))
+    assert lbl_90[0] != lbl_90[1]
+
+    # Duplicate invariance near interaction_radius boundary (dense-cell KD-tree query_ub slack).
+    ra_pair = np.array([0.18, 0.18277777777777776])
+    dec_pair = np.array([0.0, 0.0])
+    np.testing.assert_array_equal(fof.group(ra_pair, dec_pair), np.array([0, 0], dtype=np.int64))
+    ra_dup = np.array([0.18, 0.18277777777777776, 0.18277777777777776])
+    dec_dup = np.array([0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(fof.group(ra_dup, dec_dup), np.array([0, 0, 0], dtype=np.int64))
 
     # Transitive chain (8" + 8" = 16" total), RA 0/360 wrap (7.2"), poles (7.2" and exact 0"), isolated.
     ra = np.array(
@@ -276,3 +306,53 @@ def test_fof_check_compatibility_stamp_geometry_and_zero_visit_obstable() -> Non
     info_bool_col = _make_survey_info(df_bool_col)
     with pytest.raises(CompatibilityError):
         FriendsOfFriendsScenes(10.0).check_compatibility(info_bool_col, stamp_size=51)
+
+    # Populated ObsTable with invalid survey_values pixel_scale (scalars, booleans, per-band dicts,
+    # missing band, missing filter column) must raise CompatibilityError (never raw TypeError/ValueError
+    # and never silently coerce dict booleans to float 1.0).
+    for bad_ps_pop in (
+        True,
+        "bad",
+        -0.2,
+        0.0,
+        float("nan"),
+        {"r": True, "g": True},
+        {"r": 0.2, "g": True},
+        {"r": 0.2, "g": "bad"},
+        {"r": 0.2},  # missing 'g'
+    ):
+        info_bad_pop = _make_survey_info(df_std, pixel_scale=bad_ps_pop)
+        with pytest.raises(CompatibilityError):
+            FriendsOfFriendsScenes(10.0).check_compatibility(info_bad_pop, stamp_size=51)
+
+    df_no_filter = df_std.drop(columns=["filter"])
+    info_no_filter = _make_survey_info(df_no_filter, pixel_scale={"r": 0.2, "g": 0.2})
+    with pytest.raises(CompatibilityError):
+        FriendsOfFriendsScenes(10.0).check_compatibility(info_no_filter, stamp_size=51)
+
+    # Column precedence: a valid pixel_scale column overrides malformed survey_values["pixel_scale"].
+    df_override = df_std.copy()
+    df_override["pixel_scale"] = [0.2, 0.2]
+    info_override = _make_survey_info(df_override, pixel_scale={"r": True, "g": True})
+    FriendsOfFriendsScenes(10.0).check_compatibility(info_override, stamp_size=51)
+
+
+def test_fof_ultra_small_radius_dense_distinct_clusters() -> None:
+    """Dense distinct clusters at ultra-small linking radii stay O(N) without quadratic blowup."""
+    rng = np.random.default_rng(77)
+
+    # 5,000 distinct points spanning 1e-8" at interaction_radius=1e-7" (below old 1e-12 cell_width cutoff).
+    ra_small = 10.0 + rng.uniform(0.0, 1e-8 / 3600.0, size=5000)
+    dec_small = rng.uniform(0.0, 1e-8 / 3600.0, size=5000)
+    lbl_small = FriendsOfFriendsScenes(interaction_radius=1e-7).group(ra_small, dec_small)
+    assert np.all(lbl_small == 0)
+
+    # 1,000 distinct points spanning 1e-12" at interaction_radius=1e-11" (exercises bounded greedy cover).
+    ra_tiny = rng.uniform(0.0, 1e-12 / 3600.0, size=1000)
+    dec_tiny = rng.uniform(0.0, 1e-12 / 3600.0, size=1000)
+    # Add one separate point 1e-10" away to verify separation still works in the tiny-radius branch.
+    ra_tiny = np.append(ra_tiny, 1e-10 / 3600.0)
+    dec_tiny = np.append(dec_tiny, 0.0)
+    lbl_tiny = FriendsOfFriendsScenes(interaction_radius=1e-11).group(ra_tiny, dec_tiny)
+    assert np.all(lbl_tiny[:-1] == 0)
+    assert lbl_tiny[-1] == 1

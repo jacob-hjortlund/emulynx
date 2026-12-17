@@ -8,6 +8,7 @@ circular imports.
 
 from __future__ import annotations
 
+import decimal
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ __all__ = [
     "SkyPartition",
     "angular_separation_arcsec",
     "angular_separation_arcsec_unit",
+    "angular_separation_less_than_exact",
     "canonicalize_sky_coords",
     "objects_in_region_mask",
     "partition_sky",
@@ -43,13 +45,17 @@ _ARCSEC_PER_RAD: float = 180.0 * 3600.0 / math.pi
 _FULL_SKY_ARCSEC: float = 180.0 * 3600.0
 _MAX_CDSHEALPIX_ORDER: int = 29
 
-# Worst-case minimum width across any HEALPix cell is ~0.722 * resol; 0.5 gives a
-# strict analytical safety margin for 1-ring interior rejection everywhere on S^2.
+# Worst-case distance from a HEALPix cell to outside its 1-ring (sheared polar-cap
+# seam cells) is ~0.676 * resol across orders 0-12; 0.5 gives a strict safety margin
+# for 1-ring interior rejection everywhere on S^2.
 _SAFE_PIXEL_WIDTH_FACTOR: float = 0.5
 
 # Worst-case center-to-vertex distance across any HEALPix cell is ~1.045 * resol;
 # 1.35 guarantees zero false negatives via the triangle inequality at all orders.
 _SAFE_CIRCUMRADIUS_FACTOR: float = 1.35
+
+# Precomputed 60-digit pi for high-precision spherical boundary tie-breaking.
+_DEC_PI: decimal.Decimal = decimal.Decimal("3.14159265358979323846264338327950288419716939937510582097494459")
 
 
 def _require_strict_int(val: Any, *, name: str) -> int:
@@ -178,6 +184,154 @@ def angular_separation_arcsec_unit(
     return np.asarray(np.degrees(np.arctan2(cross_norm, dot)) * 3600.0, dtype=np.float64)
 
 
+def _sin_cos_deg(deg: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Compute quarter-turn-reduced ``(sin(deg), cos(deg))`` exact at multiples of 90 deg."""
+    quad = np.rint(deg / 90.0).astype(np.int64)
+    rem_rad = np.radians(deg - 90.0 * quad)
+    sr = np.sin(rem_rad)
+    cr = np.cos(rem_rad)
+    qm = quad & 3
+    sin_v = np.where(qm == 0, sr, np.where(qm == 1, cr, np.where(qm == 2, -sr, -cr)))
+    cos_v = np.where(qm == 0, cr, np.where(qm == 1, -sr, np.where(qm == 2, -cr, sr)))
+    return np.asarray(sin_v, dtype=np.float64), np.asarray(cos_v, dtype=np.float64)
+
+
+def _dec_sin_cos(rad: decimal.Decimal) -> tuple[decimal.Decimal, decimal.Decimal]:
+    """Compute ``(sin(rad), cos(rad))`` in the active ``decimal`` context for ``|rad| <= pi/4``."""
+    x2 = rad * rad
+    s_term = rad
+    s_tot = rad
+    k = 1
+    while True:
+        s_term = -s_term * x2 / ((2 * k) * (2 * k + 1))
+        next_tot = s_tot + s_term
+        if next_tot == s_tot:
+            break
+        s_tot = next_tot
+        k += 1
+
+    c_term = decimal.Decimal(1)
+    c_tot = c_term
+    k = 1
+    while True:
+        c_term = -c_term * x2 / ((2 * k - 1) * (2 * k))
+        next_tot = c_tot + c_term
+        if next_tot == c_tot:
+            break
+        c_tot = next_tot
+        k += 1
+    return s_tot, c_tot
+
+
+def _dec_sin_cos_deg(deg_dec: decimal.Decimal) -> tuple[decimal.Decimal, decimal.Decimal]:
+    """Compute quarter-turn-reduced ``(sin(deg), cos(deg))`` in the active ``decimal`` context."""
+    d90 = decimal.Decimal(90)
+    quad = int((deg_dec / d90).to_integral_value(rounding=decimal.ROUND_HALF_EVEN))
+    rem_deg = deg_dec - d90 * quad
+    rem_rad = rem_deg * _DEC_PI / decimal.Decimal(180)
+    sr, cr = _dec_sin_cos(rem_rad)
+    qm = quad % 4
+    if qm == 0:
+        return sr, cr
+    if qm == 1:
+        return cr, -sr
+    if qm == 2:
+        return -sr, -cr
+    return -cr, sr
+
+
+def angular_separation_less_than_exact(
+    ra1: float,
+    dec1: float,
+    ra2: float,
+    dec2: float,
+    limit_arcsec: float,
+) -> bool:
+    """Return True iff the exact great-circle separation is strictly less than ``limit_arcsec``.
+
+    Uses exact great-circle identities on shared meridians, opposite meridians,
+    and the celestial equator, and 55-digit ``decimal.Decimal`` haversine /
+    co-haversine arithmetic for oblique pairs to eliminate ``float64`` boundary
+    rounding ambiguity.
+
+    Parameters
+    ----------
+    ra1, dec1 : float
+        First sky position in degrees [deg].
+    ra2, dec2 : float
+        Second sky position in degrees [deg].
+    limit_arcsec : float
+        Strict upper angular separation threshold in arcseconds [arcsec].
+
+    Returns
+    -------
+    bool
+        ``True`` if exact spherical separation ``< limit_arcsec``, else ``False``.
+
+    Raises
+    ------
+    ValueError
+        If coordinates are non-finite or declinations lie outside ``[-90, 90]`` deg.
+    """
+    r1_c, d1_c = canonicalize_sky_coords(ra1, dec1)
+    r2_c, d2_c = canonicalize_sky_coords(ra2, dec2)
+    r1_f = float(r1_c)
+    d1_f = float(d1_c)
+    r2_f = float(r2_c)
+    d2_f = float(d2_c)
+    lim_f = float(limit_arcsec)
+    if lim_f <= 0.0:
+        return False
+    if lim_f > _FULL_SKY_ARCSEC:
+        return True
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 55
+        r1 = decimal.Decimal.from_float(r1_f)
+        d1 = decimal.Decimal.from_float(d1_f)
+        r2 = decimal.Decimal.from_float(r2_f)
+        d2 = decimal.Decimal.from_float(d2_f)
+        lim = decimal.Decimal.from_float(lim_f)
+
+        d180 = decimal.Decimal(180)
+        d360 = decimal.Decimal(360)
+        d3600 = decimal.Decimal(3600)
+        dra = r2 - r1
+        if dra > d180:
+            dra -= d360
+        elif dra <= -d180:
+            dra += d360
+
+        if dra == 0:
+            return abs(d2 - d1) * d3600 < lim
+        if dra == d180:
+            return (d180 - abs(d1 + d2)) * d3600 < lim
+        if d1 == 0 and d2 == 0:
+            return abs(dra) * d3600 < lim
+
+        d2_dec = decimal.Decimal(2)
+        d7200 = decimal.Decimal(7200)
+        tol_rel = decimal.Decimal("1e-40")
+        _, cd1 = _dec_sin_cos_deg(d1)
+        _, cd2 = _dec_sin_cos_deg(d2)
+        if lim <= decimal.Decimal(324000):
+            # Haversine sin^2(theta / 2) is strictly increasing on [0, 90 deg] with non-negative terms.
+            sd_half, _ = _dec_sin_cos_deg((d2 - d1) / d2_dec)
+            sra_half, _ = _dec_sin_cos_deg(dra / d2_dec)
+            h_pts = sd_half * sd_half + cd1 * cd2 * sra_half * sra_half
+            s_lim_half, _ = _dec_sin_cos_deg(lim / d7200)
+            h_lim = s_lim_half * s_lim_half
+            return bool((h_lim - h_pts) > h_lim * tol_rel)
+
+        # Co-haversine cos^2(theta / 2) is strictly decreasing on (90, 180 deg] with non-negative terms.
+        sd_sum_half, _ = _dec_sin_cos_deg((d1 + d2) / d2_dec)
+        sra_supp_half, _ = _dec_sin_cos_deg((d180 - abs(dra)) / d2_dec)
+        c_pts = sd_sum_half * sd_sum_half + cd1 * cd2 * sra_supp_half * sra_supp_half
+        s_lim_supp_half, _ = _dec_sin_cos_deg((decimal.Decimal(648000) - lim) / d7200)
+        c_lim = s_lim_supp_half * s_lim_supp_half
+        return bool((c_pts - c_lim) > max(c_pts, c_lim) * tol_rel)
+
+
 def angular_separation_arcsec(
     ra1: ArrayLike,
     dec1: ArrayLike,
@@ -185,6 +339,10 @@ def angular_separation_arcsec(
     dec2: ArrayLike,
 ) -> NDArray[np.float64]:
     """Compute great-circle separation in arcseconds between two sky coordinate arrays.
+
+    Uses quarter-turn-reduced Vincenty trigonometry together with exact great-circle
+    identities on shared meridians, opposite meridians, and the celestial equator
+    for full ``float64`` precision from zero separation through exact antipodes.
 
     Parameters
     ----------
@@ -203,9 +361,28 @@ def angular_separation_arcsec(
     ValueError
         If any coordinate is non-finite or any declination lies outside ``[-90, 90]`` deg.
     """
-    u1 = sky_to_unit_vectors(ra1, dec1)
-    u2 = sky_to_unit_vectors(ra2, dec2)
-    return angular_separation_arcsec_unit(u1, u2)
+    r1, d1 = canonicalize_sky_coords(ra1, dec1)
+    r2, d2 = canonicalize_sky_coords(ra2, dec2)
+    r1_b, d1_b, r2_b, d2_b = np.broadcast_arrays(r1, d1, r2, d2)
+    if r1_b.size == 0:
+        return np.empty(r1_b.shape, dtype=np.float64)
+
+    dra = r2_b - r1_b
+    dra = np.where(dra > 180.0, dra - 360.0, np.where(dra <= -180.0, dra + 360.0, dra))
+    sdra, cdra = _sin_cos_deg(dra)
+    sd1, cd1 = _sin_cos_deg(d1_b)
+    sd2, cd2 = _sin_cos_deg(d2_b)
+    t1 = cd2 * sdra
+    t2 = cd1 * sd2 - sd1 * cd2 * cdra
+    num = np.hypot(t1, t2)
+    den = sd1 * sd2 + cd1 * cd2 * cdra
+    sep = np.degrees(np.arctan2(num, den)) * 3600.0
+
+    # Exact great-circle identities avoid float64 trig/pi rounding on meridians and equator.
+    sep = np.where(dra == 0.0, np.abs(d2_b - d1_b) * 3600.0, sep)
+    sep = np.where(np.abs(dra) == 180.0, (180.0 - np.abs(d1_b + d2_b)) * 3600.0, sep)
+    sep = np.where((d1_b == 0.0) & (d2_b == 0.0), np.abs(dra) * 3600.0, sep)
+    return np.asarray(sep, dtype=np.float64)
 
 
 def _radec_to_healpix_canon(

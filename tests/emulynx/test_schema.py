@@ -993,10 +993,10 @@ def test_assemble_region_output_border_errors_and_boundary_tolerance(
     obstable = ObsTable(
         pd.DataFrame(
             {
-                "ra": [180.0, 45.5, 0.0],
-                "dec": [0.0, 0.0, 89.5],
-                "time": [60000.0, 60001.0, 60002.0],
-                "filter": ["r", "r", "r"],
+                "ra": [180.0, 45.5, 0.0, 14.35],
+                "dec": [0.0, 0.0, 89.5, 27.0],
+                "time": [60000.0, 60001.0, 60002.0, 60003.0],
+                "filter": ["r", "r", "r", "r"],
             }
         ),
         pixel_scale=0.2,
@@ -1178,6 +1178,29 @@ def test_assemble_region_output_border_errors_and_boundary_tolerance(
             n_stages=1,
             margin=0.0,
         )
+
+    # 6b. Zero-margin 1-ULP HEALPix edge-straddling coordinates must raise RegionBorderError
+    # (never silently drop via float64 unit-vector rounding to 0.0") for both associated and promoted objects.
+    edge_ra = 14.358816976731843
+    comp_edge_dec = 26.99697466930222
+    obj_edge_dec = 26.996974669302222
+    assert objects_in_region_mask(np.array([edge_ra]), np.array([comp_edge_dec]), (0, 4)).tolist() == [True]
+    assert objects_in_region_mask(np.array([edge_ra]), np.array([obj_edge_dec]), (0, 0)).tolist() == [True]
+    for promoted_flag in (False, True):
+        with pytest.raises(RegionBorderError, match="margin=0.0"):
+            assemble_region_output(
+                [
+                    _single_scene(
+                        edge_ra, comp_edge_dec, edge_ra, obj_edge_dec, obs_idx=3, promoted=promoted_flag
+                    )
+                ],
+                declared_columns=(),
+                obstable=obstable,
+                stamp_size=51,
+                region=(0, 4),
+                n_stages=1,
+                margin=0.0,
+            )
 
     # 7. Invalid margin argument raises ValueError.
     for bad_margin in (-1.0, float("nan"), float("inf"), True):

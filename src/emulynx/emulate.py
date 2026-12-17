@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import multiprocessing
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -438,13 +439,60 @@ def _validate_executor_and_num_jobs(executor: Any, num_jobs: int | None) -> int 
             raise TypeError(f"executor must provide a callable .map() method, got {type(executor).__name__}.")
         assert_safe_executor(executor)
         if isinstance(executor, JoblibExecutor):
-            backend = getattr(executor.parallel, "_backend", None)
-            if backend == "threading" or (
-                backend is not None and type(backend).__name__ == "ThreadingBackend"
+            parallel = executor.parallel
+            backend_obj = getattr(parallel, "_backend", None)
+            backend_cfg = getattr(parallel, "backend", None)
+            prefer_cfg = getattr(parallel, "prefer", None)
+
+            def _is_threading_backend(b: Any) -> bool:
+                if b is None:
+                    return False
+                if b == "threading":
+                    return True
+                b_name = type(b).__name__
+                if b_name == "ThreadingBackend":
+                    return True
+                if b_name == "SequentialBackend":
+                    return False
+                return bool(getattr(b, "uses_threads", False))
+
+            if (
+                prefer_cfg == "threads"
+                or _is_threading_backend(backend_obj)
+                or _is_threading_backend(backend_cfg)
             ):
                 raise ValueError(
                     "JoblibExecutor with a threading backend is not supported; use 'loky' or "
                     "another process-based backend."
+                )
+
+            def _is_fork_mp_backend(b: Any) -> bool:
+                if b is None:
+                    return False
+                if hasattr(b, "get_start_method") and callable(b.get_start_method):
+                    return bool(b.get_start_method() == "fork")
+                if b == "multiprocessing" or type(b).__name__ == "MultiprocessingBackend":
+                    backend_kwargs = getattr(parallel, "_backend_kwargs", None)
+                    ctx = backend_kwargs.get("context") if isinstance(backend_kwargs, Mapping) else None
+                    if ctx is None:
+                        b_kwargs = getattr(b, "backend_kwargs", None)
+                        ctx = b_kwargs.get("context") if isinstance(b_kwargs, Mapping) else None
+                    if ctx is None:
+                        pool_obj = getattr(b, "_pool", None)
+                        ctx = getattr(pool_obj, "_ctx", None)
+                    if (
+                        ctx is not None
+                        and hasattr(ctx, "get_start_method")
+                        and callable(ctx.get_start_method)
+                    ):
+                        return bool(ctx.get_start_method() == "fork")
+                    return multiprocessing.get_start_method() == "fork"
+                return False
+
+            if _is_fork_mp_backend(backend_obj) or _is_fork_mp_backend(backend_cfg):
+                raise ValueError(
+                    "JoblibExecutor with a 'fork' multiprocessing backend is not supported; use 'loky' "
+                    "or a 'spawn'/'forkserver' multiprocessing context."
                 )
         return None
 

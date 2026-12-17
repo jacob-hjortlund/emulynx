@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 from scipy.spatial import cKDTree
@@ -16,6 +17,8 @@ from ..exceptions import CompatibilityError
 from ..hats_io import (
     DEFAULT_MAX_HATS_ORDER,
     angular_separation_arcsec_unit,
+    angular_separation_less_than_exact,
+    canonicalize_sky_coords,
     sky_to_unit_vectors,
 )
 from ..stages import SceneStage
@@ -23,7 +26,7 @@ from ..stages import SceneStage
 __all__ = ["FriendsOfFriendsScenes"]
 
 _FULL_SKY_ARCSEC: float = 180.0 * 3600.0
-_MIN_CELL_WIDTH: float = 1e-12
+_MIN_CELL_WIDTH: float = 1e-15
 
 
 def _validate_positive_pixel_scale(val: Any, *, survey_name: str, context: str) -> float:
@@ -175,9 +178,12 @@ class FriendsOfFriendsScenes(SceneStage):
             )
 
         max_pixel_scale: float | None = None
-        if len(obstable) > 0:
-            raw_vals = obstable.get_value_per_row("pixel_scale")
-            raw_arr = np.asarray(raw_vals)
+        raw_entry = obstable["pixel_scale"]
+        if isinstance(raw_entry, pd.Series):
+            # Table column takes precedence over survey_values['pixel_scale'].
+            if len(obstable) == 0:
+                return
+            raw_arr = np.asarray(raw_entry.to_numpy())
             if raw_arr.dtype == np.bool_ or (
                 raw_arr.dtype == object and any(isinstance(v, bool | np.bool_) for v in raw_arr.tolist())
             ):
@@ -196,12 +202,15 @@ class FriendsOfFriendsScenes(SceneStage):
                     "and strictly positive [arcsec/px]."
                 )
             max_pixel_scale = float(np.max(ps_arr))
-        else:
-            raw_ps = obstable.survey_values.get("pixel_scale")
-            if raw_ps is None:
+        elif raw_entry is None:
+            if len(obstable) == 0:
                 return
-            if isinstance(raw_ps, Mapping):
-                if len(raw_ps) == 0:
+            raise CompatibilityError(
+                f"Survey '{survey_name}' ObsTable 'pixel_scale' default cannot be None for populated tables."
+            )
+        elif isinstance(raw_entry, Mapping):
+            if len(obstable) == 0:
+                if len(raw_entry) == 0:
                     return
                 validated = [
                     _validate_positive_pixel_scale(
@@ -209,15 +218,46 @@ class FriendsOfFriendsScenes(SceneStage):
                         survey_name=survey_name,
                         context=f"survey_values['pixel_scale'][{band!r}]",
                     )
-                    for band, val in raw_ps.items()
+                    for band, val in raw_entry.items()
                 ]
                 max_pixel_scale = max(validated)
             else:
-                max_pixel_scale = _validate_positive_pixel_scale(
-                    raw_ps,
-                    survey_name=survey_name,
-                    context="survey_values['pixel_scale']",
-                )
+                # Validate active per-band entries before ObsTable.get_value_per_row coerces bools to float.
+                try:
+                    active_filters = list(obstable.filters)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise CompatibilityError(
+                        f"Survey '{survey_name}' ObsTable cannot map per-band 'pixel_scale': {exc}"
+                    ) from exc
+                for band in active_filters:
+                    if band not in raw_entry:
+                        raise CompatibilityError(
+                            f"Survey '{survey_name}' ObsTable 'pixel_scale' mapping is missing "
+                            f"filter {band!r}."
+                        )
+                    _validate_positive_pixel_scale(
+                        raw_entry[band],
+                        survey_name=survey_name,
+                        context=f"survey_values['pixel_scale'][{band!r}]",
+                    )
+                try:
+                    ps_arr = np.asarray(obstable.get_value_per_row("pixel_scale"), dtype=np.float64)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise CompatibilityError(
+                        f"Survey '{survey_name}' ObsTable failed to resolve per-band 'pixel_scale': {exc}"
+                    ) from exc
+                if not (bool(np.all(np.isfinite(ps_arr))) and bool(np.all(ps_arr > 0.0))):
+                    raise CompatibilityError(
+                        f"Survey '{survey_name}' ObsTable 'pixel_scale' values must be finite "
+                        "and strictly positive [arcsec/px]."
+                    )
+                max_pixel_scale = float(np.max(ps_arr))
+        else:
+            max_pixel_scale = _validate_positive_pixel_scale(
+                raw_entry,
+                survey_name=survey_name,
+                context="survey_values['pixel_scale']",
+            )
 
         if max_pixel_scale is None:
             return
@@ -264,7 +304,8 @@ class FriendsOfFriendsScenes(SceneStage):
         n_comp = ra_arr.shape[0]
         if n_comp == 0:
             return np.empty(0, dtype=np.int64)
-        xyz = sky_to_unit_vectors(ra_arr, dec_arr)
+        ra_c, dec_c = canonicalize_sky_coords(ra_arr, dec_arr)
+        xyz = sky_to_unit_vectors(ra_c, dec_c)
         if n_comp == 1:
             return np.array([0], dtype=np.int64)
         if self.interaction_radius > _FULL_SKY_ARCSEC:
@@ -274,18 +315,43 @@ class FriendsOfFriendsScenes(SceneStage):
         chord_limit = 2.0 * math.sin(0.5 * theta_rad)
         cell_width = chord_limit / (2.0 * math.sqrt(3.0))
 
-        # Collapse points into 3D cells of diameter <= chord_limit / 2 (< chord_limit),
-        # guaranteeing O(N) candidate cell pairs even for hyper-dense/coincident clusters.
-        use_grid_cells = cell_width >= _MIN_CELL_WIDTH
-        if use_grid_cells:
+        # Collapse points into bounded-diameter cells (diameter <= chord_limit / 2 < chord_limit),
+        # guaranteeing bounded packing degree and O(N) candidate cell pairs even for hyper-dense,
+        # coincident, or ultra-small-radius clusters without O(K^2) pair materialization.
+        if cell_width >= _MIN_CELL_WIDTH:
             cell_keys = np.floor(xyz / cell_width).astype(np.int64)
-            uniq_keys, comp_cell_ids = np.unique(cell_keys, axis=0, return_inverse=True)
+            uniq_keys, comp_cell_ids_raw = np.unique(cell_keys, axis=0, return_inverse=True)
+            comp_cell_ids = np.asarray(comp_cell_ids_raw, dtype=np.int64).reshape(-1)
             cell_centers = (uniq_keys.astype(np.float64) + 0.5) * cell_width
-            pair_query_radius = math.nextafter(1.5 * chord_limit, math.inf)
         else:
-            uniq_xyz, comp_cell_ids = np.unique(xyz, axis=0, return_inverse=True)
-            cell_centers = uniq_xyz
-            pair_query_radius = math.nextafter(chord_limit, math.inf)
+            # Overflow-safe greedy ball cover of radius 0.25 * chord_limit (diameter <= 0.5 * chord_limit).
+            uniq_xyz, uniq_inv_raw = np.unique(xyz, axis=0, return_inverse=True)
+            uniq_inv = np.asarray(uniq_inv_raw, dtype=np.int64).reshape(-1)
+            n_uniq = uniq_xyz.shape[0]
+            if n_uniq == 1:
+                return np.zeros(n_comp, dtype=np.int64)
+            r_cover = 0.25 * chord_limit
+            uniq_tree = cKDTree(uniq_xyz)
+            covered = np.zeros(n_uniq, dtype=bool)
+            center_indices: list[int] = []
+            uniq_cover_id = np.empty(n_uniq, dtype=np.int64)
+            for idx in range(n_uniq):
+                if covered[idx]:
+                    continue
+                cid = len(center_indices)
+                center_indices.append(idx)
+                members = uniq_tree.query_ball_point(uniq_xyz[idx], r=r_cover)
+                for m_idx in members:
+                    if not covered[m_idx]:
+                        covered[m_idx] = True
+                        uniq_cover_id[m_idx] = cid
+            cell_centers = uniq_xyz[np.asarray(center_indices, dtype=np.int64)]
+            comp_cell_ids = uniq_cover_id[uniq_inv]
+
+        # Conservative candidate bounds; exact angular verification prevents false positives.
+        pair_query_radius = 1.5 * chord_limit * (1.0 + 1e-6) + 4e-15
+        query_ub = chord_limit * (1.0 + 1e-6) + 4e-15
+        ambig_tol = 1e-10 * max(1.0, self.interaction_radius) + 1e-10
 
         n_cells = cell_centers.shape[0]
         if n_cells == 1:
@@ -324,7 +390,9 @@ class FriendsOfFriendsScenes(SceneStage):
                     parent[ra_root] = rb_root
 
         local_trees: dict[int, cKDTree] = {}
-        query_ub = math.nextafter(chord_limit, math.inf)
+        r_lim = self.interaction_radius
+        r_clear_yes = r_lim - ambig_tol
+        r_clear_no = r_lim + ambig_tol
 
         for ca_raw, cb_raw in cell_pairs.tolist():
             ca = int(ca_raw)
@@ -338,8 +406,15 @@ class FriendsOfFriendsScenes(SceneStage):
             len_b = eb - sb
 
             if len_a == 1 and len_b == 1:
-                sep = float(angular_separation_arcsec_unit(xyz[order_idx[sa]], xyz[order_idx[sb]]))
-                if sep < self.interaction_radius:
+                ia = int(order_idx[sa])
+                ib = int(order_idx[sb])
+                sep = float(angular_separation_arcsec_unit(xyz[ia], xyz[ib]))
+                if sep < r_clear_yes or (
+                    sep <= r_clear_no
+                    and angular_separation_less_than_exact(
+                        float(ra_c[ia]), float(dec_c[ia]), float(ra_c[ib]), float(dec_c[ib]), r_lim
+                    )
+                ):
                     _union(ca, cb)
                 continue
 
@@ -361,9 +436,27 @@ class FriendsOfFriendsScenes(SceneStage):
             dists, nn_idx = sub_tree.query(pts_small, k=1, distance_upper_bound=query_ub)
             hit_mask = np.isfinite(dists) & (nn_idx < len(pts_large))
             if bool(np.any(hit_mask)):
-                seps = angular_separation_arcsec_unit(pts_small[hit_mask], pts_large[nn_idx[hit_mask]])
-                if bool(np.any(seps < self.interaction_radius)):
+                hit_pos = np.flatnonzero(hit_mask)
+                seps = angular_separation_arcsec_unit(pts_small[hit_pos], pts_large[nn_idx[hit_pos]])
+                if bool(np.any(seps < r_clear_yes)):
                     _union(ca, cb)
+                    continue
+                ambig_pos = hit_pos[seps <= r_clear_no]
+                linked = False
+                for p_local in ambig_pos.tolist():
+                    ia = int(small_idx[p_local])
+                    # Check all near-boundary neighbors in the large cell in case of float64 norm ties.
+                    cand_large = sub_tree.query_ball_point(pts_small[p_local], r=query_ub)
+                    for q_local in cand_large:
+                        ib = int(large_idx[q_local])
+                        if angular_separation_less_than_exact(
+                            float(ra_c[ia]), float(dec_c[ia]), float(ra_c[ib]), float(dec_c[ib]), r_lim
+                        ):
+                            _union(ca, cb)
+                            linked = True
+                            break
+                    if linked:
+                        break
 
         # Compress roots to canonical 0..n_scenes-1 labels ordered by first appearance.
         cell_roots = np.array([_find(c) for c in range(n_cells)], dtype=np.int64)

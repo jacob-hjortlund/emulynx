@@ -15,7 +15,7 @@ from nested_pandas import NestedDtype, NestedFrame, NestedSeries
 from numpy.typing import ArrayLike, NDArray
 
 from .exceptions import RegionBorderError
-from .hats_io import angular_separation_arcsec, objects_in_region_mask
+from .hats_io import angular_separation_arcsec, canonicalize_sky_coords, objects_in_region_mask
 from .pipeline_emulator import SceneExecutionResult
 from .sampler import sky_to_tangent
 from .workspace import (
@@ -708,6 +708,22 @@ def _validate_object_within_margin(
             f"(ra={obj_ra}, dec={obj_dec}) belongs to a scene with zero components "
             f"(cannot satisfy margin={margin} arcsec)."
         )
+    if margin == 0.0:
+        # At zero margin, require exact canonicalized coordinate-pair equality against at least
+        # one scene component so 1-ULP shifts across a HEALPix edge never round to d_min == 0.0
+        # and silently drop during region containment filtering.
+        obj_ra_c, obj_dec_c = canonicalize_sky_coords(obj_ra, obj_dec)
+        comp_ra_c, comp_dec_c = canonicalize_sky_coords(comp_ra, comp_dec)
+        exact_match = bool(np.any((comp_ra_c == obj_ra_c) & (comp_dec_c == obj_dec_c)))
+        if not exact_match:
+            d_min = float(np.min(angular_separation_arcsec(obj_ra_c, obj_dec_c, comp_ra_c, comp_dec_c)))
+            raise RegionBorderError(
+                f"Object (scene_id={scene_id}, local_object_id={local_object_id}) at "
+                f"(ra={obj_ra:.17g}, dec={obj_dec:.17g}) does not match any scene component "
+                f"under margin=0.0 arcsec (d_min={d_min:.6e} arcsec)."
+            )
+        return
+
     d_min = float(np.min(angular_separation_arcsec(obj_ra, obj_dec, comp_ra, comp_dec)))
     if d_min > margin_limit:
         raise RegionBorderError(
