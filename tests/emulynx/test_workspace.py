@@ -710,3 +710,188 @@ def test_workspace_defer_payload_and_add_nested_rows(
     dup_df = pd.DataFrame({"_det_key": ["dup", "dup"]}, index=[2, 8])
     with pytest.raises(WorkspaceAccessError, match="multiple"):
         work2._resolve_visit_detection_payloads(obs_idx=0, det_df=dup_df, det_start_idx=0)
+
+
+def test_review_regressions_isolation_precision_arrow_nulls_and_unwinding(
+    simple_obstable: ObsTable,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Cover categorical validation, mutable cell deep-copy, 64-bit ints, Arrow nulls, and stack unwind."""
+    # 1. Unconstrained CategoricalDtype rejected; explicit categories accepted
+    with pytest.raises(ValueError, match="categories"):
+        normalize_output_dtype(pd.CategoricalDtype())
+    assert normalize_output_dtype(pd.CategoricalDtype(["a", "b"])) == pd.CategoricalDtype(["a", "b"])
+
+    # 2. GaussianPSFModel rejects boolean obs_idx
+    psf = GaussianPSFModel(simple_obstable)
+    with pytest.raises(TypeError):
+        psf.fwhm(True)  # type: ignore[arg-type]
+
+    # 3. Mutable ndarray/list cells inside object columns cannot leak through read-only DataFrames or history
+    work = _make_workspace(simple_obstable, make_nested_frame)
+    v0 = VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None)
+    v1 = VisitContext(1, 60001.0, "g", 0.2, 0.0, 0.4, None)
+    work._set_visit(v0)
+
+    arr_orig = np.array([3.0, 4.0], dtype=np.float64)
+    list_orig = [1, 2]
+    det_w = pd.DataFrame(
+        {
+            "scene_id": [0],
+            "obs_idx": [0],
+            "ra": [180.0],
+            "dec": [0.0],
+            "stamp_obj": [arr_orig],
+            "tags_obj": [list_orig],
+        }
+    )
+    writer = _DummyStage(writes=("detections",))
+    with work._stage_scope(1, writer, reads=frozenset(), writes=frozenset({"detections"}), nested_specs={}):
+        work["detections"] = det_w
+    reader = _DummyStage(reads=("detections",))
+    with work._stage_scope(2, reader, reads=frozenset({"detections"}), writes=frozenset(), nested_specs={}):
+        ro_det = work["detections"]
+        ro_det["stamp_obj"].iloc[0][0] = 999.0
+        ro_det["tags_obj"].iloc[0].append(999)
+    stored_det = work._get_internal("detections")
+    assert stored_det["stamp_obj"].iloc[0][0] == pytest.approx(3.0)
+    assert stored_det["tags_obj"].iloc[0] == [1, 2]
+
+    # SceneHistory also isolates mutable cells AND preserves exact 64-bit signed & unsigned ints across visits
+    big_i64 = (1 << 60) + 1
+    big_u64 = (1 << 63) + 1
+    hist = SceneHistory()
+    hist._append_visit(
+        v0,
+        pd.DataFrame(
+            {
+                "scene_id": [0],
+                "obs_idx": [0],
+                "ra": [180.0],
+                "dec": [0.0],
+                "stamp_obj": [np.array([3.0, 4.0])],
+                "big_i64": pd.Series([big_i64], dtype=np.int64),
+                "big_u64": pd.Series([big_u64], dtype=np.uint64),
+            }
+        ),
+        None,
+        None,
+        scene_id=0,
+    )
+    hist._append_visit(
+        v1,
+        pd.DataFrame({"scene_id": [0], "obs_idx": [1], "ra": [180.0], "dec": [0.0]}),
+        None,
+        None,
+        scene_id=0,
+    )
+    h_snap1 = hist.detections
+    h_snap1["stamp_obj"].iloc[0][0] = -77.0
+    h_snap2 = hist.detections
+    assert h_snap2["stamp_obj"].iloc[0][0] == pytest.approx(3.0)
+    assert int(h_snap2["big_i64"].iloc[0]) == big_i64
+    assert int(h_snap2["big_u64"].iloc[0]) == big_u64
+    assert pd.isna(h_snap2["big_i64"].iloc[1])
+
+    # Conflicting obs_idx on _append_visit rejected loudly
+    with pytest.raises(ValueError, match="obs_idx"):
+        hist._append_visit(
+            v0,
+            pd.DataFrame({"scene_id": [0], "obs_idx": [1], "ra": [180.0], "dec": [0.0]}),
+            None,
+            None,
+            scene_id=0,
+        )
+
+    # 4. add_nested_rows preserves 64-bit ints & handles Arrow list/string/float64 missing values cleanly
+    stamp_type = pa.list_(pa.float32(), 4)
+    rich_spec = ColumnSpec(
+        "rich_tbl",
+        "nested",
+        subcolumns={
+            "big_id": np.int64,
+            "big_uid": np.uint64,
+            "val_f": np.float64,
+            "label_pa": pa.string(),
+            "stamp_pa": stamp_type,
+        },
+    )
+    with work._stage_scope(
+        3,
+        _DummyStage(),
+        reads=frozenset(),
+        writes=frozenset(),
+        nested_specs={"rich_tbl": rich_spec},
+    ):
+        # Partial mappings (omitted keys must NOT promote 64-bit ints to float64 or crash Arrow)
+        work.add_nested_rows(
+            "rich_tbl",
+            [
+                {
+                    "local_object_id": 0,
+                    "big_id": big_i64,
+                    "big_uid": big_u64,
+                    "val_f": 1.5,
+                    "label_pa": "ok",
+                    "stamp_pa": [1.0, 2.0, 3.0, 4.0],
+                },
+                {"local_object_id": 0},
+            ],
+        )
+        # Already-typed Arrow list column with pd.NA + nullable float/int + non-contiguous index
+        typed_df = pd.DataFrame(
+            {
+                "local_object_id": pd.array([0, 0], dtype=pd.Int64Dtype()),
+                "big_id": pd.array([big_i64, pd.NA], dtype=pd.Int64Dtype()),
+                "big_uid": pd.array([big_u64, pd.NA], dtype=pd.UInt64Dtype()),
+                "val_f": pd.array([2.5, pd.NA], dtype=pd.Float64Dtype()),
+                "label_pa": pd.Series(
+                    pa.array(["hi", None], type=pa.string()), dtype=pd.ArrowDtype(pa.string()), index=[4, 9]
+                ),
+                "stamp_pa": pd.Series(
+                    pa.array([[5.0, 6.0, 7.0, 8.0], None], type=stamp_type),
+                    dtype=pd.ArrowDtype(stamp_type),
+                    index=[4, 9],
+                ),
+            },
+            index=[4, 9],
+        )
+        work.add_nested_rows("rich_tbl", typed_df)
+
+    chunks = work._nested_rows_snapshot()["rich_tbl"]
+    assert len(chunks) == 2
+    assert int(chunks[0]["big_id"].iloc[0]) == big_i64
+    assert int(chunks[0]["big_uid"].iloc[0]) == big_u64
+    assert pd.isna(chunks[0]["big_id"].iloc[1])
+    assert pd.isna(chunks[0]["stamp_pa"].iloc[1])
+    assert list(chunks[1]["stamp_pa"].iloc[0]) == [5.0, 6.0, 7.0, 8.0]
+    assert pd.isna(chunks[1]["stamp_pa"].iloc[1])
+    assert math.isnan(float(chunks[1]["val_f"].iloc[1]))
+
+    # 5. Exception inside nested on_demand producer unwinds stack and restores work.visit
+    work_err = _make_workspace(simple_obstable, make_nested_frame)
+    work_err._set_visit(v0)
+
+    def _boom(_w: Workspace) -> None:
+        raise RuntimeError("boom in scene producer")
+
+    boom_stage = _DummyStage(scope="scene", on_demand=True, writes=("static_light",), fn=_boom)
+    work_err._register_on_demand(
+        "static_light",
+        stage_index=1,
+        stage=boom_stage,
+        reads=frozenset(),
+        writes=frozenset({"static_light"}),
+        nested_specs={},
+        scope="scene",
+    )
+    caller = _DummyStage(reads=("static_light",))
+    with work_err._stage_scope(
+        2, caller, reads=frozenset({"static_light"}), writes=frozenset(), nested_specs={}
+    ):
+        with pytest.raises(RuntimeError, match="boom in scene producer"):
+            _ = work_err["static_light"]
+        assert work_err.visit == v0
+    # After exiting outer scope, workspace must be back outside stage context
+    with pytest.raises(WorkspaceAccessError):
+        _ = work_err["components"]

@@ -12,6 +12,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from lightcurvelynx.noise_models.base_noise_models import FluxNoiseModel
+from lightcurvelynx.obstable.location_free_obstable import LocationFreeObsTable
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedFrame
@@ -588,6 +589,7 @@ def test_run_scene_visit_order_sigma_f_nested_on_demand_and_payload_filtering(
     visit_order: list[tuple[int, float]] = []
     sigma_f_outputs: list[tuple[str, float]] = []
     static_visit_seen: list[Any] = []
+    tmpl_cache_seen: list[int] = []
     tmpl_calls = 0
 
     class _StaticProbe(StaticLightStage):
@@ -609,6 +611,7 @@ def test_run_scene_visit_order_sigma_f_nested_on_demand_and_payload_filtering(
             assert work.visit is not None
             cache.append(work.visit.obs_idx)
             work["_tcache"] = cache
+            tmpl_cache_seen[:] = list(cache)
             work["template"] = f"t_{work.visit.obs_idx}"
 
     class _SciProbe(ScienceAndDifferenceStage):
@@ -712,9 +715,10 @@ def test_run_scene_visit_order_sigma_f_nested_on_demand_and_payload_filtering(
     # sigma_f scaled by per-band diff_noise_factor and always passed 1D arrays
     assert sigma_f_outputs == [("r", 15.0), ("g", 20.0), ("i", 10.0)]
     assert all(len(shape) == 1 for shape, _ in rec_noise.calls)
-    # StaticLight ran ONCE with work.visit is None; Templates ran TWICE (skipped visit 2)
+    # StaticLight ran ONCE with work.visit is None; Templates ran TWICE (skipped visit 2) and persisted cache
     assert static_visit_seen == [None]
     assert tmpl_calls == 2
+    assert tmpl_cache_seen == [0, 1]
     # Vetting dropped "_k == 'drop'", so only 2 "keep" payloads survived!
     assert [p.payload for p in res.deferred_payloads] == ["keep_0", "keep_1"]
     assert [p.resolved_history_det_idx for p in res.deferred_payloads] == [0, 1]
@@ -763,3 +767,78 @@ def test_run_scene_visit_order_sigma_f_nested_on_demand_and_payload_filtering(
             survey_info=no_noise_survey_info,
             sampler=KeyedSampler(seed=1, survey_name="no_noise", obstable=simple_obstable),
         )
+
+
+def test_review_regressions_provides_params_empty_dict_pixel_scale_and_pointing() -> None:
+    """Validate provides_columns <= writes, params shape, empty dict pixel_scale, and pointing presence."""
+
+    # 1. provides_columns referencing a product not in writes raises PipelineOrderError
+    class _BogusProvider(Stage):
+        writes = ()
+        provides_columns = {"detections": ("foo",)}
+
+    with pytest.raises(PipelineOrderError, match="provides_columns"):
+        PipelineEmulator([SceneStage(), _BogusProvider()], stamp_size=51)
+
+    # 2. Bare-string params / group_invariant_params rejected at build time
+    class _BareStrParams(Stage):
+        params = {"SNIa": "sn.amp"}  # type: ignore[dict-item]
+
+    with pytest.raises(PipelineOrderError, match="params"):
+        PipelineEmulator([SceneStage(), _BareStrParams()], stamp_size=51)
+
+    class _BareStrInvParams(Stage):
+        group_invariant_params = {"glSNIa": "lens.z"}  # type: ignore[dict-item]
+
+    with pytest.raises(PipelineOrderError, match="group_invariant_params"):
+        PipelineEmulator([SceneStage(), _BareStrInvParams()], stamp_size=51)
+
+    # 3. 0-visit ObsTable with per-band dict pixel_scale passes check_compatibility cleanly
+    emu = PipelineEmulator([SceneStage()], stamp_size=51)
+    empty_df = pd.DataFrame(
+        {
+            "ra": pd.Series([], dtype=np.float64),
+            "dec": pd.Series([], dtype=np.float64),
+            "time": pd.Series([], dtype=np.float64),
+            "filter": pd.Series([], dtype=object),
+        }
+    )
+    obs_dict_ps = ObsTable(empty_df, pixel_scale={"r": 0.2, "g": 0.2}, survey_name="none")
+    info_dict_ps = SurveyInfo(
+        obs_dict_ps, passbands=None, noise_model=None, survey_name="none", validate=False
+    )
+    emu.check_compatibility(info_dict_ps)
+
+    # 4. Non-numeric pixel_scale / rotation raises CompatibilityError (not raw ValueError)
+    obs_str_ps = ObsTable(
+        pd.DataFrame(
+            {"ra": [10.0], "dec": [0.0], "time": [60000.0], "filter": ["r"], "pixel_scale": ["bad"]}
+        ),
+        survey_name="none",
+    )
+    info_str_ps = SurveyInfo(obs_str_ps, passbands=None, noise_model=None, survey_name="none", validate=False)
+    with pytest.raises(CompatibilityError, match="pixel_scale"):
+        emu.check_compatibility(info_str_ps)
+
+    obs_str_rot = ObsTable(
+        pd.DataFrame({"ra": [10.0], "dec": [0.0], "time": [60000.0], "filter": ["r"], "rotation": ["bad"]}),
+        pixel_scale=0.2,
+        survey_name="none",
+    )
+    info_str_rot = SurveyInfo(
+        obs_str_rot, passbands=None, noise_model=None, survey_name="none", validate=False
+    )
+    with pytest.raises(CompatibilityError, match="rotation"):
+        emu.check_compatibility(info_str_rot)
+
+    # 5. LocationFreeObsTable missing ra/dec pointing raises CompatibilityError upfront
+    obs_no_pointing = LocationFreeObsTable(
+        pd.DataFrame({"time": [60000.0], "filter": ["r"]}),
+        pixel_scale=0.2,
+        survey_name="none",
+    )
+    info_no_pt = SurveyInfo(
+        obs_no_pointing, passbands=None, noise_model=None, survey_name="none", validate=False
+    )
+    with pytest.raises(CompatibilityError, match="ra"):
+        emu.check_compatibility(info_no_pt)

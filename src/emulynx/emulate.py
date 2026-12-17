@@ -16,6 +16,7 @@ from tqdm import tqdm
 from .components import (
     DEFAULT_CLASS_LABEL,
     ClassRound,
+    ComponentTable,
     SimulationRounds,
     build_component_table,
     simulation_rounds_to_class_rounds,
@@ -23,7 +24,7 @@ from .components import (
 from .pipeline_emulator import PipelineEmulator, SceneExecutionResult
 from .sampler import KeyedSampler, seed_from_rng
 from .schema import assemble_region_output
-from .stages import Stage
+from .workspace import _deep_copy_dataframe
 
 __all__ = [
     "emulate_products",
@@ -243,29 +244,60 @@ def _normalize_survey_list(survey_info: SurveyInfo | Sequence[SurveyInfo]) -> li
     return survey_list
 
 
-def _merge_stage_param_declarations(
-    stages: Sequence[Stage],
-) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
-    """Merge per-class ``params`` and ``group_invariant_params`` across all pipeline stages."""
-    merged_params: dict[str, list[str]] = {}
-    merged_inv: dict[str, list[str]] = {}
+class _SceneTableSlicer:
+    """Pre-indexed O(scene size) slicer over a survey ``ComponentTable``.
 
-    for st in stages:
-        for cls_label, pats in st.params.items():
-            bucket = merged_params.setdefault(cls_label, [])
-            for pat in pats:
-                if pat not in bucket:
-                    bucket.append(pat)
-        for cls_label, pats in st.group_invariant_params.items():
-            bucket = merged_inv.setdefault(cls_label, [])
-            for pat in pats:
-                if pat not in bucket:
-                    bucket.append(pat)
+    Avoids scanning the full ``observations`` DataFrame per scene (which would be
+    quadratic under 1-component-per-scene default grouping).
+    """
 
-    return (
-        {cls: tuple(pats) for cls, pats in merged_params.items()},
-        {cls: tuple(pats) for cls, pats in merged_inv.items()},
-    )
+    def __init__(self, comp_table: ComponentTable) -> None:
+        self._comp_table = comp_table
+        comp_tids = comp_table.components["truth_id"].to_numpy(dtype=np.int64)
+        self._tid_to_comp_pos: dict[int, int] = {int(tid): i for i, tid in enumerate(comp_tids.tolist())}
+        obs_tids = comp_table.observations["truth_id"].to_numpy(dtype=np.int64)
+        self._obs_starts = np.searchsorted(obs_tids, comp_tids, side="left")
+        self._obs_stops = np.searchsorted(obs_tids, comp_tids, side="right")
+        self._param_pos_by_cls: dict[str, dict[int, int]] = {
+            cls_label: {int(tid): i for i, tid in enumerate(df.index.tolist())}
+            for cls_label, df in comp_table.params.items()
+        }
+
+    def slice_scene(self, scene_truth_ids: list[int]) -> ComponentTable:
+        """Return a ``ComponentTable`` for ascending ``scene_truth_ids`` in O(scene rows)."""
+        comp_positions = [self._tid_to_comp_pos[tid] for tid in scene_truth_ids]
+        scene_comps = self._comp_table.components.iloc[comp_positions].reset_index(drop=True)
+
+        if len(comp_positions) == 1:
+            pos0 = comp_positions[0]
+            scene_obs = self._comp_table.observations.iloc[
+                int(self._obs_starts[pos0]) : int(self._obs_stops[pos0])
+            ].reset_index(drop=True)
+        else:
+            obs_positions = [
+                row_pos
+                for comp_pos in comp_positions
+                for row_pos in range(int(self._obs_starts[comp_pos]), int(self._obs_stops[comp_pos]))
+            ]
+            scene_obs = self._comp_table.observations.iloc[obs_positions].reset_index(drop=True)
+
+        scene_params: dict[str, pd.DataFrame] = {}
+        active_classes = scene_comps["class_label"].unique().tolist()
+        for cls_label in active_classes:
+            cls_str = str(cls_label)
+            if cls_str not in self._comp_table.params:
+                continue
+            cls_pos_map = self._param_pos_by_cls[cls_str]
+            cls_tids = scene_comps.loc[scene_comps["class_label"] == cls_str, "truth_id"].tolist()
+            cls_rows = [cls_pos_map[int(tid)] for tid in cls_tids]
+            scene_params[cls_str] = _deep_copy_dataframe(self._comp_table.params[cls_str].iloc[cls_rows])
+
+        return ComponentTable(
+            survey_idx=self._comp_table.survey_idx,
+            components=scene_comps,
+            observations=scene_obs,
+            params=scene_params,
+        )
 
 
 def _group_scene_truth_ids(
@@ -434,15 +466,15 @@ def emulate_products(
     region = (0, 0)
     outputs: dict[str, NestedFrame] = {}
     for survey_idx, info, emu in active_surveys:
-        merged_params, merged_inv_params = _merge_stage_param_declarations(emu.stages)
         comp_table = build_component_table(
             normalized_results,
             survey_idx=survey_idx,
             group_cols=resolved_group_cols,
-            params=merged_params,
-            group_invariant_params=merged_inv_params,
+            params=emu._merged_params,
+            group_invariant_params=emu._merged_group_invariant_params,
         )
         scene_groups = _group_scene_truth_ids(emu, comp_table.components)
+        slicer = _SceneTableSlicer(comp_table)
         sampler = KeyedSampler(seed=master_seed, survey_name=info.survey_name, obstable=info.obstable)
 
         scene_iter: Any = enumerate(scene_groups)
@@ -455,7 +487,7 @@ def emulate_products(
 
         scene_results: list[SceneExecutionResult] = []
         for scene_id, scene_truth_ids in scene_iter:
-            scene_comp = comp_table.select(scene_truth_ids)
+            scene_comp = slicer.slice_scene(scene_truth_ids)
             res = emu.run_scene(
                 scene_comp,
                 scene_id=scene_id,

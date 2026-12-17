@@ -255,6 +255,26 @@ class PipelineEmulator:
         stage_metas: list[_StageMeta] = []
         writers_by_product: dict[str, list[tuple[int, Stage, bool]]] = {}
 
+        # Snapshot and validate params and group_invariant_params across all stages (incl. SceneStage).
+        merged_params_buf: dict[str, list[str]] = {}
+        merged_inv_buf: dict[str, list[str]] = {}
+        for idx_all, st_all in enumerate(stages_tuple):
+            lbl_all = _stage_label(idx_all, st_all)
+            st_params = _normalize_col_mapping(st_all.params, field_name="params", label=lbl_all)
+            st_inv = _normalize_col_mapping(
+                st_all.group_invariant_params, field_name="group_invariant_params", label=lbl_all
+            )
+            for cls_k, pats in st_params.items():
+                bucket = merged_params_buf.setdefault(cls_k, [])
+                for p in pats:
+                    if p not in bucket:
+                        bucket.append(p)
+            for cls_k, pats in st_inv.items():
+                bucket = merged_inv_buf.setdefault(cls_k, [])
+                for p in pats:
+                    if p not in bucket:
+                        bucket.append(p)
+
         for idx, st in enumerate(stages_tuple[1:], start=1):
             label = _stage_label(idx, st)
             reads_tup = _normalize_str_tuple(st.reads, field_name="reads", label=label)
@@ -333,6 +353,12 @@ class PipelineEmulator:
             provides_cols = _normalize_col_mapping(
                 st.provides_columns, field_name="provides_columns", label=label
             )
+            for prod_key in provides_cols:
+                if prod_key not in seen_writes:
+                    raise PipelineOrderError(
+                        f"{label} declares provides_columns for product {prod_key!r}, "
+                        "which is not in its 'writes'."
+                    )
             reads_cols = _normalize_col_mapping(st.reads_columns, field_name="reads_columns", label=label)
 
             stage_metas.append(
@@ -503,6 +529,12 @@ class PipelineEmulator:
         self._product_lifetimes: dict[str, ProductLifetime] = product_lifetimes
         self._blocks: tuple[StageBlock, ...] = tuple(blocks)
         self._declared_columns: tuple[ColumnSpec, ...] = tuple(all_declared_columns)
+        self._merged_params: dict[str, tuple[str, ...]] = {
+            cls_k: tuple(pats) for cls_k, pats in merged_params_buf.items()
+        }
+        self._merged_group_invariant_params: dict[str, tuple[str, ...]] = {
+            cls_k: tuple(pats) for cls_k, pats in merged_inv_buf.items()
+        }
 
     @property
     def stages(self) -> tuple[Stage, ...]:
@@ -623,25 +655,44 @@ class PipelineEmulator:
                 f"Survey '{survey_info.survey_name}' ObsTable is missing required 'pixel_scale' "
                 "needed for rotated-stamp geometry and truth-map construction."
             )
-        if n_obs > 0:
+        try:
             pix_scales = np.asarray(obstable.get_value_per_row("pixel_scale"), dtype=np.float64)
-            if not (np.all(np.isfinite(pix_scales)) and np.all(pix_scales > 0.0)):
+        except (TypeError, ValueError) as exc:
+            raise CompatibilityError(
+                f"Survey '{survey_info.survey_name}' ObsTable 'pixel_scale' values must be numeric: {exc}"
+            ) from exc
+        if n_obs > 0 and not (np.all(np.isfinite(pix_scales)) and np.all(pix_scales > 0.0)):
+            raise CompatibilityError(
+                f"Survey '{survey_info.survey_name}' ObsTable 'pixel_scale' values must be finite "
+                "and strictly positive."
+            )
+
+        for coord_col in ("ra", "dec"):
+            if coord_col not in obstable:
                 raise CompatibilityError(
-                    f"Survey '{survey_info.survey_name}' ObsTable 'pixel_scale' values must be finite "
-                    "and strictly positive."
+                    f"Survey '{survey_info.survey_name}' ObsTable is missing required pointing column "
+                    f"{coord_col!r} needed for rotated-stamp truth-map construction."
                 )
-        else:
-            raw_ps = obstable.survey_values.get("pixel_scale")
-            if raw_ps is not None:
-                ps_f = float(raw_ps)
-                if not math.isfinite(ps_f) or ps_f <= 0.0:
+            if n_obs > 0:
+                try:
+                    coord_vals = np.asarray(obstable.get_value_per_row(coord_col), dtype=np.float64)
+                except (TypeError, ValueError) as exc:
                     raise CompatibilityError(
-                        f"Survey '{survey_info.survey_name}' ObsTable 'pixel_scale' must be finite "
-                        f"and strictly positive, got {ps_f}."
+                        f"Survey '{survey_info.survey_name}' ObsTable {coord_col!r} values must be numeric: "
+                        f"{exc}"
+                    ) from exc
+                if not np.all(np.isfinite(coord_vals)):
+                    raise CompatibilityError(
+                        f"Survey '{survey_info.survey_name}' ObsTable {coord_col!r} values must be finite."
                     )
 
         if "rotation" in obstable and n_obs > 0:
-            rot_vals = np.asarray(obstable.get_value_per_row("rotation"), dtype=np.float64)
+            try:
+                rot_vals = np.asarray(obstable.get_value_per_row("rotation"), dtype=np.float64)
+            except (TypeError, ValueError) as exc:
+                raise CompatibilityError(
+                    f"Survey '{survey_info.survey_name}' ObsTable 'rotation' values must be numeric: {exc}"
+                ) from exc
             if not np.all(np.isfinite(rot_vals)):
                 raise CompatibilityError(
                     f"Survey '{survey_info.survey_name}' ObsTable 'rotation' values must be finite."

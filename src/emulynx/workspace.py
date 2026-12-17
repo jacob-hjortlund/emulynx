@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -176,6 +177,15 @@ def normalize_output_dtype(dtype: Any) -> Any:
     if dtype is object or dtype == "object" or dtype == "O":
         raise TypeError("Bare 'object' output dtype is not permitted; specify an explicit typed dtype.")
 
+    if isinstance(dtype, pd.CategoricalDtype):
+        if dtype.categories is None:
+            raise ValueError(
+                "Unconstrained CategoricalDtype without explicit categories is not permitted "
+                "(produces inconsistent Arrow schemas across empty vs non-empty regions); "
+                "specify explicit categories or use str / pd.StringDtype()."
+            )
+        return dtype
+
     if isinstance(dtype, pd.api.extensions.ExtensionDtype):
         return dtype
 
@@ -184,6 +194,14 @@ def normalize_output_dtype(dtype: Any) -> Any:
     except (TypeError, ValueError) as exc:
         raise TypeError(f"Unsupported output dtype {dtype!r}.") from exc
 
+    if isinstance(parsed, pd.CategoricalDtype):
+        if parsed.categories is None:
+            raise ValueError(
+                "Unconstrained CategoricalDtype without explicit categories is not permitted "
+                "(produces inconsistent Arrow schemas across empty vs non-empty regions); "
+                "specify explicit categories or use str / pd.StringDtype()."
+            )
+        return parsed
     if isinstance(parsed, pd.api.extensions.ExtensionDtype):
         return parsed
     if isinstance(parsed, np.dtype):
@@ -671,6 +689,187 @@ class VisitContext:
     sigma_f: Callable[[ArrayLike], NDArray[np.float64]] | None
 
 
+def _is_missing_scalar(val: Any) -> bool:
+    """Return True if ``val`` is a scalar missing sentinel (``None``, ``pd.NA``, or ``NaN``)."""
+    if val is None or val is pd.NA:
+        return True
+    if isinstance(val, float | np.floating):
+        return math.isnan(float(val))
+    return False
+
+
+def _normalize_arrow_cell(val: Any) -> Any:
+    """Convert NumPy arrays or PyArrow scalars cleanly for ``pa.array`` construction."""
+    if isinstance(val, pa.Scalar):
+        return val.as_py()
+    if isinstance(val, np.ndarray):
+        return val.tolist()
+    return val
+
+
+def _deep_copy_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a deep copy of ``df``, including mutable containers in ``object`` columns."""
+    out = df.copy(deep=True)
+    for col in out.columns:
+        if out[col].dtype == object:
+            vals = out[col].tolist()
+            if any(isinstance(v, np.ndarray | list | dict | set | bytearray) for v in vals):
+                copied = [
+                    v.copy()
+                    if isinstance(v, np.ndarray)
+                    else (copy.deepcopy(v) if isinstance(v, list | dict | set | bytearray) else v)
+                    for v in vals
+                ]
+                out[col] = pd.Series(copied, dtype=object, index=out.index)
+    return out
+
+
+def _safe_concat_frames(chunks: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """Concatenate DataFrames without silently promoting 64-bit integer columns to float64."""
+    if len(chunks) == 1:
+        return chunks[0].reset_index(drop=True)
+    all_cols: list[str] = []
+    seen_cols: set[str] = set()
+    for ch in chunks:
+        for col in ch.columns:
+            if col not in seen_cols:
+                seen_cols.add(col)
+                all_cols.append(col)
+
+    upgrade_cols: dict[str, pd.api.extensions.ExtensionDtype] = {}
+    for col in all_cols:
+        present_dtypes = [ch[col].dtype for ch in chunks if col in ch.columns]
+        has_missing_chunk = len(present_dtypes) < len(chunks)
+        int_dtypes = [
+            dt for dt in present_dtypes if isinstance(dt, np.dtype) and dt in _NUMPY_INT_TO_NULLABLE
+        ]
+        if int_dtypes and (has_missing_chunk or len(set(present_dtypes)) > 1):
+            # Upgrade NumPy integer chunks to their matching nullable pandas integer dtype
+            # so pd.concat inserts pd.NA rather than promoting int64/uint64 to float64.
+            upgrade_cols[col] = _NUMPY_INT_TO_NULLABLE[int_dtypes[0]]
+
+    if not upgrade_cols:
+        return pd.concat(chunks, ignore_index=True)
+
+    prepared: list[pd.DataFrame] = []
+    for ch in chunks:
+        cols_to_cast = [c for c in upgrade_cols if c in ch.columns and ch[c].dtype in _NUMPY_INT_TO_NULLABLE]
+        if not cols_to_cast:
+            prepared.append(ch)
+            continue
+        ch_copy = ch.copy(deep=False)
+        for col in cols_to_cast:
+            nullable_dt = _NUMPY_INT_TO_NULLABLE[ch[col].dtype]
+            ch_copy[col] = pd.Series(pd.array(ch[col].to_numpy(), dtype=nullable_dt), index=ch.index)
+        prepared.append(ch_copy)
+    return pd.concat(prepared, ignore_index=True)
+
+
+def coerce_column_to_dtype(
+    values: pd.Series | Sequence[Any],
+    dtype: Any,
+    *,
+    index: pd.Index | None = None,
+) -> pd.Series:
+    """Coerce a Series or sequence of values to an exact normalized output dtype cleanly.
+
+    Preserves 64-bit signed/unsigned integers without float64 promotion, handles
+    ``pd.NA``/``None``/``NaN`` uniformly across Arrow, NumPy float, and pandas
+    nullable extension dtypes, and normalizes NumPy array cells for Arrow list types.
+
+    Parameters
+    ----------
+    values : pandas.Series or sequence
+        Input values (may contain ``None``, ``pd.NA``, or ``NaN``).
+    dtype : Any
+        Target output dtype (typically from :func:`normalize_output_dtype`).
+    index : pandas.Index, optional
+        Output Series index; defaults to ``RangeIndex(len(values))``.
+
+    Returns
+    -------
+    pandas.Series
+        Typed Series matching ``dtype`` and ``index``.
+    """
+    n = len(values)
+    target_index = pd.RangeIndex(n) if index is None else index
+
+    if isinstance(values, pd.Series):
+        if values.dtype == dtype and isinstance(dtype, pd.ArrowDtype | pd.api.extensions.ExtensionDtype):
+            return pd.Series(values.array, dtype=dtype, index=target_index)
+        seq: Sequence[Any] = values.tolist()
+    else:
+        seq = values
+
+    if isinstance(dtype, pd.ArrowDtype):
+        pa_type = dtype.pyarrow_dtype
+        if n == 0:
+            arr = pa.array([], type=pa_type)
+        else:
+            py_vals = [None if _is_missing_scalar(v) else _normalize_arrow_cell(v) for v in seq]
+            arr = pa.array(py_vals, type=pa_type)
+        return pd.Series(arr, dtype=dtype, index=target_index)
+
+    if isinstance(dtype, np.dtype) or (isinstance(dtype, type) and issubclass(dtype, np.generic)):
+        np_dtype = np.dtype(dtype)
+        if np_dtype.kind == "f":
+            if n == 0:
+                return pd.Series(np.empty(0, dtype=np_dtype), dtype=np_dtype, index=target_index)
+            arr_f = np.array([np.nan if _is_missing_scalar(v) else float(v) for v in seq], dtype=np_dtype)
+            return pd.Series(arr_f, dtype=np_dtype, index=target_index)
+        if n == 0:
+            return pd.Series(np.empty(0, dtype=np_dtype), dtype=np_dtype, index=target_index)
+        return pd.Series(seq, dtype=np_dtype, index=target_index)
+
+    if n == 0:
+        return pd.Series([], dtype=dtype, index=target_index)
+    cleaned = [pd.NA if _is_missing_scalar(v) else v for v in seq]
+    return pd.Series(pd.array(cleaned, dtype=dtype), index=target_index)
+
+
+def _validate_visit_metadata(
+    df: pd.DataFrame,
+    *,
+    visit: VisitContext,
+    scene_id: int,
+    table_label: str,
+) -> None:
+    """Validate/fill framework-owned visit metadata columns on an archived chunk."""
+    n = len(df)
+    if "scene_id" not in df.columns:
+        df["scene_id"] = np.full(n, scene_id, dtype=np.int64)
+    else:
+        vals = df["scene_id"].tolist()
+        for v in vals:
+            if _is_missing_scalar(v) or isinstance(v, bool | np.bool_) or int(v) != scene_id:
+                raise ValueError(
+                    f"{table_label} row has scene_id={v!r}, expected active scene_id={scene_id}."
+                )
+    if "obs_idx" not in df.columns:
+        df["obs_idx"] = np.full(n, visit.obs_idx, dtype=np.int64)
+    else:
+        vals = df["obs_idx"].tolist()
+        for v in vals:
+            if _is_missing_scalar(v) or isinstance(v, bool | np.bool_) or int(v) != visit.obs_idx:
+                raise ValueError(
+                    f"{table_label} row has obs_idx={v!r}, expected active visit obs_idx={visit.obs_idx}."
+                )
+    if "mjd" not in df.columns:
+        df["mjd"] = np.full(n, visit.mjd, dtype=np.float64)
+    else:
+        for v in df["mjd"].tolist():
+            if _is_missing_scalar(v) or not math.isfinite(float(v)) or float(v) != visit.mjd:
+                raise ValueError(f"{table_label} row has mjd={v!r}, expected active visit mjd={visit.mjd}.")
+    if "filter" not in df.columns:
+        df["filter"] = pd.Series([visit.filter] * n, dtype=pd.StringDtype())
+    else:
+        for v in df["filter"].tolist():
+            if _is_missing_scalar(v) or str(v) != visit.filter:
+                raise ValueError(
+                    f"{table_label} row has filter={v!r}, expected active visit filter={visit.filter!r}."
+                )
+
+
 class SceneHistory:
     """Read-only per-scene archive of completed-visit detections and forced measurements.
 
@@ -731,8 +930,8 @@ class SceneHistory:
         if not self._det_chunks:
             return self._empty_history_detections()
         if self._det_cache is None:
-            self._det_cache = pd.concat(self._det_chunks, ignore_index=True)
-        return self._det_cache.copy(deep=True)
+            self._det_cache = _safe_concat_frames(self._det_chunks)
+        return _deep_copy_dataframe(self._det_cache)
 
     @property
     def forced(self) -> pd.DataFrame:
@@ -746,8 +945,8 @@ class SceneHistory:
         if not self._forced_chunks:
             return self._empty_history_forced()
         if self._forced_cache is None:
-            self._forced_cache = pd.concat(self._forced_chunks, ignore_index=True)
-        return self._forced_cache.copy(deep=True)
+            self._forced_cache = _safe_concat_frames(self._forced_chunks)
+        return _deep_copy_dataframe(self._forced_cache)
 
     def _append_visit(
         self,
@@ -783,16 +982,9 @@ class SceneHistory:
         """
         start_idx = self._det_count
         if detections is not None and len(detections) > 0:
-            det_copy = detections.reset_index(drop=True).copy(deep=True)
+            det_copy = _deep_copy_dataframe(detections.reset_index(drop=True))
             n_det = len(det_copy)
-            if "scene_id" not in det_copy.columns:
-                det_copy["scene_id"] = np.full(n_det, scene_id, dtype=np.int64)
-            if "obs_idx" not in det_copy.columns:
-                det_copy["obs_idx"] = np.full(n_det, visit.obs_idx, dtype=np.int64)
-            if "mjd" not in det_copy.columns:
-                det_copy["mjd"] = np.full(n_det, visit.mjd, dtype=np.float64)
-            if "filter" not in det_copy.columns:
-                det_copy["filter"] = pd.Series([visit.filter] * n_det, dtype=pd.StringDtype())
+            _validate_visit_metadata(det_copy, visit=visit, scene_id=scene_id, table_label="detections")
 
             if "obj_ra" not in det_copy.columns:
                 det_copy["obj_ra"] = np.full(n_det, np.nan, dtype=np.float64)
@@ -804,19 +996,19 @@ class SceneHistory:
                 obj_ra_map = dict(
                     zip(
                         obj_pos["local_object_id"].to_numpy(dtype=np.int64).tolist(),
-                        obj_pos["ra"].to_numpy(dtype=np.float64).tolist(),
+                        obj_pos["ra"].to_numpy(dtype=np.float64, na_value=np.nan).tolist(),
                         strict=True,
                     )
                 )
                 obj_dec_map = dict(
                     zip(
                         obj_pos["local_object_id"].to_numpy(dtype=np.int64).tolist(),
-                        obj_pos["dec"].to_numpy(dtype=np.float64).tolist(),
+                        obj_pos["dec"].to_numpy(dtype=np.float64, na_value=np.nan).tolist(),
                         strict=True,
                     )
                 )
-                obj_ra_vals = det_copy["obj_ra"].to_numpy(dtype=np.float64, copy=True)
-                obj_dec_vals = det_copy["obj_dec"].to_numpy(dtype=np.float64, copy=True)
+                obj_ra_vals = det_copy["obj_ra"].to_numpy(dtype=np.float64, na_value=np.nan, copy=True)
+                obj_dec_vals = det_copy["obj_dec"].to_numpy(dtype=np.float64, na_value=np.nan, copy=True)
                 for row_i, oid in enumerate(det_copy["local_object_id"].tolist()):
                     if pd.isna(oid):
                         continue
@@ -833,16 +1025,8 @@ class SceneHistory:
             self._det_cache = None
 
         if forced is not None and len(forced) > 0:
-            forced_copy = forced.reset_index(drop=True).copy(deep=True)
-            n_f = len(forced_copy)
-            if "scene_id" not in forced_copy.columns:
-                forced_copy["scene_id"] = np.full(n_f, scene_id, dtype=np.int64)
-            if "obs_idx" not in forced_copy.columns:
-                forced_copy["obs_idx"] = np.full(n_f, visit.obs_idx, dtype=np.int64)
-            if "mjd" not in forced_copy.columns:
-                forced_copy["mjd"] = np.full(n_f, visit.mjd, dtype=np.float64)
-            if "filter" not in forced_copy.columns:
-                forced_copy["filter"] = pd.Series([visit.filter] * n_f, dtype=pd.StringDtype())
+            forced_copy = _deep_copy_dataframe(forced.reset_index(drop=True))
+            _validate_visit_metadata(forced_copy, visit=visit, scene_id=scene_id, table_label="forced")
             self._forced_chunks.append(forced_copy)
             self._forced_cache = None
 
@@ -1112,7 +1296,9 @@ class GaussianPSFModel(PSFModel):
         float
             Gaussian PSF width ``sigma`` in arcseconds.
         """
-        idx_arr = np.array([obs_idx], dtype=np.int64)
+        if isinstance(obs_idx, bool | np.bool_) or not isinstance(obs_idx, int | np.integer):
+            raise TypeError(f"obs_idx must be an integer, got {type(obs_idx).__name__}.")
+        idx_arr = np.array([int(obs_idx)], dtype=np.int64)
         return float(compute_psf_sigma(self._obstable, idx_arr)[0])
 
     def fwhm(self, obs_idx: int) -> float:
@@ -1264,27 +1450,12 @@ class _PendingPayload:
     payload: Any
     registration_seq: int
     resolved_history_det_idx: int | None = None
+    registered_during_visit: bool = True
 
 
 def _cast_series_to_dtype(values: pd.Series, dtype: Any) -> pd.Series:
-    """Cast a pandas Series to a normalized nullable output dtype cleanly.
-
-    Parameters
-    ----------
-    values : pandas.Series
-        Input values (may contain ``None``, ``pd.NA``, or ``np.nan``).
-    dtype : Any
-        Normalized output dtype produced by :func:`normalize_output_dtype`.
-
-    Returns
-    -------
-    pandas.Series
-        Series cast to ``dtype`` with 0-based ``RangeIndex``.
-    """
-    reset = values.reset_index(drop=True)
-    if isinstance(dtype, pd.ArrowDtype):
-        return pd.Series(pa.array(reset.tolist(), type=dtype.pyarrow_dtype), dtype=dtype)
-    return reset.astype(dtype)
+    """Cast a pandas Series to a normalized nullable output dtype cleanly."""
+    return coerce_column_to_dtype(values, dtype)
 
 
 def _match_detection_rows(det_df: pd.DataFrame, column: str, value: Any) -> list[int]:
@@ -1587,7 +1758,7 @@ class Workspace:
         for pending in self._pending_detection_payloads:
             ref = pending.row_ref
             assert isinstance(ref, DetectionRowRef)
-            if ref.obs_idx != obs_idx:
+            if not pending.registered_during_visit or ref.obs_idx != obs_idx:
                 remaining.append(pending)
                 continue
             if det_reset is None or len(det_reset) == 0:
@@ -1712,7 +1883,7 @@ class Workspace:
                 )
 
         if isinstance(val, pd.DataFrame) and name not in frame.writes:
-            return val.copy(deep=True)
+            return _deep_copy_dataframe(val)
         return val
 
     def __setitem__(self, name: str, value: Any) -> None:
@@ -1772,12 +1943,14 @@ class Workspace:
         _validate_nonempty_name(stage_key, label="stage_key")
         if not isinstance(row_ref, DetectionRowRef | ObjectRowRef):
             raise TypeError(f"row_ref must be DetectionRowRef or ObjectRowRef, got {type(row_ref).__name__}.")
+        registered_in_visit = (self._visit is not None) or (getattr(frame.stage, "scope", None) == "visit")
         pending = _PendingPayload(
             stage_index=frame.stage_index,
             stage_key=stage_key,
             row_ref=row_ref,
             payload=payload,
             registration_seq=self._payload_seq,
+            registered_during_visit=registered_in_visit,
         )
         self._payload_seq += 1
         if isinstance(row_ref, DetectionRowRef):
@@ -1818,64 +1991,86 @@ class Workspace:
                 f"nested table {table_name!r}."
             )
 
+        declared_map = spec.subcolumns_dict()
+
         if isinstance(rows, pd.DataFrame):
-            df = rows.reset_index(drop=True).copy(deep=True)
-        elif isinstance(rows, Sequence) and not isinstance(rows, str | bytes):
             if len(rows) == 0:
                 return
+            df = _deep_copy_dataframe(rows.reset_index(drop=True))
+            if "local_object_id" not in df.columns:
+                raise WorkspaceAccessError(
+                    f"Rows passed to add_nested_rows({table_name!r}) must contain 'local_object_id'."
+                )
+            extra_cols = [c for c in df.columns if c != "local_object_id" and c not in declared_map]
+            if extra_cols:
+                raise WorkspaceAccessError(
+                    f"Undeclared subcolumns {extra_cols} passed to add_nested_rows({table_name!r})."
+                )
+            oid_series = df["local_object_id"]
+            if bool(oid_series.isna().any()):
+                raise WorkspaceAccessError(f"Null 'local_object_id' in add_nested_rows({table_name!r}).")
+            if pd.api.types.is_bool_dtype(oid_series.dtype) or not pd.api.types.is_integer_dtype(
+                oid_series.dtype
+            ):
+                parsed_oids: list[int] = []
+                for item in oid_series.tolist():
+                    if isinstance(item, bool | np.bool_) or not isinstance(item, int | np.integer):
+                        raise WorkspaceAccessError(
+                            f"Non-integer 'local_object_id' value {item!r} "
+                            f"in add_nested_rows({table_name!r})."
+                        )
+                    parsed_oids.append(int(item))
+                out_cols: dict[str, pd.Series] = {"local_object_id": pd.Series(parsed_oids, dtype=np.int64)}
+            else:
+                out_cols = {"local_object_id": pd.Series(oid_series.to_numpy(dtype=np.int64), dtype=np.int64)}
+
+            n_rows = len(df)
+            for sub_name, sub_dtype in spec.subcolumns:
+                if sub_name in df.columns:
+                    out_cols[sub_name] = coerce_column_to_dtype(df[sub_name], sub_dtype)
+                else:
+                    out_cols[sub_name] = coerce_column_to_dtype([None] * n_rows, sub_dtype)
+            self._nested_rows.setdefault(table_name, []).append(pd.DataFrame(out_cols))
+            return
+
+        if isinstance(rows, Sequence) and not isinstance(rows, str | bytes | bytearray):
+            if len(rows) == 0:
+                return
+            rows_list: list[Mapping[str, Any]] = []
             for idx, item in enumerate(rows):
                 if not isinstance(item, Mapping):
                     raise TypeError(
                         f"add_nested_rows row {idx} must be a mapping, got {type(item).__name__}."
                     )
-            df = pd.DataFrame(list(rows))
-        else:
-            raise TypeError(f"rows must be a DataFrame or sequence of mappings, got {type(rows).__name__}.")
-
-        if len(df) == 0:
-            return
-        if "local_object_id" not in df.columns:
-            raise WorkspaceAccessError(
-                f"Rows passed to add_nested_rows({table_name!r}) must contain 'local_object_id'."
-            )
-
-        declared_map = spec.subcolumns_dict()
-        extra_cols = [c for c in df.columns if c != "local_object_id" and c not in declared_map]
-        if extra_cols:
-            raise WorkspaceAccessError(
-                f"Undeclared subcolumns {extra_cols} passed to add_nested_rows({table_name!r})."
-            )
-
-        oid_series = df["local_object_id"]
-        if bool(oid_series.isna().any()):
-            raise WorkspaceAccessError(f"Null 'local_object_id' in add_nested_rows({table_name!r}).")
-        if pd.api.types.is_bool_dtype(oid_series.dtype) or not pd.api.types.is_integer_dtype(
-            oid_series.dtype
-        ):
-            oid_vals = oid_series.tolist()
-            parsed_oids: list[int] = []
-            for item in oid_vals:
-                if isinstance(item, bool | np.bool_) or not isinstance(item, int | np.integer):
+                if "local_object_id" not in item:
                     raise WorkspaceAccessError(
-                        f"Non-integer 'local_object_id' value {item!r} in add_nested_rows({table_name!r})."
+                        f"Rows passed to add_nested_rows({table_name!r}) must contain 'local_object_id'."
                     )
-                parsed_oids.append(int(item))
-            out_cols: dict[str, pd.Series] = {"local_object_id": pd.Series(parsed_oids, dtype=np.int64)}
-        else:
-            out_cols = {"local_object_id": pd.Series(oid_series.to_numpy(dtype=np.int64), dtype=np.int64)}
-
-        n_rows = len(df)
-        for sub_name, sub_dtype in spec.subcolumns:
-            if sub_name in df.columns:
-                out_cols[sub_name] = _cast_series_to_dtype(df[sub_name], sub_dtype)
-            else:
-                if isinstance(sub_dtype, np.dtype) and sub_dtype.kind == "f":
-                    out_cols[sub_name] = pd.Series(np.full(n_rows, np.nan, dtype=sub_dtype), dtype=sub_dtype)
-                elif isinstance(sub_dtype, pd.ArrowDtype):
-                    out_cols[sub_name] = pd.Series(
-                        pa.nulls(n_rows, type=sub_dtype.pyarrow_dtype), dtype=sub_dtype
+                extra_row_cols = [c for c in item if c != "local_object_id" and c not in declared_map]
+                if extra_row_cols:
+                    raise WorkspaceAccessError(
+                        f"Undeclared subcolumns {extra_row_cols} passed to add_nested_rows({table_name!r})."
                     )
-                else:
-                    out_cols[sub_name] = pd.Series([pd.NA] * n_rows, dtype=sub_dtype)
+                rows_list.append(item)
 
-        self._nested_rows.setdefault(table_name, []).append(pd.DataFrame(out_cols))
+            parsed_map_oids: list[int] = []
+            for item in rows_list:
+                raw_oid = item["local_object_id"]
+                if _is_missing_scalar(raw_oid):
+                    raise WorkspaceAccessError(f"Null 'local_object_id' in add_nested_rows({table_name!r}).")
+                if isinstance(raw_oid, bool | np.bool_) or not isinstance(raw_oid, int | np.integer):
+                    raise WorkspaceAccessError(
+                        f"Non-integer 'local_object_id' value {raw_oid!r} in add_nested_rows({table_name!r})."
+                    )
+                parsed_map_oids.append(int(raw_oid))
+
+            map_out_cols: dict[str, pd.Series] = {
+                "local_object_id": pd.Series(parsed_map_oids, dtype=np.int64)
+            }
+            for sub_name, sub_dtype in spec.subcolumns:
+                raw_vals = [copy.deepcopy(r.get(sub_name, None)) for r in rows_list]
+                map_out_cols[sub_name] = coerce_column_to_dtype(raw_vals, sub_dtype)
+            self._nested_rows.setdefault(table_name, []).append(pd.DataFrame(map_out_cols))
+            return
+
+        raise TypeError(f"rows must be a DataFrame or sequence of mappings, got {type(rows).__name__}.")

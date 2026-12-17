@@ -21,7 +21,9 @@ from .workspace import (
     DetectionRowRef,
     ObjectRowRef,
     ResolvedPayload,
+    _is_missing_scalar,
     _PendingPayload,
+    coerce_column_to_dtype,
 )
 
 __all__ = [
@@ -281,29 +283,7 @@ def in_rotated_stamp(
 
 def _make_typed_series(values: Sequence[Any], dtype: Any, *, index: pd.Index | None = None) -> pd.Series:
     """Build a pandas Series of exact normalized output ``dtype`` (including Arrow list types)."""
-    n = len(values)
-    if isinstance(dtype, pd.ArrowDtype):
-        pa_type = dtype.pyarrow_dtype
-        if n == 0:
-            arr = pa.array([], type=pa_type)
-        else:
-            py_vals = [None if _is_missing_scalar(v) else _normalize_arrow_cell(v) for v in values]
-            arr = pa.array(py_vals, type=pa_type)
-        return pd.Series(arr, dtype=dtype, index=index)
-    if isinstance(dtype, np.dtype) or (isinstance(dtype, type) and issubclass(dtype, np.generic)):
-        np_dtype = np.dtype(dtype)
-        if np_dtype.kind == "f":
-            if n == 0:
-                return pd.Series(np.empty(0, dtype=np_dtype), dtype=np_dtype, index=index)
-            arr_f = np.array([np.nan if _is_missing_scalar(v) else float(v) for v in values], dtype=np_dtype)
-            return pd.Series(arr_f, dtype=np_dtype, index=index)
-        if n == 0:
-            return pd.Series(np.empty(0, dtype=np_dtype), dtype=np_dtype, index=index)
-        return pd.Series(values, dtype=np_dtype, index=index)
-    if n == 0:
-        return pd.Series([], dtype=dtype, index=index)
-    cleaned = [pd.NA if _is_missing_scalar(v) else v for v in values]
-    return pd.Series(cleaned, dtype=dtype, index=index)
+    return coerce_column_to_dtype(values, dtype, index=index)
 
 
 def _pack_nested_series(
@@ -347,22 +327,36 @@ def _pack_nested_series(
     return NestedSeries(struct_arr, dtype=NestedDtype(struct_arr.type), index=index, name=name)
 
 
-def _is_missing_scalar(val: Any) -> bool:
-    """Return True if ``val`` is a scalar missing sentinel (``None``, ``pd.NA``, or ``NaN``)."""
-    if val is None or val is pd.NA:
-        return True
-    if isinstance(val, float | np.floating):
-        return math.isnan(float(val))
-    return False
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 
-def _normalize_arrow_cell(val: Any) -> Any:
-    """Convert NumPy arrays or PyArrow scalars cleanly for ``pa.array`` construction."""
-    if isinstance(val, pa.Scalar):
-        return val.as_py()
-    if isinstance(val, np.ndarray):
-        return val.tolist()
-    return val
+def _require_strict_int64(val: Any, *, label: str) -> int:
+    """Validate that ``val`` is a non-null, non-boolean signed ``int64`` integer."""
+    if _is_missing_scalar(val):
+        raise ValueError(f"{label} cannot be null/missing.")
+    if isinstance(val, bool | np.bool_) or not isinstance(val, int | np.integer):
+        raise ValueError(f"{label} must be an integer, got {val!r} ({type(val).__name__}).")
+    ival = int(val)
+    if ival < _INT64_MIN or ival > _INT64_MAX:
+        raise ValueError(f"{label} value {ival} exceeds signed int64 bounds.")
+    return ival
+
+
+def _extract_strict_int_array(series: pd.Series, *, label: str) -> NDArray[np.int64]:
+    """Validate that every entry in ``series`` is a non-null, non-boolean signed ``int64`` integer."""
+    if len(series) == 0:
+        return np.empty(0, dtype=np.int64)
+    if pd.api.types.is_bool_dtype(series.dtype):
+        raise ValueError(f"{label} must contain integers, got boolean dtype.")
+    if pd.api.types.is_integer_dtype(series.dtype):
+        if bool(series.isna().any()):
+            raise ValueError(f"{label} contains null/missing integer values.")
+        if pd.api.types.is_unsigned_integer_dtype(series.dtype):
+            raw_vals = series.tolist()
+            return np.array([_require_strict_int64(v, label=label) for v in raw_vals], dtype=np.int64)
+        return series.to_numpy(dtype=np.int64)
+    return np.array([_require_strict_int64(v, label=label) for v in series.tolist()], dtype=np.int64)
 
 
 def _scalar_float_or_nan(row_map: dict[str, Any], key: str) -> float:
@@ -411,10 +405,12 @@ def _apply_detection_links(
 
     if objects is None or len(objects) == 0 or "local_object_id" not in objects.columns:
         raise ValueError("detection_links references local_object_id values but 'objects' is empty.")
-    valid_oids = set(objects["local_object_id"].to_numpy(dtype=np.int64).tolist())
+    valid_oids = set(
+        _extract_strict_int_array(objects["local_object_id"], label="objects.local_object_id").tolist()
+    )
 
-    det_indices = links["history_det_idx"].to_numpy(dtype=np.int64)
-    link_oids = links["local_object_id"].to_numpy(dtype=np.int64)
+    det_indices = _extract_strict_int_array(links["history_det_idx"], label="detection_links.history_det_idx")
+    link_oids = _extract_strict_int_array(links["local_object_id"], label="detection_links.local_object_id")
     n_det = len(det_df)
     if det_indices.size > 0 and (int(np.min(det_indices)) < 0 or int(np.max(det_indices)) >= n_det):
         raise ValueError(f"detection_links.history_det_idx out of bounds for {n_det} archived detections.")
@@ -434,6 +430,8 @@ def _apply_detection_links(
 
 def _build_lightcurve_rows_for_object(
     *,
+    scene_id: int,
+    local_object_id: int | None,
     det_rows: list[tuple[int, dict[str, Any]]],
     forced_rows: list[dict[str, Any]],
     obj_ra_default: float,
@@ -443,16 +441,22 @@ def _build_lightcurve_rows_for_object(
     """Merge detections and forced measurements by ``obs_idx`` into sorted ``lightcurve`` rows."""
     det_by_obs: dict[int, dict[str, Any]] = {}
     for _, row in det_rows:
-        oidx = int(row["obs_idx"])
+        oidx = _require_strict_int64(row["obs_idx"], label="detections.obs_idx")
         if oidx in det_by_obs:
-            raise ValueError(f"Duplicate (local_object_id, obs_idx) detection row found for obs_idx={oidx}.")
+            raise ValueError(
+                f"Duplicate (local_object_id, obs_idx) detection row in scene_id={scene_id} "
+                f"for local_object_id={local_object_id}, obs_idx={oidx}."
+            )
         det_by_obs[oidx] = row
 
     forced_by_obs: dict[int, dict[str, Any]] = {}
     for row in forced_rows:
-        oidx = int(row["obs_idx"])
+        oidx = _require_strict_int64(row["obs_idx"], label="forced.obs_idx")
         if oidx in forced_by_obs:
-            raise ValueError(f"Duplicate (local_object_id, obs_idx) forced row found for obs_idx={oidx}.")
+            raise ValueError(
+                f"Duplicate (local_object_id, obs_idx) forced row in scene_id={scene_id} "
+                f"for local_object_id={local_object_id}, obs_idx={oidx}."
+            )
         forced_by_obs[oidx] = row
 
     all_obs_ids = set(det_by_obs.keys()) | set(forced_by_obs.keys())
@@ -470,20 +474,18 @@ def _build_lightcurve_rows_for_object(
         mjd_val = float(src_meta["mjd"])
         filt_val = str(src_meta["filter"])
 
-        # obj_ra/obj_dec priority: finite forced obj_ra/dec -> finite det obj_ra/dec -> object default
+        # obj_ra/obj_dec priority (atomic coordinate pair): forced -> detection -> object default
         f_obj_ra = _scalar_float_or_nan(f_row, "obj_ra") if f_row is not None else float("nan")
         f_obj_dec = _scalar_float_or_nan(f_row, "obj_dec") if f_row is not None else float("nan")
         d_obj_ra = _scalar_float_or_nan(d_row, "obj_ra") if d_row is not None else float("nan")
         d_obj_dec = _scalar_float_or_nan(d_row, "obj_dec") if d_row is not None else float("nan")
 
-        obj_ra = (
-            f_obj_ra if math.isfinite(f_obj_ra) else (d_obj_ra if math.isfinite(d_obj_ra) else obj_ra_default)
-        )
-        obj_dec = (
-            f_obj_dec
-            if math.isfinite(f_obj_dec)
-            else (d_obj_dec if math.isfinite(d_obj_dec) else obj_dec_default)
-        )
+        if math.isfinite(f_obj_ra) and math.isfinite(f_obj_dec):
+            obj_ra, obj_dec = f_obj_ra, f_obj_dec
+        elif math.isfinite(d_obj_ra) and math.isfinite(d_obj_dec):
+            obj_ra, obj_dec = d_obj_ra, d_obj_dec
+        else:
+            obj_ra, obj_dec = obj_ra_default, obj_dec_default
 
         out_row: dict[str, Any] = {
             "mjd": mjd_val,
@@ -514,25 +516,15 @@ def _build_lightcurve_rows_for_object(
     return merged_rows, detected_by_obs
 
 
-def _compute_truth_rows_for_object(
-    *,
-    lc_rows: list[dict[str, Any]],
-    scene_res: SceneExecutionResult,
-    visit_meta_cache: dict[int, tuple[float, float, float, float]],
-    obstable: ObsTable,
-    stamp_size: int,
-) -> list[dict[str, Any]]:
-    """Compute sorted ``truth`` rows for an object using unified rotated-stamp geometry."""
-    comp_df = scene_res.components.components
-    obs_df = scene_res.components.observations
-    if len(comp_df) == 0 or len(obs_df) == 0 or not lc_rows:
-        return []
-
-    # Group positive-flux observations by obs_idx once per call (small per-scene table)
+def _group_positive_obs_by_visit(
+    obs_df: pd.DataFrame,
+) -> dict[int, tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]]:
+    """Group positive-flux scene observations once per scene by ``obs_idx``."""
+    if len(obs_df) == 0:
+        return {}
     pos_obs = obs_df.loc[obs_df["flux_perfect"] > 0.0]
     if len(pos_obs) == 0:
-        return []
-
+        return {}
     obs_by_visit: dict[int, tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]] = {}
     for oidx_val, grp in pos_obs.groupby("obs_idx", sort=False):
         obs_by_visit[int(oidx_val)] = (
@@ -540,6 +532,21 @@ def _compute_truth_rows_for_object(
             grp["ra"].to_numpy(dtype=np.float64),
             grp["dec"].to_numpy(dtype=np.float64),
         )
+    return obs_by_visit
+
+
+def _compute_truth_rows_for_object(
+    *,
+    lc_rows: list[dict[str, Any]],
+    comp_df: pd.DataFrame,
+    obs_by_visit: Mapping[int, tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]],
+    visit_meta_cache: dict[int, tuple[float, float, float, float]],
+    obstable: ObsTable,
+    stamp_size: int,
+) -> list[dict[str, Any]]:
+    """Compute sorted ``truth`` rows for an object using unified rotated-stamp geometry."""
+    if len(comp_df) == 0 or not obs_by_visit or not lc_rows:
+        return []
 
     matched_truth_ids: set[int] = set()
     has_rot = "rotation" in obstable
@@ -549,14 +556,12 @@ def _compute_truth_rows_for_object(
         visit_entry = obs_by_visit.get(oidx)
         if visit_entry is None:
             continue
-        c_ra = (
-            float(row["ra"]) if row["detected"] and math.isfinite(float(row["ra"])) else float(row["obj_ra"])
-        )
-        c_dec = (
-            float(row["dec"])
-            if row["detected"] and math.isfinite(float(row["dec"]))
-            else float(row["obj_dec"])
-        )
+        det_ra = float(row["ra"])
+        det_dec = float(row["dec"])
+        if row["detected"] and math.isfinite(det_ra) and math.isfinite(det_dec):
+            c_ra, c_dec = det_ra, det_dec
+        else:
+            c_ra, c_dec = float(row["obj_ra"]), float(row["obj_dec"])
         if not (math.isfinite(c_ra) and math.isfinite(c_dec)):
             continue
 
@@ -623,8 +628,12 @@ def _extract_sort_key(
         first = det_rows[0]  # lc_rows is already sorted by (mjd, obs_idx)
         f_mjd = float(first["mjd"])
         f_obs = int(first["obs_idx"])
-        f_ra = float(first["ra"]) if math.isfinite(float(first["ra"])) else float(first["obj_ra"])
-        f_dec = float(first["dec"]) if math.isfinite(float(first["dec"])) else float(first["obj_dec"])
+        det_ra = float(first["ra"])
+        det_dec = float(first["dec"])
+        if math.isfinite(det_ra) and math.isfinite(det_dec):
+            f_ra, f_dec = det_ra, det_dec
+        else:
+            f_ra, f_dec = float(first["obj_ra"]), float(first["obj_dec"])
     elif lc_rows:
         first = lc_rows[0]
         f_mjd = float(first["mjd"])
@@ -679,6 +688,10 @@ def assemble_region_output(
         Canonical output ``NestedFrame`` sorted by ascending ``object_id``, containing
         top-level object columns, nested ``lightcurve``, nested ``truth``, and any
         stage-declared nested tables (preserving exact schema even when 0 objects exist).
+        Physical units: ``ra``/``dec``/``obj_ra``/``obj_dec`` in degrees [deg],
+        ``ra_err``/``dec_err`` in on-sky arcseconds [arcsec],
+        ``mjd``/``first_mjd``/``last_mjd`` in MJD [days], fluxes in nanojanskys [nJy],
+        and second moments ``ixx``/``iyy``/``ixy``/``*_psf`` in arcsec^2.
     payloads_by_stage : list of list of ResolvedPayload
         Surviving deferred payloads bucketed by ``stage_index`` in ``0..n_stages-1``,
         sorted deterministically by ``(object_id, obs_idx, registration_seq)``.
@@ -722,6 +735,7 @@ def assemble_region_output(
     for scene_res in scene_results:
         comp_df = scene_res.components.components
         scene_min_tid = int(comp_df["truth_id"].min()) if len(comp_df) > 0 else -1
+        scene_obs_by_visit = _group_positive_obs_by_visit(scene_res.components.observations)
 
         hist_det = _apply_detection_links(
             scene_res.history.detections,
@@ -740,7 +754,8 @@ def assemble_region_output(
                 if _is_missing_scalar(raw_oid):
                     unassociated_dets.append((h_idx, rec))
                 else:
-                    det_by_oid.setdefault(int(raw_oid), []).append((h_idx, rec))
+                    det_oid = _require_strict_int64(raw_oid, label="detections.local_object_id")
+                    det_by_oid.setdefault(det_oid, []).append((h_idx, rec))
 
         forced_by_oid: dict[int, list[dict[str, Any]]] = {}
         if len(hist_forced) > 0:
@@ -748,7 +763,8 @@ def assemble_region_output(
                 raw_oid = rec.get("local_object_id")
                 if _is_missing_scalar(raw_oid):
                     raise ValueError("Forced measurement row is missing 'local_object_id'.")
-                forced_by_oid.setdefault(int(raw_oid), []).append(rec)
+                forced_oid = _require_strict_int64(raw_oid, label="forced.local_object_id")
+                forced_by_oid.setdefault(forced_oid, []).append(rec)
 
         # Group stage-added nested rows by (table_name, local_object_id).
         nested_by_table_oid: dict[str, dict[int, list[dict[str, Any]]]] = {}
@@ -760,7 +776,9 @@ def assemble_region_output(
             tbl_map: dict[int, list[dict[str, Any]]] = {}
             sub_names = [sn for sn, _ in (tbl_spec.subcolumns or ())]
             for rec in combined_tbl.to_dict(orient="records"):
-                oid_int = int(rec["local_object_id"])
+                oid_int = _require_strict_int64(
+                    rec["local_object_id"], label=f"{tbl_spec.name}.local_object_id"
+                )
                 tbl_map.setdefault(oid_int, []).append({sn: rec.get(sn) for sn in sub_names})
             nested_by_table_oid[tbl_spec.name] = tbl_map
 
@@ -769,7 +787,7 @@ def assemble_region_output(
         if scene_res.objects is not None and len(scene_res.objects) > 0:
             obj_df = scene_res.objects.reset_index(drop=True)
             for rec in obj_df.to_dict(orient="records"):
-                oid = int(rec["local_object_id"])
+                oid = _require_strict_int64(rec["local_object_id"], label="objects.local_object_id")
                 if oid in known_oids:
                     raise ValueError(
                         f"Duplicate local_object_id={oid} in scene {scene_res.scene_id} objects."
@@ -781,6 +799,8 @@ def assemble_region_output(
                 obj_ra = _scalar_float_or_nan(rec, "ra")
                 obj_dec = _scalar_float_or_nan(rec, "dec")
                 lc_rows, detected_by_obs = _build_lightcurve_rows_for_object(
+                    scene_id=scene_res.scene_id,
+                    local_object_id=oid,
                     det_rows=d_list,
                     forced_rows=f_list,
                     obj_ra_default=obj_ra,
@@ -791,7 +811,11 @@ def assemble_region_output(
                 # Fill missing n_detections / first_mjd / last_mjd when ObjectUpdateStage was omitted.
                 det_mjds = [float(r["mjd"]) for r in lc_rows if r["detected"]]
                 raw_ndet = rec.get("n_detections")
-                n_det = len(det_mjds) if _is_missing_scalar(raw_ndet) else int(raw_ndet)
+                n_det = (
+                    len(det_mjds)
+                    if _is_missing_scalar(raw_ndet)
+                    else _require_strict_int64(raw_ndet, label="objects.n_detections")
+                )
                 raw_fmjd = _scalar_float_or_nan(rec, "first_mjd")
                 raw_lmjd = _scalar_float_or_nan(rec, "last_mjd")
                 first_mjd = (
@@ -815,7 +839,8 @@ def assemble_region_output(
 
                 truth_rows = _compute_truth_rows_for_object(
                     lc_rows=lc_rows,
-                    scene_res=scene_res,
+                    comp_df=comp_df,
+                    obs_by_visit=scene_obs_by_visit,
                     visit_meta_cache=visit_meta_cache,
                     obstable=obstable,
                     stamp_size=stamp_size,
@@ -866,6 +891,8 @@ def assemble_region_output(
             det_dec = _scalar_float_or_nan(rec, "dec")
             mjd_val = float(rec["mjd"])
             lc_rows, detected_by_obs = _build_lightcurve_rows_for_object(
+                scene_id=scene_res.scene_id,
+                local_object_id=None,
                 det_rows=[(h_idx, rec)],
                 forced_rows=[],
                 obj_ra_default=det_ra,
@@ -886,7 +913,8 @@ def assemble_region_output(
 
             truth_rows = _compute_truth_rows_for_object(
                 lc_rows=lc_rows,
-                scene_res=scene_res,
+                comp_df=comp_df,
+                obs_by_visit=scene_obs_by_visit,
                 visit_meta_cache=visit_meta_cache,
                 obstable=obstable,
                 stamp_size=stamp_size,

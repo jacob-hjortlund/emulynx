@@ -1,5 +1,6 @@
 import importlib
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
@@ -78,8 +79,13 @@ def test_top_level_exports() -> None:
 
 def test_no_optional_extras_imported() -> None:
     """Core emulynx import does not pull in optional flow, image, or HATS dependencies."""
-    for optional_pkg in ("hats", "pzflow", "torch", "astrophot", "caustics"):
-        assert optional_pkg not in sys.modules
+    code = (
+        "import sys, emulynx; "
+        "bad = [p for p in ('hats', 'pzflow', 'torch', 'astrophot', 'caustics') if p in sys.modules]; "
+        "assert not bad, f'Unexpected optional imports: {bad}'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_asv_benchmarks_smoke() -> None:

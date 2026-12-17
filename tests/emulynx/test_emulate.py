@@ -689,3 +689,140 @@ def test_emulate_products_all_base_stages_blended_scene_drp_reproducibility_and_
     )
     assert len(out_empty["empty_survey"]) == 0
     assert list(out_empty["empty_survey"].columns) == list(cat.columns)
+
+
+def test_review_regressions_drp_scene_payload_zero_flux_and_non_contiguous_vet(
+    make_nested_frame: Callable[..., NestedFrame],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover 3-block scene DetectionRowRef survival, non-zero vet index, zero-flux truth, and equality."""
+    monkeypatch.setattr(emulate_mod, "_DEFAULT_EMULATOR_FACTORIES", {})
+    survey = _make_survey("lsst", n_visits=2, rotation=[0.0, 30.0])
+
+    nf = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 180.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 0},
+                    {"mjd": 60001.0, "filter": "g", "flux_perfect": 0.0, "survey_idx": 0, "obs_idx": 1},
+                ],
+            },
+            {
+                "id": 1,
+                "ra": 180.0005,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 80.0, "survey_idx": 0, "obs_idx": 0},
+                    {"mjd": 60001.0, "filter": "g", "flux_perfect": 0.0, "survey_idx": 0, "obs_idx": 1},
+                ],
+            },
+        ],
+        params={"sn.amp": [1.0, 2.0]},
+    )
+
+    # 1. Non-contiguous index [1] kept by vetting + 3-block DRP scene-stage DetectionRowRef surviving Block 3!
+    class _VetKeepSecond(BaseVettingStage):
+        reads = ("detections",)
+        writes = ("detections",)
+
+        def run(self, work: Workspace) -> None:
+            det = work["detections"]
+            if det is None or len(det) == 0:
+                return
+            # Keep row 1 only -> non-zero DataFrame index [1] (Review Focus #4 end-to-end)
+            kept = det.iloc[1:].copy()
+            work["detections"] = kept if len(kept) > 0 else None
+
+    scene_payload_log: list[ResolvedPayload] = []
+
+    class _DRPAssociateWithPayload(_DRPSceneAssociate):
+        def run(self, work: Workspace) -> None:
+            super().run(work)
+            hist_det = work["history"].detections
+            if len(hist_det) > 0:
+                tag = str(hist_det["det_tag"].iloc[0])
+                oidx = int(hist_det["obs_idx"].iloc[0])
+                work.defer_payload("scene_det", DetectionRowRef(oidx, "det_tag", tag), f"scene_{tag}")
+
+        def finalize_region(
+            self,
+            payloads: Sequence[ResolvedPayload],
+            *,
+            stage_dir: Path | None,
+            region: tuple[int, int],
+        ) -> None:
+            scene_payload_log.extend(payloads)
+
+    det_payload_log: list[tuple[str, list[ResolvedPayload]]] = []
+    drp_emu = PipelineEmulator(
+        [
+            _SingleSceneStage(),
+            _StubDetect(record_finalize=det_payload_log),
+            _VetKeepSecond(),
+            _DRPAssociateWithPayload(),
+            _StubForcedSelect(),
+            _StubForced(),
+        ],
+        stamp_size=51,
+    )
+    out_drp1 = emulate_products({"SNIa": nf}, survey, emulators={"lsst": drp_emu}, rng=42, progress_bar=False)
+    # Row 1 (truth_id=1) survived vetting -> both Block 1 and Block 2 DetectionRowRefs survive Block 3!
+    assert [p.payload for p in det_payload_log[0][1]] == ["payload_v0_t1"]
+    assert [p.payload for p in scene_payload_log] == ["scene_v0_t1"]
+    assert scene_payload_log[0].object_id == encode_object_id(0, 0, 0)
+
+    # Full-frame reproducibility check (outer + nested lightcurve & truth)
+    out_drp2 = emulate_products({"SNIa": nf}, survey, emulators={"lsst": drp_emu}, rng=42, progress_bar=False)
+    pd.testing.assert_frame_equal(
+        out_drp1["lsst"].drop(columns=["lightcurve", "truth"]),
+        out_drp2["lsst"].drop(columns=["lightcurve", "truth"]),
+    )
+    pd.testing.assert_frame_equal(
+        out_drp1["lsst"]["lightcurve"].iloc[0], out_drp2["lsst"]["lightcurve"].iloc[0]
+    )
+    pd.testing.assert_frame_equal(out_drp1["lsst"]["truth"].iloc[0], out_drp2["lsst"]["truth"].iloc[0])
+
+    # 2. All-zero-flux scene with a false-positive detection -> valid 0-row typed truth table (Focus #5)
+    class _FalsePositiveDetect(DetectionStage):
+        reads = ("components",)
+        writes = ("detections",)
+
+        def run(self, work: Workspace) -> None:
+            assert work.visit is not None
+            if work.visit.obs_idx != 0:
+                work["detections"] = None
+                return
+            work["detections"] = pd.DataFrame(
+                {
+                    "scene_id": [work.scene.scene_id],
+                    "obs_idx": [0],
+                    "ra": [180.0],
+                    "dec": [0.0],
+                    "snr": [6.5],
+                }
+            )
+
+    nf_zero = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 180.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 0.0, "survey_idx": 0, "obs_idx": 0},
+                    {"mjd": 60001.0, "filter": "g", "flux_perfect": 0.0, "survey_idx": 0, "obs_idx": 1},
+                ],
+            }
+        ]
+    )
+    fp_emu = PipelineEmulator([SceneStage(), _FalsePositiveDetect()], stamp_size=51)
+    out_fp = emulate_products(
+        {"SNIa": nf_zero}, survey, emulators={"lsst": fp_emu}, rng=7, progress_bar=False
+    )
+    assert len(out_fp["lsst"]) == 1
+    truth_fp = out_fp["lsst"]["truth"].iloc[0]
+    assert len(truth_fp) == 0
+    assert tuple(truth_fp.columns) == TRUTH_CORE_COLUMNS

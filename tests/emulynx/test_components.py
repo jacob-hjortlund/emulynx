@@ -1363,10 +1363,28 @@ def test_default_class_label_and_simulation_rounds(make_nested_frame: Callable[.
     with pytest.raises(ValueError, match="non-empty"):
         SimulationRounds([])
 
-    for bad in (r0, ClassRound((r0,)), "round0.parquet", b"bytes", 123, [[r0, r1_p0]], [123]):
+    for bad in (
+        r0,
+        ClassRound((r0,)),
+        "round0.parquet",
+        b"bytes",
+        bytearray(b"bytes"),
+        123,
+        [[r0, r1_p0]],
+        [123],
+    ):
         with pytest.raises(TypeError):
             SimulationRounds(bad)  # type: ignore[arg-type]
 
-    for path_input in ([Path("part0.parquet")], ["part0.parquet"], [[Path("part0.parquet")]]):
+    class _CustomPath:
+        def __fspath__(self) -> str:
+            return "custom.parquet"
+
+    for path_input in (
+        [Path("part0.parquet")],
+        [_CustomPath()],
+        ["part0.parquet"],
+        [[Path("part0.parquet")]],
+    ):
         with pytest.raises(NotImplementedError, match="Parquet"):
             SimulationRounds(path_input)  # type: ignore[arg-type]

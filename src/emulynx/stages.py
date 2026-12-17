@@ -606,9 +606,26 @@ class ObjectUpdateStage(Stage):
         oid_to_row = {
             int(oid): pos for pos, oid in enumerate(obj_df["local_object_id"].to_numpy(dtype=np.int64))
         }
-        n_det_arr = obj_df["n_detections"].to_numpy(dtype=np.int64, copy=True)
-        first_arr = obj_df["first_mjd"].to_numpy(dtype=np.float64, copy=True)
-        last_arr = obj_df["last_mjd"].to_numpy(dtype=np.float64, copy=True)
+        n_obj = len(obj_df)
+        for coord_col in ("ra", "dec", "ra_err", "dec_err"):
+            if coord_col not in obj_df.columns:
+                obj_df[coord_col] = np.full(n_obj, np.nan, dtype=np.float64)
+
+        n_det_arr = (
+            obj_df["n_detections"].to_numpy(dtype=np.int64, na_value=0, copy=True)
+            if "n_detections" in obj_df.columns
+            else np.zeros(n_obj, dtype=np.int64)
+        )
+        first_arr = (
+            obj_df["first_mjd"].to_numpy(dtype=np.float64, na_value=np.nan, copy=True)
+            if "first_mjd" in obj_df.columns
+            else np.full(n_obj, np.nan, dtype=np.float64)
+        )
+        last_arr = (
+            obj_df["last_mjd"].to_numpy(dtype=np.float64, na_value=np.nan, copy=True)
+            if "last_mjd" in obj_df.columns
+            else np.full(n_obj, np.nan, dtype=np.float64)
+        )
 
         for oid, mjds in oid_mjds.items():
             row_pos = oid_to_row.get(oid)

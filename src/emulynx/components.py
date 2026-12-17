@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -128,9 +128,9 @@ class SimulationRounds:
     rounds: tuple[pd.DataFrame | ClassRound, ...]
 
     def __init__(self, rounds: Sequence[pd.DataFrame | ClassRound]) -> None:
-        if isinstance(rounds, pd.DataFrame | ClassRound | str | bytes | Path) or not isinstance(
-            rounds, Sequence
-        ):
+        if isinstance(
+            rounds, pd.DataFrame | ClassRound | str | bytes | bytearray | os.PathLike
+        ) or not isinstance(rounds, Sequence):
             raise TypeError(
                 "SimulationRounds.rounds must be a non-empty sequence of DataFrame or ClassRound entries."
             )
@@ -143,14 +143,14 @@ class SimulationRounds:
             if isinstance(entry, pd.DataFrame | ClassRound):
                 validated.append(entry)
                 continue
-            if isinstance(entry, Path | str):
+            if isinstance(entry, os.PathLike | str):
                 raise NotImplementedError(
                     "Parquet path inputs in SimulationRounds are not yet supported; "
                     "pass in-memory DataFrames or ClassRound instances."
                 )
-            if isinstance(entry, Sequence) and not isinstance(entry, bytes):
+            if isinstance(entry, Sequence) and not isinstance(entry, bytes | bytearray):
                 entry_items = tuple(entry)
-                if len(entry_items) > 0 and all(isinstance(item, Path | str) for item in entry_items):
+                if len(entry_items) > 0 and all(isinstance(item, os.PathLike | str) for item in entry_items):
                     raise NotImplementedError(
                         "Parquet path inputs in SimulationRounds are not yet supported; "
                         "pass in-memory DataFrames or ClassRound instances."

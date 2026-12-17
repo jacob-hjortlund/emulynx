@@ -311,3 +311,53 @@ def test_association_stage_and_object_update_stage_non_contiguous_indices(
     _run_stage_in_workspace(work, assoc, 1)
     assert list(work._get_internal("detections")["local_object_id"]) == [2]
     assert list(work._get_internal("objects")["local_object_id"]) == [0, 1, 2]
+
+
+def test_object_update_stage_handles_minimal_and_nullable_objects(
+    simple_survey_info: SurveyInfo,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """ObjectUpdateStage initializes missing summary columns and handles nullable Int64 counts."""
+    work = _make_stage_workspace(simple_survey_info, make_nested_frame)
+    updater = ObjectUpdateStage()
+    v0 = VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None)
+    work._set_visit(v0)
+
+    # Custom AssociationStage providing ONLY scene_id, local_object_id, ra, dec (omits summary cols)
+    work._products["objects"] = pd.DataFrame(
+        {"scene_id": [0, 0], "local_object_id": [0, 1], "ra": [180.0, 180.01], "dec": [0.0, 0.0]},
+        index=[4, 9],
+    )
+    work._products["detections"] = pd.DataFrame(
+        {
+            "scene_id": [0],
+            "obs_idx": [0],
+            "ra": [180.0],
+            "dec": [0.0],
+            "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+        },
+        index=[7],
+    )
+    _run_stage_in_workspace(work, updater, 2)
+    out_objs = work._get_internal("objects")
+    assert list(out_objs["n_detections"]) == [1, 0]
+    assert float(out_objs["first_mjd"].iloc[0]) == pytest.approx(60000.0)
+    assert float(out_objs["last_mjd"].iloc[0]) == pytest.approx(60000.0)
+    assert np.isnan(out_objs["first_mjd"].iloc[1])
+    assert "ra_err" in out_objs.columns and "dec_err" in out_objs.columns
+
+    # Nullable Int64 n_detections with pd.NA also updates cleanly
+    work._products["objects"] = pd.DataFrame(
+        {
+            "scene_id": [0, 0],
+            "local_object_id": [0, 1],
+            "ra": [180.0, 180.01],
+            "dec": [0.0, 0.0],
+            "n_detections": pd.array([pd.NA, pd.NA], dtype=pd.Int64Dtype()),
+            "first_mjd": pd.array([pd.NA, pd.NA], dtype=pd.Float64Dtype()),
+            "last_mjd": pd.array([pd.NA, pd.NA], dtype=pd.Float64Dtype()),
+        }
+    )
+    _run_stage_in_workspace(work, updater, 2)
+    out_nullable = work._get_internal("objects")
+    assert list(out_nullable["n_detections"]) == [1, 0]

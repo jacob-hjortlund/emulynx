@@ -635,3 +635,173 @@ def test_unassociated_promotion_detection_links_ranking_and_edge_cases(
     assert list(f1["first_mjd"]) == [60001.0, 60005.0]
     assert list(f2["first_mjd"]) == [60001.0, 60005.0]
     assert list(f1["ra"]) == list(f2["ra"]) == [181.0, 180.0]
+
+
+def test_review_regressions_half_nan_forced_dups_strict_links_and_64bit_ints(
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Cover atomic (ra, dec) fallback, forced duplicate rejection, strict link ints, and 64-bit ints."""
+    obstable = _local_obstable()
+    nf = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 180.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 0},
+                    {"mjd": 60001.0, "filter": "g", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 1},
+                ],
+            }
+        ]
+    )
+    ct = build_component_table({"SNIa": nf}, survey_idx=0)
+    v0 = VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None)
+    v1 = VisitContext(1, 60001.0, "g", 0.2, 0.0, 0.4, None)
+    objs = pd.DataFrame(
+        {
+            "scene_id": [3],
+            "local_object_id": [7],
+            "ra": [180.0],
+            "dec": [0.0],
+            "ra_err": [0.01],
+            "dec_err": [0.01],
+            "n_detections": [1],
+            "first_mjd": [60000.0],
+            "last_mjd": [60000.0],
+        }
+    )
+
+    # 1. Half-NaN detection coordinates (180.1, NaN) and (NaN, 0.1) fall back atomically to (180.0, 0.0)
+    for bad_ra, bad_dec in ((180.1, np.nan), (np.nan, 0.1)):
+        hist_half = SceneHistory()
+        hist_half._append_visit(
+            v0,
+            pd.DataFrame(
+                {
+                    "scene_id": [3],
+                    "obs_idx": [0],
+                    "ra": [bad_ra],
+                    "dec": [bad_dec],
+                    "local_object_id": pd.array([7], dtype=pd.Int64Dtype()),
+                }
+            ),
+            None,
+            objs,
+            scene_id=3,
+        )
+        f_half, _ = assemble_region_output(
+            [SceneExecutionResult(3, ct, objs, None, hist_half, {}, [])],
+            declared_columns=(),
+            obstable=obstable,
+            stamp_size=51,
+            region=(0, 0),
+            n_stages=1,
+        )
+        assert list(f_half["truth"].iloc[0]["truth_id"]) == [0]
+
+    # 2. Duplicate (local_object_id, obs_idx) in forced rows names scene_id & local_object_id
+    hist_fdup = SceneHistory()
+    hist_fdup._append_visit(
+        v0,
+        None,
+        pd.DataFrame(
+            {
+                "scene_id": [3, 3],
+                "obs_idx": [0, 0],
+                "local_object_id": [7, 7],
+                "obj_ra": [180.0, 180.0],
+                "obj_dec": [0.0, 0.0],
+                "forced_flux": [10.0, 11.0],
+                "forced_fluxerr": [2.0, 2.0],
+            }
+        ),
+        objs,
+        scene_id=3,
+    )
+    with pytest.raises(ValueError, match="scene_id=3.*local_object_id=7|local_object_id=7.*scene_id=3"):
+        assemble_region_output(
+            [SceneExecutionResult(3, ct, objs, None, hist_fdup, {}, [])],
+            declared_columns=(),
+            obstable=obstable,
+            stamp_size=51,
+            region=(0, 0),
+            n_stages=1,
+        )
+
+    # 3. detection_links rejects fractional floats and booleans instead of silently truncating
+    hist_one = SceneHistory()
+    hist_one._append_visit(
+        v0,
+        pd.DataFrame({"scene_id": [3], "obs_idx": [0], "ra": [180.0], "dec": [0.0]}),
+        None,
+        None,
+        scene_id=3,
+    )
+    for bad_links in (
+        pd.DataFrame({"history_det_idx": [-0.8], "local_object_id": [7.9]}),
+        pd.DataFrame({"history_det_idx": [False], "local_object_id": [7]}),
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            assemble_region_output(
+                [SceneExecutionResult(3, ct, objs, bad_links, hist_one, {}, [])],
+                declared_columns=(),
+                obstable=obstable,
+                stamp_size=51,
+                region=(0, 0),
+                n_stages=1,
+            )
+
+    # 4. Lossless 64-bit signed & unsigned integer columns survive multi-visit history + schema assembly
+    big_i64 = (1 << 60) + 1
+    big_u64 = (1 << 63) + 1
+    hist_big = SceneHistory()
+    hist_big._append_visit(
+        v0,
+        pd.DataFrame(
+            {
+                "scene_id": [3],
+                "obs_idx": [0],
+                "ra": [180.0],
+                "dec": [0.0],
+                "local_object_id": pd.array([7], dtype=pd.Int64Dtype()),
+                "big_i": pd.Series([big_i64], dtype=np.int64),
+                "big_u": pd.Series([big_u64], dtype=np.uint64),
+            }
+        ),
+        None,
+        objs,
+        scene_id=3,
+    )
+    hist_big._append_visit(
+        v1,
+        pd.DataFrame(
+            {
+                "scene_id": [3],
+                "obs_idx": [1],
+                "ra": [180.0],
+                "dec": [0.0],
+                "local_object_id": pd.array([7], dtype=pd.Int64Dtype()),
+            }
+        ),
+        None,
+        objs,
+        scene_id=3,
+    )
+    f_big, _ = assemble_region_output(
+        [SceneExecutionResult(3, ct, objs, None, hist_big, {}, [])],
+        declared_columns=(
+            ColumnSpec("big_i", "detection", np.int64),
+            ColumnSpec("big_u", "detection", np.uint64),
+        ),
+        obstable=obstable,
+        stamp_size=51,
+        region=(0, 0),
+        n_stages=1,
+    )
+    # Verify lossless Arrow int64/uint64 storage via .nest.to_flat() (nested-pandas iloc unboxes to float64)
+    lc_flat = f_big["lightcurve"].nest.to_flat()
+    assert int(lc_flat["big_i"].iloc[0]) == big_i64
+    assert int(lc_flat["big_u"].iloc[0]) == big_u64
+    assert pd.isna(lc_flat["big_i"].iloc[1])
+    assert pd.isna(lc_flat["big_u"].iloc[1])
