@@ -130,6 +130,12 @@ def test_scene_stage_validation_grouping_and_run_rejection(
     assert ss.on_demand is False
     assert ss.max_rows_per_region == 50_000
     assert ss.margin == 12.5
+    assert ss.max_order == 10
+
+    ss_ord = SceneStage(max_order=4)
+    assert ss_ord.max_order == 4
+    restored_ss = pickle.loads(pickle.dumps(ss_ord))
+    assert restored_ss.max_order == 4
 
     labels = ss.group(np.array([10.0, 20.0, 30.0]), np.array([-5.0, 0.0, 5.0]))
     assert labels.dtype == np.int64
@@ -148,6 +154,9 @@ def test_scene_stage_validation_grouping_and_run_rejection(
     for bad_margin in (-1.0, float("nan"), float("inf"), True):
         with pytest.raises(ValueError):
             SceneStage(margin=bad_margin)  # type: ignore[arg-type]
+    for bad_order in (-1, 11, True, 2.5):
+        with pytest.raises(ValueError):
+            SceneStage(max_order=bad_order)  # type: ignore[arg-type]
 
     work = _make_stage_workspace(simple_survey_info, make_nested_frame)
     with pytest.raises(WorkspaceAccessError):
