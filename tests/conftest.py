@@ -9,7 +9,43 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
+from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
+from lightcurvelynx.obstable.obs_table import ObsTable
 from nested_pandas import NestedFrame
+
+
+@pytest.fixture
+def simple_obstable() -> ObsTable:
+    """Return a 5-visit ObsTable spanning mid-latitudes, RA wraparound, and high Dec."""
+    seeing = np.array([0.7, 0.9, 0.6, 1.1, 0.8], dtype=np.float64)
+    pixel_scale = 0.2
+    psf_footprint = GAUSS_EFF_AREA2FWHM_SQ * (seeing / pixel_scale) ** 2
+    table = pd.DataFrame(
+        {
+            "ra": [180.0, 359.95, 0.05, 120.0, 240.0],
+            "dec": [0.0, -25.0, 15.0, 89.0, -89.0],
+            "time": [60000.0, 60001.0, 60002.0, 60003.0, 60004.0],
+            "filter": ["r", "g", "i", "r", "z"],
+            "seeing": seeing,
+            "psf_footprint": psf_footprint,
+        }
+    )
+    return ObsTable(table, pixel_scale=pixel_scale, survey_name="test_survey")
+
+
+@pytest.fixture
+def seeing_only_obstable() -> ObsTable:
+    """Return a 3-visit ObsTable with seeing (arcsec) only and no psf_footprint."""
+    table = pd.DataFrame(
+        {
+            "ra": [10.0, 20.0, 30.0],
+            "dec": [-10.0, 0.0, 10.0],
+            "time": [60010.0, 60011.0, 60012.0],
+            "filter": ["g", "r", "i"],
+            "seeing": [0.7, 0.9, 1.2],
+        }
+    )
+    return ObsTable(table, survey_name="seeing_only")
 
 
 def _build_nested_frame(

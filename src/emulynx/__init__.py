@@ -1,3 +1,4 @@
 from ._version import __version__
+from .sampler import KeyedSampler
 
-__all__ = ["__version__"]
+__all__ = ["KeyedSampler", "__version__"]
