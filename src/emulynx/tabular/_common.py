@@ -1,0 +1,428 @@
+"""Shared Gaussian PSF surface math, canonicalization, and tabular compatibility checks."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+
+import numpy as np
+from lightcurvelynx.survey_info import SurveyInfo
+from numpy.typing import ArrayLike, NDArray
+
+from .._validation import coerce_float64_array
+from ..exceptions import CompatibilityError
+from ..sampler import check_psf_sigma_compatibility
+from ..stages import _validate_obstable_pixel_scale, _validate_obstable_pointing
+from ..workspace import VisitContext, Workspace
+
+_COMPAT_TEST_FLUXES: tuple[float, ...] = (0.0, 100.0, 10_000.0)
+_FLUX_EVAL_CHUNK_SIZE: int = 4096
+
+
+class _DisjointSet:
+    """Path-compressed disjoint-set (union-find) structure with deterministic minimum-index roots."""
+
+    def __init__(self, size: int) -> None:
+        """Initialize ``size`` singleton sets ``0..size-1``."""
+        self.parent: list[int] = list(range(size))
+
+    def find(self, a: int) -> int:
+        """Return the canonical representative root of element ``a``."""
+        parent = self.parent
+        root = a
+        while parent[root] != root:
+            root = parent[root]
+        while parent[a] != root:
+            nxt = parent[a]
+            parent[a] = root
+            a = nxt
+        return root
+
+    def union(self, a: int, b: int) -> int:
+        """Merge sets containing ``a`` and ``b``, returning the smaller canonical root."""
+        ra = self.find(a)
+        rb = self.find(b)
+        if ra == rb:
+            return ra
+        if ra < rb:
+            self.parent[rb] = ra
+            return ra
+        self.parent[ra] = rb
+        return rb
+
+    def groups(self) -> dict[int, list[int]]:
+        """Return a mapping from each canonical root to its sorted member indices."""
+        out: dict[int, list[int]] = {}
+        for idx in range(len(self.parent)):
+            out.setdefault(self.find(idx), []).append(idx)
+        return out
+
+
+def _check_tabular_compatibility(survey_info: SurveyInfo, *, stage_name: str) -> None:
+    """Validate ObsTable geometry, PSF width, and deterministic monotonic noise model."""
+    if not isinstance(survey_info, SurveyInfo):
+        raise CompatibilityError(
+            f"{stage_name} requires a SurveyInfo instance, got {type(survey_info).__name__}."
+        )
+    obstable = survey_info.obstable
+    survey_name = survey_info.survey_name
+    noise_model = survey_info.noise_model
+    if noise_model is None:
+        raise CompatibilityError(
+            f"{stage_name} requires a deterministic survey_info.noise_model for survey '{survey_name}'."
+        )
+
+    _validate_obstable_pixel_scale(obstable, survey_name=survey_name, stage_name=stage_name)
+    _validate_obstable_pointing(obstable, survey_name=survey_name, check_dec_bounds=True)
+
+    try:
+        check_psf_sigma_compatibility(obstable)
+    except (TypeError, ValueError) as exc:
+        raise CompatibilityError(
+            f"Survey '{survey_name}' has invalid or missing PSF width metadata for {stage_name}: {exc}"
+        ) from exc
+
+    try:
+        noise_model.check_compatibility(obstable, fail_on_incompatible=True)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CompatibilityError(
+            f"Noise model for survey '{survey_name}' is incompatible with ObsTable for {stage_name}: {exc}"
+        ) from exc
+
+    n_obs = len(obstable)
+    if n_obs == 0:
+        return
+
+    # Verify all visits return finite strictly positive background (zero-flux) errors at build time.
+    all_obs = np.arange(n_obs, dtype=np.int64)
+    try:
+        err_zero = np.asarray(
+            noise_model.compute_flux_error(
+                np.zeros(n_obs, dtype=np.float64), obs_table=obstable, indices=all_obs
+            ),
+            dtype=np.float64,
+        )
+    except Exception as exc:
+        raise CompatibilityError(
+            f"{stage_name} failed probing zero-flux noise_model errors across all {n_obs} visits "
+            f"for survey '{survey_name}': {exc}"
+        ) from exc
+    if err_zero.shape != (n_obs,):
+        raise CompatibilityError(
+            f"{stage_name} requires noise_model.compute_flux_error to preserve 1D input shape."
+        )
+    if not (bool(np.all(np.isfinite(err_zero))) and bool(np.all(err_zero > 0.0))):
+        raise CompatibilityError(
+            f"{stage_name} requires finite strictly positive zero-flux errors on all visits "
+            f"for survey '{survey_name}'."
+        )
+
+    # Probe determinism, elementwise independence, and physical monotonicity on sample visits.
+    sample_obs = sorted({0, n_obs // 2, n_obs - 1})
+    n_flux = len(_COMPAT_TEST_FLUXES)
+    indices = np.repeat(np.array(sample_obs, dtype=np.int64), n_flux)
+    fluxes = np.tile(np.array(_COMPAT_TEST_FLUXES, dtype=np.float64), len(sample_obs))
+
+    try:
+        err1 = np.asarray(
+            noise_model.compute_flux_error(fluxes, obs_table=obstable, indices=indices),
+            dtype=np.float64,
+        )
+        err2 = np.asarray(
+            noise_model.compute_flux_error(fluxes, obs_table=obstable, indices=indices),
+            dtype=np.float64,
+        )
+        err_rev = np.asarray(
+            noise_model.compute_flux_error(fluxes[::-1], obs_table=obstable, indices=indices[::-1]),
+            dtype=np.float64,
+        )
+        err_single = np.asarray(
+            noise_model.compute_flux_error(
+                np.array([_COMPAT_TEST_FLUXES[1]], dtype=np.float64),
+                obs_table=obstable,
+                indices=np.array([sample_obs[0]], dtype=np.int64),
+            ),
+            dtype=np.float64,
+        )
+    except Exception as exc:
+        raise CompatibilityError(
+            f"{stage_name} failed probing noise_model.compute_flux_error for survey '{survey_name}': {exc}"
+        ) from exc
+
+    if err1.shape != fluxes.shape or err2.shape != fluxes.shape:
+        raise CompatibilityError(
+            f"{stage_name} requires noise_model.compute_flux_error to preserve 1D input shape."
+        )
+    if not (bool(np.all(np.isfinite(err1))) and bool(np.all(np.isfinite(err2)))):
+        raise CompatibilityError(f"{stage_name} requires finite errors from noise_model.compute_flux_error.")
+    if not (bool(np.all(err1 > 0.0)) and bool(np.all(err2 > 0.0))):
+        raise CompatibilityError(
+            f"{stage_name} requires strictly positive errors from noise_model.compute_flux_error."
+        )
+    if not np.array_equal(err1, err2):
+        raise CompatibilityError(
+            f"{stage_name} requires a deterministic FluxNoiseModel for survey '{survey_name}' "
+            "(two identical calls to compute_flux_error returned different values)."
+        )
+    if (
+        err_rev.shape != fluxes.shape
+        or not np.array_equal(err_rev, err1[::-1])
+        or err_single.shape != (1,)
+        or float(err_single[0]) != float(err1[1])
+    ):
+        raise CompatibilityError(
+            f"{stage_name} requires an elementwise, batch-composition-independent FluxNoiseModel "
+            f"for survey '{survey_name}'."
+        )
+
+    for s_idx in range(len(sample_obs)):
+        base = s_idx * n_flux
+        e0, e1, e2 = float(err1[base]), float(err1[base + 1]), float(err1[base + 2])
+        if not (e0 <= e1 <= e2):
+            raise CompatibilityError(
+                f"{stage_name} requires non-decreasing sigma_F(F) for survey '{survey_name}' "
+                f"(got {e0}, {e1}, {e2} at fluxes {_COMPAT_TEST_FLUXES})."
+            )
+        snr1 = _COMPAT_TEST_FLUXES[1] / e1
+        snr2 = _COMPAT_TEST_FLUXES[2] / e2
+        if not (snr1 > 0.0 and snr2 > snr1):
+            raise CompatibilityError(
+                f"{stage_name} requires strictly increasing F / sigma_F(F) for survey '{survey_name}' "
+                f"(got S({int(_COMPAT_TEST_FLUXES[1])})={snr1}, S({int(_COMPAT_TEST_FLUXES[2])})={snr2})."
+            )
+
+
+def _require_tabular_visit(
+    work: Workspace, *, stage_name: str
+) -> tuple[VisitContext, float, Callable[[ArrayLike], NDArray[np.float64]]]:
+    """Validate and unpack ``(visit, psf_sigma, sigma_f)`` from an active ``Workspace``."""
+    visit = work.visit
+    if visit is None:
+        raise CompatibilityError(f"{stage_name} requires an active visit context (work.visit is None).")
+    if visit.psf_sigma is None or not math.isfinite(visit.psf_sigma) or visit.psf_sigma <= 0.0:
+        raise CompatibilityError(f"{stage_name} requires a finite positive work.visit.psf_sigma [arcsec].")
+    if visit.sigma_f is None:
+        raise CompatibilityError(f"{stage_name} requires work.visit.sigma_f (a deterministic noise_model).")
+    if not math.isfinite(visit.pixel_scale) or visit.pixel_scale <= 0.0:
+        raise CompatibilityError(f"{stage_name} requires a finite positive work.visit.pixel_scale.")
+    if not math.isfinite(visit.rotation):
+        raise CompatibilityError(f"{stage_name} requires a finite work.visit.rotation [deg].")
+    return visit, float(visit.psf_sigma), visit.sigma_f
+
+
+def _sigma_f_array(
+    sigma_f: Callable[[ArrayLike], NDArray[np.float64]],
+    flux_arr: ArrayLike,
+) -> NDArray[np.float64]:
+    """Invoke ``sigma_f`` with a 1D float64 array and verify finite strictly positive output."""
+    arr = np.asarray(flux_arr, dtype=np.float64)
+    orig_shape = arr.shape
+    flat = arr.ravel()
+    if flat.size == 0:
+        return np.empty(orig_shape, dtype=np.float64)
+    err = np.asarray(sigma_f(flat), dtype=np.float64)
+    if err.shape != flat.shape:
+        raise ValueError(f"sigma_f returned shape {err.shape}, expected {flat.shape}.")
+    if not (bool(np.all(np.isfinite(err))) and bool(np.all(err > 0.0))):
+        raise ValueError("sigma_f must return finite strictly positive flux errors [nJy].")
+    return np.asarray(err.reshape(orig_shape), dtype=np.float64)
+
+
+def _canonicalize_components(
+    comp_x: ArrayLike,
+    comp_y: ArrayLike,
+    comp_flux: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Filter positive fluxes, sort canonically by ``(x, y)``, and collapse exact duplicates via ``fsum``."""
+    x_arr = coerce_float64_array(comp_x, name="comp_x")
+    y_arr = coerce_float64_array(comp_y, name="comp_y")
+    f_arr = coerce_float64_array(comp_flux, name="comp_flux")
+    if x_arr.ndim != 1 or y_arr.ndim != 1 or f_arr.ndim != 1:
+        raise ValueError("Component arrays comp_x, comp_y, and comp_flux must be 1D.")
+    if not (x_arr.shape[0] == y_arr.shape[0] == f_arr.shape[0]):
+        raise ValueError(
+            "Component arrays comp_x, comp_y, and comp_flux must have matching lengths "
+            f"({x_arr.shape[0]}, {y_arr.shape[0]}, {f_arr.shape[0]})."
+        )
+    if x_arr.size == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty.copy(), empty.copy()
+    if not (
+        bool(np.all(np.isfinite(x_arr)))
+        and bool(np.all(np.isfinite(y_arr)))
+        and bool(np.all(np.isfinite(f_arr)))
+    ):
+        raise ValueError("Component coordinates and fluxes must be finite.")
+    if bool(np.any(f_arr < 0.0)):
+        raise ValueError("Component fluxes must be non-negative.")
+
+    pos = f_arr > 0.0
+    if not bool(np.any(pos)):
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty.copy(), empty.copy()
+
+    xp = np.where(x_arr[pos] == 0.0, 0.0, x_arr[pos])
+    yp = np.where(y_arr[pos] == 0.0, 0.0, y_arr[pos])
+    fp = f_arr[pos]
+
+    if xp.size == 1:
+        return (
+            xp.astype(np.float64, copy=True),
+            yp.astype(np.float64, copy=True),
+            fp.astype(np.float64, copy=True),
+        )
+
+    order = np.lexsort((fp, yp, xp))
+    xs = xp[order]
+    ys = yp[order]
+    fs = fp[order]
+
+    same_prev = (xs[1:] == xs[:-1]) & (ys[1:] == ys[:-1])
+    if not bool(np.any(same_prev)):
+        return xs, ys, fs
+
+    ux_list: list[float] = []
+    uy_list: list[float] = []
+    uf_list: list[float] = []
+    n = xs.size
+    start = 0
+    while start < n:
+        end = start + 1
+        while end < n and xs[end] == xs[start] and ys[end] == ys[start]:
+            end += 1
+        ux_list.append(float(xs[start]))
+        uy_list.append(float(ys[start]))
+        uf_list.append(math.fsum(fs[start:end].tolist()))
+        start = end
+    return (
+        np.array(ux_list, dtype=np.float64),
+        np.array(uy_list, dtype=np.float64),
+        np.array(uf_list, dtype=np.float64),
+    )
+
+
+def _extract_visit_positive_components(
+    work: Workspace,
+    *,
+    obs_idx: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Extract canonical tangent-plane ``(x, y, flux)`` for positive-flux components in ``obs_idx``."""
+    obs = work["components"].observations
+    if len(obs) == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty.copy(), empty.copy()
+
+    obs_idx_col = obs["obs_idx"].to_numpy(dtype=np.int64)
+    flux_col = obs["flux_perfect"].to_numpy(dtype=np.float64)
+    obs_mask = (obs_idx_col == obs_idx) & (flux_col > 0.0)
+    if not bool(np.any(obs_mask)):
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty.copy(), empty.copy()
+
+    ra = obs["ra"].to_numpy(dtype=np.float64)[obs_mask]
+    dec = obs["dec"].to_numpy(dtype=np.float64)[obs_mask]
+    flux = flux_col[obs_mask]
+    cx, cy = work.sampler.sky_to_tangent(ra, dec, obs_idx)
+    return _canonicalize_components(cx, cy, flux)
+
+
+def _eval_flux_map_scalar(
+    x: float,
+    y: float,
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: float,
+) -> float:
+    """Evaluate scalar noise-free circular-Gaussian PSF flux ``F_0(x, y)``."""
+    if comp_flux.size == 0:
+        return 0.0
+    inv_4s2 = 1.0 / (4.0 * sigma * sigma)
+    dx = x - comp_x
+    dy = y - comp_y
+    return float(np.sum(comp_flux * np.exp(-(dx * dx + dy * dy) * inv_4s2)))
+
+
+def _eval_flux_map(
+    x: ArrayLike,
+    y: ArrayLike,
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: float,
+) -> NDArray[np.float64]:
+    """Evaluate noise-free circular-Gaussian PSF flux map ``F_0(x, y)`` using per-query sums."""
+    x_arr, y_arr = np.broadcast_arrays(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64))
+    out_shape = x_arr.shape
+    if x_arr.size == 0 or comp_flux.size == 0:
+        return np.zeros(out_shape, dtype=np.float64)
+
+    inv_4s2 = 1.0 / (4.0 * sigma * sigma)
+    xf = x_arr.ravel()
+    yf = y_arr.ravel()
+    n_pts = xf.size
+    out = np.empty(n_pts, dtype=np.float64)
+    chunk = max(1, min(_FLUX_EVAL_CHUNK_SIZE, max(1, (256 * 1024) // max(1, comp_flux.size))))
+    for start in range(0, n_pts, chunk):
+        stop = min(start + chunk, n_pts)
+        dx = xf[start:stop, None] - comp_x[None, :]
+        dy = yf[start:stop, None] - comp_y[None, :]
+        w = comp_flux[None, :] * np.exp(-(dx * dx + dy * dy) * inv_4s2)
+        out[start:stop] = np.sum(w, axis=-1)
+    return np.asarray(out.reshape(out_shape), dtype=np.float64)
+
+
+def _eval_flux_map_derivatives_scalar(
+    x: float,
+    y: float,
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Evaluate scalar ``(F_0, gx, gy, hxx, hyy, hxy)`` of the Gaussian PSF flux surface."""
+    if comp_flux.size == 0:
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    s2 = 2.0 * sigma * sigma
+    inv_s2 = 1.0 / s2
+    inv_2s2 = 0.5 * inv_s2
+    dx = x - comp_x
+    dy = y - comp_y
+    w = comp_flux * np.exp(-(dx * dx + dy * dy) * inv_2s2)
+    f0 = float(np.sum(w))
+    wdx = w * dx
+    wdy = w * dy
+    gx = -float(np.sum(wdx)) * inv_s2
+    gy = -float(np.sum(wdy)) * inv_s2
+    hxx = float(np.sum(w * (dx * dx * inv_s2 - 1.0))) * inv_s2
+    hyy = float(np.sum(w * (dy * dy * inv_s2 - 1.0))) * inv_s2
+    hxy = float(np.sum(wdx * dy)) * (inv_s2 * inv_s2)
+    return f0, gx, gy, hxx, hyy, hxy
+
+
+def _sym2x2_eigh(a: float, b: float, d: float) -> tuple[float, float, float, float, float, float]:
+    """Compute eigenvalues ``lam1 <= lam2`` and orthonormal eigenvectors of ``[[a, b], [b, d]]``."""
+    m = 0.5 * (a + d)
+    p = 0.5 * (a - d)
+    r = math.hypot(p, b)
+    lam1 = m - r
+    lam2 = m + r
+    if r == 0.0:
+        return lam1, lam2, 1.0, 0.0, 0.0, 1.0
+    if p >= 0.0:
+        vx = p + r
+        vy = b
+        norm = math.hypot(vx, vy)
+        v2x = vx / norm
+        v2y = vy / norm
+        v1x = -v2y
+        v1y = v2x
+    else:
+        vx = p - r
+        vy = b
+        norm = math.hypot(vx, vy)
+        v1x = vx / norm
+        v1y = vy / norm
+        v2x = -v1y
+        v2y = v1x
+    return lam1, lam2, v1x, v1y, v2x, v2y
