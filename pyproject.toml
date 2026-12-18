@@ -18,6 +18,14 @@ classifiers = [
 dynamic = ["version"]
 requires-python = ">=3.11"
 dependencies = [
+    "joblib>=1.4.0",
+    "lightcurvelynx>=0.8.0",
+    "nested-pandas>=0.6.0",
+    "numpy>=2.0.0",
+    "pandas>=2.2.2",
+    "pyarrow>19.0.1",
+    "scipy>=1.14.0",
+    "tqdm>=4.66.0",
 ]
 
 [project.urls]
@@ -102,6 +110,19 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.11"
+
+[[tool.mypy.overrides]]
+module = [
+    "joblib.*",
+    "lightcurvelynx.*",
+    "nested_pandas.*",
+    "pandas.*",
+    "pyarrow.*",
+    "scipy.*",
+    "tqdm.*",
+]
+ignore_missing_imports = true
+follow_imports = "skip"
 [tool.setuptools.package-data]
 emulynx = ["py.typed"]
 
