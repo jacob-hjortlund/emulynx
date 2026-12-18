@@ -18,6 +18,9 @@ classifiers = [
 dynamic = ["version"]
 requires-python = ">=3.11"
 dependencies = [
+    "astropy>=7.0.0",
+    "cdshealpix>=0.8.0",
+    "hats>=0.10.0",
     "joblib>=1.4.0",
     "lightcurvelynx>=0.8.0",
     "nested-pandas>=0.6.0",
@@ -113,6 +116,9 @@ python_version = "3.11"
 
 [[tool.mypy.overrides]]
 module = [
+    "astropy.*",
+    "cdshealpix.*",
+    "hats.*",
     "joblib.*",
     "lightcurvelynx.*",
     "nested_pandas.*",

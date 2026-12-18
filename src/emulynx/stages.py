@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 
 from ._validation import coerce_float64_array, require_float, require_int, series_to_int64
 from .exceptions import CompatibilityError, WorkspaceAccessError
+from .hats_io import DEFAULT_MAX_HATS_ORDER, MAX_HATS_ORDER
 from .workspace import (
     ColumnSpec,
     ProductSpec,
@@ -362,12 +363,15 @@ class SceneStage(Stage):
     margin : float, default 10.0
         Sky border margin in arcseconds [arcsec] used for whole-scene region evaluation.
         Must be finite and non-negative.
+    max_order : int, default 10
+        Maximum HEALPix order in ``[0, 10]`` allowed for HATS region alignment.
 
     Raises
     ------
     ValueError
-        If ``max_rows_per_region`` is not a positive integer (booleans rejected) or
-        ``margin`` is non-finite, negative, or a boolean.
+        If ``max_rows_per_region`` is not a positive integer (booleans rejected),
+        ``margin`` is non-finite, negative, or a boolean, or ``max_order`` is not
+        an integer in ``[0, MAX_HATS_ORDER]``.
     """
 
     scope: StageScope = "survey"
@@ -375,11 +379,20 @@ class SceneStage(Stage):
     reads: tuple[str, ...] = ()
     writes: tuple[str | ProductSpec, ...] = ()
 
-    def __init__(self, *, max_rows_per_region: int = 100_000, margin: float = 10.0) -> None:
+    def __init__(
+        self,
+        *,
+        max_rows_per_region: int = 100_000,
+        margin: float = 10.0,
+        max_order: int = DEFAULT_MAX_HATS_ORDER,
+    ) -> None:
         self.max_rows_per_region: int = require_int(
             max_rows_per_region, name="max_rows_per_region", min_val=1, type_exc=ValueError
         )
         self.margin: float = require_float(margin, name="margin", min_val=0.0)
+        self.max_order: int = require_int(
+            max_order, name="max_order", min_val=0, max_val=MAX_HATS_ORDER, type_exc=ValueError
+        )
 
     def group(self, ra: NDArray[np.float64], dec: NDArray[np.float64]) -> NDArray[np.int64]:
         """Assign a 1D integer scene label to every active component.

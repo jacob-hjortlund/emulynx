@@ -10,6 +10,7 @@ from emulynx.exceptions import (
     CompatibilityError,
     EmulynxError,
     PipelineOrderError,
+    RegionBorderError,
     WorkspaceAccessError,
 )
 
@@ -23,11 +24,13 @@ def test_exception_inheritance_and_builtin_compatibility() -> None:
     assert issubclass(CompatibilityError, ValueError)
     assert issubclass(WorkspaceAccessError, EmulynxError)
     assert issubclass(WorkspaceAccessError, RuntimeError)
+    assert issubclass(RegionBorderError, EmulynxError)
+    assert issubclass(RegionBorderError, RuntimeError)
 
 
 @pytest.mark.parametrize(
     "exc_cls",
-    [EmulynxError, PipelineOrderError, CompatibilityError, WorkspaceAccessError],
+    [EmulynxError, PipelineOrderError, CompatibilityError, WorkspaceAccessError, RegionBorderError],
 )
 def test_exceptions_pickle_round_trip(exc_cls: type[EmulynxError]) -> None:
     """All custom exception classes survive stdlib pickle round-trips with message intact."""
