@@ -8,6 +8,13 @@ from pathlib import Path
 
 import emulynx
 from emulynx.sampler import KeyedSampler
+from emulynx.vetting import (
+    ConstantVettingModel,
+    DetectionDraws,
+    VettingModel,
+    VettingStage,
+    VettingStep,
+)
 
 
 def test_version() -> None:
@@ -30,7 +37,7 @@ def test_template_placeholders_removed() -> None:
 
 
 def test_top_level_exports() -> None:
-    """Top-level package exports the full PR 1-3 public API surface."""
+    """Top-level package exports the full PR 1-5 public API surface."""
     expected = {
         "__version__",
         "ClassRound",
@@ -63,6 +70,8 @@ def test_top_level_exports() -> None:
         "StaticLightStage",
         "TemplatesStage",
         "ColumnSpec",
+        "ConstantVettingModel",
+        "DetectionDraws",
         "DetectionRowRef",
         "GaussianCandidates",
         "GaussianDetection",
@@ -75,10 +84,18 @@ def test_top_level_exports() -> None:
         "ResolvedPayload",
         "SceneContext",
         "SceneHistory",
+        "VettingModel",
+        "VettingStage",
+        "VettingStep",
         "VisitContext",
         "Workspace",
     }
     assert emulynx.KeyedSampler is KeyedSampler
+    assert emulynx.ConstantVettingModel is ConstantVettingModel
+    assert emulynx.DetectionDraws is DetectionDraws
+    assert emulynx.VettingModel is VettingModel
+    assert emulynx.VettingStage is VettingStage
+    assert emulynx.VettingStep is VettingStep
     assert set(emulynx.__all__) == expected
     for name in expected:
         assert hasattr(emulynx, name), f"Missing top-level export: {name}"
