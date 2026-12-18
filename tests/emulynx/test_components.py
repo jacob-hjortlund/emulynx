@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -19,13 +20,16 @@ from lightcurvelynx.utils.post_process_results import concat_results
 from nested_pandas import NestedFrame
 
 from emulynx.components import (
+    DEFAULT_CLASS_LABEL,
     ClassRound,
     ComponentTable,
+    SimulationRounds,
     build_component_table,
     extract_params_columns,
     format_grouped_id,
     format_singleton_group_id,
     resolve_param_patterns,
+    simulation_rounds_to_class_rounds,
     validate_group_invariant_params,
 )
 
@@ -1159,3 +1163,75 @@ def test_validate_group_invariant_params_vectorized_scale_and_edge_cases() -> No
             {"glSNIa": ("src.z",)},
         )
     assert time.perf_counter() - t1 < 1.0
+
+
+def test_default_class_label_and_simulation_rounds(make_nested_frame: Callable[..., NestedFrame]) -> None:
+    """DEFAULT_CLASS_LABEL and SimulationRounds normalize multi-round inputs and reject bad types."""
+    assert DEFAULT_CLASS_LABEL == "default"
+
+    r0 = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 10.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            }
+        ],
+        params={"lens.system_id": [0]},
+    )
+    r1_p0 = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 20.0,
+                "dec": 1.0,
+                "lightcurve": [
+                    {"mjd": 60001.0, "filter": "r", "flux_perfect": 80.0, "survey_idx": 0, "obs_idx": 1}
+                ],
+            }
+        ],
+        params={"lens.system_id": [0]},
+    )
+    r1_p1 = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 20.0002,
+                "dec": 1.0,
+                "lightcurve": [
+                    {"mjd": 60001.0, "filter": "r", "flux_perfect": 60.0, "survey_idx": 0, "obs_idx": 1}
+                ],
+            }
+        ],
+        params={"lens.system_id": [0]},
+    )
+
+    sim_rounds = SimulationRounds([r0, ClassRound((r1_p0, r1_p1))])
+    assert isinstance(sim_rounds.rounds, tuple)
+    assert len(sim_rounds.rounds) == 2
+
+    class_rounds = simulation_rounds_to_class_rounds(sim_rounds)
+    assert len(class_rounds) == 2
+    assert all(isinstance(cr, ClassRound) for cr in class_rounds)
+    assert len(class_rounds[0].parts) == 1
+    assert len(class_rounds[1].parts) == 2
+
+    ct = build_component_table(
+        {"glSNIa": class_rounds}, survey_idx=0, group_cols={"glSNIa": "lens.system_id"}
+    )
+    assert list(ct.components["group_id"]) == ["glSNIa:r0:0", "glSNIa:r1:0", "glSNIa:r1:0"]
+    assert list(ct.components["part"]) == [0, 1, 2]
+
+    with pytest.raises(ValueError, match="non-empty"):
+        SimulationRounds([])
+
+    for bad in (r0, ClassRound((r0,)), "round0.parquet", b"bytes", 123, [[r0, r1_p0]], [123]):
+        with pytest.raises(TypeError):
+            SimulationRounds(bad)  # type: ignore[arg-type]
+
+    for path_input in ([Path("part0.parquet")], ["part0.parquet"], [[Path("part0.parquet")]]):
+        with pytest.raises(NotImplementedError, match="Parquet"):
+            SimulationRounds(path_input)  # type: ignore[arg-type]
