@@ -15,7 +15,15 @@ This document provides a guide for contributing to the development of this proje
 
 **Code should be documented.** Docstrings should provide sufficient API information, such as parameter explanations, for users to understand the code.
 
+## Pragmatic Validation
 
+Validate real scientific and API hazards cleanly without building defensive walls against contrived inputs:
+
+- **Guard real hazards:** Check for silent correctness bugs that realistic users or pandas/NumPy/Arrow workflows actually hit — `bool` passed as an integer or float parameter, `NaN`/`pd.NA`/`±inf` in coordinates, draw keys, or filter thresholds, bare `str` where a sequence of strings is expected, `uint64 >= 2**63` wraparound before signed `int64` hashing, and misaligned DataFrame/Series indexes.
+- **Do not harden against adversarial or exotic subtypes:** Trust Python type annotations, `mypy`, and natural NumPy/pandas exceptions rather than writing custom element-by-element dispatch loops for `collections.deque`, `UserList`, `np.timedelta64`/`datetime64`, `np.complexfloating`, `pd.SparseDtype`, `(str, Enum)` subclasses, `np.ma.MaskedArray`, `10**400` thresholds, or deliberate `setflags(write=True)` bypasses.
+- **Keep isolation proportional:** Scientific users are collaborators, not hostile plugins. Prefer standard read-only flags (`arr.flags.writeable = False`) and normal DataFrame copies over recursive `copy.deepcopy` on every cell or copying entire scene tables (`ComponentTable`) on every visit, which hurts readability and runtime performance.
+- **Share internal validation helpers:** Do not copy-paste `_INT64_MIN`/`_INT64_MAX`, integer-array coercion, or string-sequence normalizers across modules. Put shared internal validators in one lightweight internal module (e.g., `emulynx._validation`) and reuse them across PRs.
+- **Avoid test bloat:** Test real invariants, numerical/statistical oracles, and realistic failure modes rather than enumerating contrived Python/NumPy container permutations.
 
 ## Common Commands
 
