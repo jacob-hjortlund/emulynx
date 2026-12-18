@@ -13,13 +13,17 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
+from lightcurvelynx.astro_utils.passbands import Passband, PassbandGroup
+from lightcurvelynx.astro_utils.spectrograph import Spectrograph
 from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
+from lightcurvelynx.noise_models.base_noise_models import ConstantFluxNoiseModel
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedFrame
 
 from emulynx.components import ComponentTable, build_component_table
 from emulynx.sampler import KeyedSampler
+from emulynx.stages import Stage
 from emulynx.workspace import STANDARD_PRODUCTS, SceneContext, VisitContext, Workspace
 
 _DEFAULT_OBSTABLE: Any = object()
@@ -318,3 +322,70 @@ def make_workspace(
         return work
 
     return _factory
+
+
+def _run_stage_in_workspace(work: Workspace, stage: Stage, stage_idx: int = 1) -> None:
+    """Execute ``stage.run(work)`` inside its declared Workspace permission frame."""
+    writes = frozenset(w if isinstance(w, str) else w.name for w in stage.writes)
+    reads = frozenset(stage.reads)
+    nested = {c.name: c for c in stage.resolve_columns(stamp_size=work.stamp_size) if c.row_kind == "nested"}
+    with work._stage_scope(stage_idx, stage, reads=reads, writes=writes, nested_specs=nested):
+        stage.run(work)
+
+
+@pytest.fixture
+def run_stage_in_workspace() -> Callable[..., None]:
+    """Return a helper executing ``stage.run(work)`` inside its declared Workspace scope."""
+    return _run_stage_in_workspace
+
+
+def _make_test_passbands(filters: Sequence[str] = ("g", "r", "i", "z")) -> PassbandGroup:
+    """Build lightweight top-hat passbands for unit-test ``SurveyInfo`` fixtures."""
+    pbs = [
+        Passband(
+            np.array([[4000.0 + i * 1000.0, 1.0], [5000.0 + i * 1000.0, 1.0]]), survey="test", filter_name=f
+        )
+        for i, f in enumerate(filters)
+    ]
+    return PassbandGroup(pbs)
+
+
+@pytest.fixture
+def simple_survey_info(simple_obstable: ObsTable) -> SurveyInfo:
+    """Return a 5-visit ``SurveyInfo`` with deterministic ``ConstantFluxNoiseModel(10.0)``."""
+    return SurveyInfo(
+        simple_obstable,
+        passbands=_make_test_passbands(("g", "r", "i", "z")),
+        noise_model=ConstantFluxNoiseModel(10.0),
+        survey_name="test_survey",
+        validate=True,
+    )
+
+
+@pytest.fixture
+def no_noise_survey_info(simple_obstable: ObsTable) -> SurveyInfo:
+    """Return a ``SurveyInfo`` with ``noise_model=None`` (for pure-image / stub tests)."""
+    info = SurveyInfo(
+        simple_obstable,
+        passbands=_make_test_passbands(("g", "r", "i", "z")),
+        noise_model=ConstantFluxNoiseModel(10.0),
+        survey_name="no_noise",
+        validate=False,
+    )
+    info.noise_model = None
+    return info
+
+
+@pytest.fixture
+def spectrograph_survey_info(simple_obstable: ObsTable) -> SurveyInfo:
+    """Return a spectroscopic ``SurveyInfo`` whose ``passbands`` is a ``Spectrograph``."""
+    spec = Spectrograph(waves_min=np.array([4000.0, 5000.0]), waves_max=np.array([5000.0, 6000.0]))
+    info = SurveyInfo(
+        simple_obstable,
+        passbands=spec,
+        noise_model=ConstantFluxNoiseModel(10.0),
+        survey_name="spec_survey",
+        validate=False,
+    )
+    info.noise_model = None
+    return info
