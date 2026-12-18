@@ -18,6 +18,7 @@ from emulynx._validation import (
     coerce_int64_array,
     has_default_range_index,
     is_missing_scalar,
+    is_path_sequence,
     normalize_str_mapping,
     normalize_str_tuple,
     require_float,
@@ -45,6 +46,8 @@ def test_scalar_validators_int_float_str_and_missing() -> None:
     assert is_missing_scalar(None) and is_missing_scalar(pd.NA)
     assert is_missing_scalar(float("nan")) and is_missing_scalar(np.float32("nan"))
     assert not is_missing_scalar(0) and not is_missing_scalar("")
+    assert is_path_sequence([Path("a.parquet"), "b.parquet"])
+    assert not is_path_sequence("a.parquet") and not is_path_sequence([]) and not is_path_sequence([1])
 
     assert require_int(np.int64(5), name="k", min_val=0, max_val=10, check_int64=True) == 5
     assert require_int(1 << 80, name="seed", min_val=0) == 1 << 80
