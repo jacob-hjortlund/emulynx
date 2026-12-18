@@ -16,6 +16,12 @@ from ..sampler import check_psf_sigma_compatibility
 from ..stages import _validate_obstable_pixel_scale, _validate_obstable_pointing
 from ..workspace import VisitContext, Workspace, empty_detections_frame
 
+APERTURE_NOISE_DRAW_NAME: str = "emulynx.tabular.aperture_noise"
+"""Reserved draw name for independent circular-aperture noise draws."""
+
+MOMENT_NOISE_DRAW_NAME: str = "emulynx.tabular.moment_noise"
+"""Reserved draw name for correlated adaptive-moment noise draws."""
+
 _COMPAT_TEST_FLUXES: tuple[float, ...] = (0.0, 100.0, 10_000.0)
 _FLUX_EVAL_CHUNK_SIZE: int = 4096
 
@@ -411,6 +417,68 @@ def _eval_flux_map_derivatives_scalar(
     hyy = float(np.sum(w * (dy * dy * inv_s2 - 1.0))) * inv_s2
     hxy = float(np.sum(wdx * dy)) * (inv_s2 * inv_s2)
     return f0, gx, gy, hxx, hyy, hxy
+
+
+def _eval_flux_map_derivatives(
+    x: ArrayLike,
+    y: ArrayLike,
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: float,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]:
+    """Evaluate shape-preserving ``(F_0, gx, gy, hxx, hyy, hxy)`` arrays on the tangent plane."""
+    x_arr, y_arr = np.broadcast_arrays(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64))
+    out_shape = x_arr.shape
+    if x_arr.size == 0 or comp_flux.size == 0:
+        z = np.zeros(out_shape, dtype=np.float64)
+        return z, z.copy(), z.copy(), z.copy(), z.copy(), z.copy()
+
+    s2 = 2.0 * sigma * sigma
+    inv_s2 = 1.0 / s2
+    inv_2s2 = 0.5 * inv_s2
+    inv_s2_sq = inv_s2 * inv_s2
+
+    xf = x_arr.ravel()
+    yf = y_arr.ravel()
+    n_pts = xf.size
+    f0 = np.empty(n_pts, dtype=np.float64)
+    gx = np.empty(n_pts, dtype=np.float64)
+    gy = np.empty(n_pts, dtype=np.float64)
+    hxx = np.empty(n_pts, dtype=np.float64)
+    hyy = np.empty(n_pts, dtype=np.float64)
+    hxy = np.empty(n_pts, dtype=np.float64)
+
+    chunk = max(1, min(_FLUX_EVAL_CHUNK_SIZE, max(1, (128 * 1024) // max(1, comp_flux.size))))
+    for start in range(0, n_pts, chunk):
+        stop = min(start + chunk, n_pts)
+        dx = xf[start:stop, None] - comp_x[None, :]
+        dy = yf[start:stop, None] - comp_y[None, :]
+        w = comp_flux[None, :] * np.exp(-(dx * dx + dy * dy) * inv_2s2)
+        wdx = w * dx
+        wdy = w * dy
+        f0[start:stop] = np.sum(w, axis=-1)
+        gx[start:stop] = -np.sum(wdx, axis=-1) * inv_s2
+        gy[start:stop] = -np.sum(wdy, axis=-1) * inv_s2
+        hxx[start:stop] = np.sum(w * (dx * dx * inv_s2 - 1.0), axis=-1) * inv_s2
+        hyy[start:stop] = np.sum(w * (dy * dy * inv_s2 - 1.0), axis=-1) * inv_s2
+        hxy[start:stop] = np.sum(wdx * dy, axis=-1) * inv_s2_sq
+
+    return (
+        np.asarray(f0.reshape(out_shape), dtype=np.float64),
+        np.asarray(gx.reshape(out_shape), dtype=np.float64),
+        np.asarray(gy.reshape(out_shape), dtype=np.float64),
+        np.asarray(hxx.reshape(out_shape), dtype=np.float64),
+        np.asarray(hyy.reshape(out_shape), dtype=np.float64),
+        np.asarray(hxy.reshape(out_shape), dtype=np.float64),
+    )
 
 
 def _sym2x2_eigh(a: float, b: float, d: float) -> tuple[float, float, float, float, float, float]:

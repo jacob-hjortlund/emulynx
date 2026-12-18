@@ -15,7 +15,14 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from numpy.typing import ArrayLike, NDArray
 from scipy.special import ndtri
 
-from ._validation import coerce_float64_array, coerce_int64_array, require_int, require_nonempty_str
+from ._validation import (
+    coerce_float64_array,
+    coerce_int64_array,
+    require_int,
+    require_nonempty_str,
+    series_to_int64,
+)
+from .exceptions import CompatibilityError
 
 __all__ = [
     "FWHM_TO_SIGMA",
@@ -1245,6 +1252,9 @@ class KeyedSampler:
         return self._eval_noise_field_sample(x, y, obs_b)
 
 
+_TABULAR_DRAW_KEY_COLUMNS: tuple[str, str, str] = ("_draw_cell_i", "_draw_cell_j", "_draw_slot")
+
+
 def _extract_sky_coords(
     df: pd.DataFrame, *, context: str = "Detections"
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
@@ -1276,3 +1286,52 @@ def _validate_unique_draw_keys(
         same &= sorted_c[1:] == sorted_c[:-1]
     if bool(np.any(same)):
         raise ValueError(f"{context} table contains duplicate {label} keys within a single visit.")
+
+
+def _resolve_tabular_draw_keys(
+    det_df: pd.DataFrame,
+    *,
+    sampler: KeyedSampler,
+    obs_idx: int,
+    psf_sigma: float | None,
+    cx: NDArray[np.float64] | None = None,
+    cy: NDArray[np.float64] | None = None,
+    context: str = "Detections",
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64], bool]:
+    """Validate explicit tabular draw keys or derive canonical keys from tangent ``(cx, cy)``."""
+    present = [col for col in _TABULAR_DRAW_KEY_COLUMNS if col in det_df.columns]
+    if 0 < len(present) < len(_TABULAR_DRAW_KEY_COLUMNS):
+        missing = [col for col in _TABULAR_DRAW_KEY_COLUMNS if col not in det_df.columns]
+        raise ValueError(f"{context} table has partial tabular draw-key columns; missing {missing}.")
+
+    if len(present) == len(_TABULAR_DRAW_KEY_COLUMNS):
+        cols: list[NDArray[np.int64]] = []
+        for col_name in _TABULAR_DRAW_KEY_COLUMNS:
+            raw_col = det_df[col_name]
+            if not isinstance(raw_col, pd.Series):
+                raise ValueError(f"{context} table contains duplicate {col_name!r} columns.")
+            cols.append(series_to_int64(raw_col, name=f"{context} draw-key column {col_name!r}"))
+        cell_i, cell_j, slot = cols
+        if slot.size > 0 and int(np.min(slot)) < 0:
+            raise ValueError(f"{context} '_draw_slot' values must be non-negative.")
+        _validate_unique_draw_keys(
+            (cell_i, cell_j, slot),
+            label="(_draw_cell_i, _draw_cell_j, _draw_slot)",
+            context=context,
+        )
+        return cell_i, cell_j, slot, False
+
+    if psf_sigma is None or not math.isfinite(psf_sigma) or psf_sigma <= 0.0:
+        raise CompatibilityError(
+            f"{context} keyless draw-key derivation requires finite positive visit.psf_sigma."
+        )
+    if cx is None or cy is None:
+        if sampler.obstable is None:
+            raise CompatibilityError(f"{context} keyless draw-key derivation requires sampler.obstable.")
+        ra, dec = _extract_sky_coords(det_df, context=context)
+        cx, cy = sampler.sky_to_tangent(ra, dec, obs_idx)
+
+    delta = LATTICE_SPACING_SIGMA * psf_sigma
+    cell_i, cell_j = KeyedSampler._checked_lattice_indices(cx / delta, cy / delta, offset=0.0)
+    slot = assign_draw_slots(cell_i, cell_j, cx, cy)
+    return cell_i, cell_j, slot, True
