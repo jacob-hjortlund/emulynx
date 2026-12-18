@@ -5,10 +5,12 @@ from __future__ import annotations
 import functools
 import hashlib
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from lightcurvelynx.obstable.obs_table import ObsTable
 from numpy.typing import ArrayLike, NDArray
 from scipy.special import ndtri
@@ -1241,3 +1243,36 @@ class KeyedSampler:
         ra0, dec0 = self._lookup_visit_pointings(obs_b)
         x, y = sky_to_tangent(ra_arr, dec_arr, ra0, dec0)
         return self._eval_noise_field_sample(x, y, obs_b)
+
+
+def _extract_sky_coords(
+    df: pd.DataFrame, *, context: str = "Detections"
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Validate and extract finite 1D ``(ra, dec)`` float64 arrays (``dec`` in ``[-90, 90]``)."""
+    for col_name in ("ra", "dec"):
+        if col_name not in df.columns:
+            raise ValueError(f"{context} table must provide 'ra' and 'dec' columns.")
+        if not isinstance(df[col_name], pd.Series):
+            raise ValueError(f"{context} table contains duplicate {col_name!r} columns.")
+    ra = coerce_float64_array(df["ra"], name=f"{context} column 'ra'")
+    dec = coerce_float64_array(df["dec"], name=f"{context} column 'dec'")
+    if ra.size > 0 and not (bool(np.all(np.isfinite(ra))) and bool(np.all(np.isfinite(dec)))):
+        raise ValueError(f"{context} 'ra' and 'dec' values must be finite.")
+    if dec.size > 0 and (bool(np.any(dec < -90.0)) or bool(np.any(dec > 90.0))):
+        raise ValueError(f"{context} 'dec' values must lie in [-90, 90] deg.")
+    return ra, dec
+
+
+def _validate_unique_draw_keys(
+    key_coords: Sequence[NDArray[np.int64]], *, label: str, context: str = "Detections"
+) -> None:
+    """Verify per-detection integer key tuples are unique within a single scene-visit."""
+    if not key_coords or key_coords[0].size <= 1:
+        return
+    order = np.lexsort(tuple(reversed(key_coords)))
+    same = np.ones(key_coords[0].size - 1, dtype=np.bool_)
+    for coord in key_coords:
+        sorted_c = coord[order]
+        same &= sorted_c[1:] == sorted_c[:-1]
+    if bool(np.any(same)):
+        raise ValueError(f"{context} table contains duplicate {label} keys within a single visit.")
