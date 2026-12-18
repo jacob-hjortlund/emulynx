@@ -21,6 +21,15 @@ from ._validation import (
     require_int,
     series_to_int64,
 )
+from .exceptions import RegionBorderError
+from .hats_io import (
+    _sky_to_unit_vectors_canon,
+    angular_separation_arcsec,
+    angular_separation_arcsec_unit,
+    canonicalize_sky_coords,
+    objects_in_region_mask,
+    sky_to_unit_vectors,
+)
 from .pipeline_emulator import SceneExecutionResult
 from .sampler import sky_to_tangent
 from .workspace import (
@@ -315,6 +324,7 @@ class _AssembledObject:
     """Intermediate per-object record accumulated across scenes prior to deterministic ranking."""
 
     scene_id: int
+    scene_res_idx: int
     scene_min_truth_id: int
     local_object_id: int | None
     promoted_history_det_idx: int | None
@@ -593,6 +603,63 @@ def _extract_sort_key(
     return (f_mjd, f_obs, safe_f_ra, safe_f_dec, safe_o_ra, safe_o_dec, scene_min_truth_id, local_key_tie)
 
 
+def _validate_object_within_margin(
+    *,
+    scene_id: int,
+    local_object_id: int | None,
+    obj_ra: float,
+    obj_dec: float,
+    comp_ra_canon: NDArray[np.float64],
+    comp_dec_canon: NDArray[np.float64],
+    comp_xyz: NDArray[np.float64] | None,
+    margin: float,
+    margin_limit: float,
+) -> None:
+    """Validate that an assembled object has valid coordinates within ``margin`` of its scene."""
+    if not (math.isfinite(obj_ra) and math.isfinite(obj_dec)):
+        raise RegionBorderError(
+            f"Object (scene_id={scene_id}, local_object_id={local_object_id}) has non-finite "
+            f"final coordinates (ra={obj_ra}, dec={obj_dec}) [deg] and cannot be assigned to a region."
+        )
+    if obj_dec < -90.0 or obj_dec > 90.0:
+        raise RegionBorderError(
+            f"Object (scene_id={scene_id}, local_object_id={local_object_id}) has out-of-range "
+            f"declination dec={obj_dec} deg (expected [-90, 90])."
+        )
+    if comp_ra_canon.size == 0:
+        raise RegionBorderError(
+            f"Object (scene_id={scene_id}, local_object_id={local_object_id}) at "
+            f"(ra={obj_ra}, dec={obj_dec}) belongs to a scene with zero components "
+            f"(cannot satisfy margin={margin} arcsec)."
+        )
+    if margin == 0.0:
+        # At zero margin, require exact canonicalized coordinate-pair equality against at least
+        # one scene component so 1-ULP shifts across a HEALPix edge never round to d_min == 0.0
+        # and silently drop during region containment filtering.
+        obj_ra_c, obj_dec_c = canonicalize_sky_coords(obj_ra, obj_dec)
+        exact_match = bool(np.any((comp_ra_canon == obj_ra_c) & (comp_dec_canon == obj_dec_c)))
+        if not exact_match:
+            d_min = float(
+                np.min(angular_separation_arcsec(obj_ra_c, obj_dec_c, comp_ra_canon, comp_dec_canon))
+            )
+            raise RegionBorderError(
+                f"Object (scene_id={scene_id}, local_object_id={local_object_id}) at "
+                f"(ra={obj_ra:.17g}, dec={obj_dec:.17g}) does not match any scene component "
+                f"under margin=0.0 arcsec (d_min={d_min:.6e} arcsec)."
+            )
+        return
+
+    assert comp_xyz is not None
+    obj_xyz = sky_to_unit_vectors(obj_ra, obj_dec)
+    d_min = float(np.min(angular_separation_arcsec_unit(obj_xyz, comp_xyz)))
+    if d_min > margin_limit:
+        raise RegionBorderError(
+            f"Object (scene_id={scene_id}, local_object_id={local_object_id}) at "
+            f"(ra={obj_ra:.6f}, dec={obj_dec:.6f}) lies {d_min:.6f} arcsec from all scene "
+            f"components, exceeding margin={margin:.6f} arcsec."
+        )
+
+
 def assemble_region_output(
     scene_results: Sequence[SceneExecutionResult],
     *,
@@ -601,6 +668,7 @@ def assemble_region_output(
     stamp_size: int,
     region: tuple[int, int],
     n_stages: int,
+    margin: float | None = None,
 ) -> tuple[NestedFrame, list[list[ResolvedPayload]]]:
     """Assemble a region's canonical blinded-ready ``NestedFrame`` and resolved stage payloads.
 
@@ -616,10 +684,18 @@ def assemble_region_output(
     stamp_size : int
         Square cutout width in pixels [px].
     region : tuple of (int, int)
-        ``(healpix_order, healpix_pixel)`` identifier used to encode ``object_id``.
+        ``(healpix_order, healpix_pixel)`` identifier used to encode ``object_id`` and
+        filter surviving objects when ``margin`` is provided.
     n_stages : int
         Total number of stages in ``PipelineEmulator.stages`` (for indexing the returned
         per-stage ``ResolvedPayload`` buckets).
+    margin : float, optional
+        Sky border margin in arcseconds [arcsec]. When provided (not ``None``), every
+        assembled object is validated to have finite ``(ra, dec)`` within ``margin`` of
+        at least one component of its scene (raising :class:`~emulynx.RegionBorderError`
+        otherwise), and only objects landing inside ``region`` (along with their
+        deferred payloads) are retained. When ``None``, border validation and spatial
+        filtering are skipped.
 
     Returns
     -------
@@ -638,10 +714,20 @@ def assemble_region_output(
     Raises
     ------
     ValueError
-        If ``detection_links`` is invalid, a forced row references an unknown
-        ``local_object_id``, or duplicate ``(local_object_id, obs_idx)`` rows appear.
+        If ``margin`` is invalid, ``detection_links`` is invalid, a forced row
+        references an unknown ``local_object_id``, or duplicate
+        ``(local_object_id, obs_idx)`` rows appear.
+    RegionBorderError
+        If ``margin`` is not ``None`` and any assembled object has non-finite or
+        out-of-range coordinates, belongs to a 0-component scene, or lies farther than
+        ``margin`` arcseconds from every component of its scene.
     """
     region_order, region_pixel = region
+    margin_f: float | None = None
+    margin_limit: float = 0.0
+    if margin is not None:
+        margin_f = require_float(margin, name="margin", min_val=0.0)
+        margin_limit = 0.0 if margin_f == 0.0 else margin_f * (1.0 + 1e-9) + 1e-9
 
     # Partition declared stage-added ColumnSpecs by output level.
     obj_stage_cols: list[ColumnSpec] = [c for c in declared_columns if c.row_kind == "object"]
@@ -671,7 +757,7 @@ def assemble_region_output(
     assembled_objects: list[_AssembledObject] = []
     scene_payload_records: list[tuple[int, list[_PendingPayload]]] = []
 
-    for scene_res in scene_results:
+    for scene_pos, scene_res in enumerate(scene_results):
         hist_det = _apply_detection_links(
             scene_res.history._detections_view(),
             scene_res.objects,
@@ -701,26 +787,16 @@ def assemble_region_output(
         scene_min_tid = (
             int(comp_df["truth_id"].min()) if (has_objects_or_unassoc and len(comp_df) > 0) else -1
         )
-        scene_obs_by_visit = (
-            _group_positive_obs_by_visit(scene_res.components.observations) if has_objects_or_unassoc else {}
-        )
-        truth_row_by_id: dict[int, dict[str, Any]] = {}
-        if has_objects_or_unassoc and len(comp_df) > 0:
-            for tid, cls_lbl, part_v, row_v, gid in zip(
-                comp_df["truth_id"].to_numpy(dtype=np.int64).tolist(),
-                comp_df["class_label"].astype(str).tolist(),
-                comp_df["part"].to_numpy(dtype=np.int64).tolist(),
-                comp_df["row"].to_numpy(dtype=np.int64).tolist(),
-                comp_df["group_id"].astype(str).tolist(),
-                strict=True,
-            ):
-                truth_row_by_id[tid] = {
-                    "truth_id": tid,
-                    "class_label": cls_lbl,
-                    "part": part_v,
-                    "row": row_v,
-                    "group_id": gid,
-                }
+        scene_comp_ra_c = np.empty(0, dtype=np.float64)
+        scene_comp_dec_c = np.empty(0, dtype=np.float64)
+        scene_comp_xyz: NDArray[np.float64] | None = None
+        if has_objects_or_unassoc and margin_f is not None and len(comp_df) > 0:
+            scene_comp_ra_c, scene_comp_dec_c = canonicalize_sky_coords(
+                comp_df["ra"].to_numpy(dtype=np.float64),
+                comp_df["dec"].to_numpy(dtype=np.float64),
+            )
+            if margin_f > 0.0:
+                scene_comp_xyz = _sky_to_unit_vectors_canon(scene_comp_ra_c, scene_comp_dec_c)
 
         forced_by_oid: dict[int, list[dict[str, Any]]] = {}
         if len(hist_forced) > 0:
@@ -773,6 +849,18 @@ def assemble_region_output(
                 f_list = forced_by_oid.get(oid, [])
                 obj_ra = _scalar_float_or_nan(rec, "ra")
                 obj_dec = _scalar_float_or_nan(rec, "dec")
+                if margin_f is not None:
+                    _validate_object_within_margin(
+                        scene_id=scene_res.scene_id,
+                        local_object_id=oid,
+                        obj_ra=obj_ra,
+                        obj_dec=obj_dec,
+                        comp_ra_canon=scene_comp_ra_c,
+                        comp_dec_canon=scene_comp_dec_c,
+                        comp_xyz=scene_comp_xyz,
+                        margin=margin_f,
+                        margin_limit=margin_limit,
+                    )
                 lc_rows, detected_by_obs = _build_lightcurve_rows_for_object(
                     scene_id=scene_res.scene_id,
                     local_object_id=oid,
@@ -814,14 +902,6 @@ def assemble_region_output(
                 for col in obj_stage_cols:
                     top_vals[col.name] = rec.get(col.name, None)
 
-                truth_rows = _compute_truth_rows_for_object(
-                    lc_rows=lc_rows,
-                    truth_row_by_id=truth_row_by_id,
-                    obs_by_visit=scene_obs_by_visit,
-                    visit_meta_cache=visit_meta_cache,
-                    obstable=obstable,
-                    stamp_size=stamp_size,
-                )
                 obj_nested: dict[str, list[dict[str, Any]]] = {
                     tbl_spec.name: nested_by_table_oid.get(tbl_spec.name, {}).get(oid, [])
                     for tbl_spec in nested_stage_cols
@@ -835,13 +915,14 @@ def assemble_region_output(
                 assembled_objects.append(
                     _AssembledObject(
                         scene_id=scene_res.scene_id,
+                        scene_res_idx=scene_pos,
                         scene_min_truth_id=scene_min_tid,
                         local_object_id=oid,
                         promoted_history_det_idx=None,
                         sort_key=sort_key,
                         top_values=top_vals,
                         lc_rows=lc_rows,
-                        truth_rows=truth_rows,
+                        truth_rows=[],
                         nested_rows=obj_nested,
                         detected_by_obs=detected_by_obs,
                         history_det_indices=[h_idx for h_idx, _ in d_list],
@@ -866,6 +947,18 @@ def assemble_region_output(
         for promo_ord, (h_idx, rec) in enumerate(unassociated_dets):
             det_ra = _scalar_float_or_nan(rec, "ra")
             det_dec = _scalar_float_or_nan(rec, "dec")
+            if margin_f is not None:
+                _validate_object_within_margin(
+                    scene_id=scene_res.scene_id,
+                    local_object_id=None,
+                    obj_ra=det_ra,
+                    obj_dec=det_dec,
+                    comp_ra_canon=scene_comp_ra_c,
+                    comp_dec_canon=scene_comp_dec_c,
+                    comp_xyz=scene_comp_xyz,
+                    margin=margin_f,
+                    margin_limit=margin_limit,
+                )
             mjd_val = float(rec["mjd"])
             lc_rows, detected_by_obs = _build_lightcurve_rows_for_object(
                 scene_id=scene_res.scene_id,
@@ -888,14 +981,6 @@ def assemble_region_output(
             for col in obj_stage_cols:
                 top_vals[col.name] = None
 
-            truth_rows = _compute_truth_rows_for_object(
-                lc_rows=lc_rows,
-                truth_row_by_id=truth_row_by_id,
-                obs_by_visit=scene_obs_by_visit,
-                visit_meta_cache=visit_meta_cache,
-                obstable=obstable,
-                stamp_size=stamp_size,
-            )
             obj_nested = {tbl_spec.name: [] for tbl_spec in nested_stage_cols}
             sort_key = _extract_sort_key(
                 lc_rows=lc_rows,
@@ -906,13 +991,14 @@ def assemble_region_output(
             assembled_objects.append(
                 _AssembledObject(
                     scene_id=scene_res.scene_id,
+                    scene_res_idx=scene_pos,
                     scene_min_truth_id=scene_min_tid,
                     local_object_id=None,
                     promoted_history_det_idx=h_idx,
                     sort_key=sort_key,
                     top_values=top_vals,
                     lc_rows=lc_rows,
-                    truth_rows=truth_rows,
+                    truth_rows=[],
                     nested_rows=obj_nested,
                     detected_by_obs=detected_by_obs,
                     history_det_indices=[h_idx],
@@ -920,6 +1006,58 @@ def assemble_region_output(
             )
 
         scene_payload_records.append((scene_res.scene_id, list(scene_res.deferred_payloads)))
+
+    # Apply region pixel containment filter before truth matching, ranking, and payload resolution.
+    if margin_f is not None and assembled_objects:
+        obj_ras = np.array([o.top_values["ra"] for o in assembled_objects], dtype=np.float64)
+        obj_decs = np.array([o.top_values["dec"] for o in assembled_objects], dtype=np.float64)
+        keep_mask = objects_in_region_mask(obj_ras, obj_decs, region)
+        assembled_objects = [
+            obj for obj, keep in zip(assembled_objects, keep_mask.tolist(), strict=True) if keep
+        ]
+
+    # Compute rotated-stamp truth rows lazily only for surviving in-region objects.
+    scene_truth_cache: dict[
+        int,
+        tuple[
+            dict[int, tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]],
+            dict[int, dict[str, Any]],
+        ],
+    ] = {}
+    for obj in assembled_objects:
+        ctx = scene_truth_cache.get(obj.scene_res_idx)
+        if ctx is None:
+            sr_comp = scene_results[obj.scene_res_idx].components
+            c_df = sr_comp.components
+            obs_map = _group_positive_obs_by_visit(sr_comp.observations)
+            t_map: dict[int, dict[str, Any]] = {}
+            if len(c_df) > 0:
+                for tid, cls_lbl, part_v, row_v, gid in zip(
+                    c_df["truth_id"].to_numpy(dtype=np.int64).tolist(),
+                    c_df["class_label"].astype(str).tolist(),
+                    c_df["part"].to_numpy(dtype=np.int64).tolist(),
+                    c_df["row"].to_numpy(dtype=np.int64).tolist(),
+                    c_df["group_id"].astype(str).tolist(),
+                    strict=True,
+                ):
+                    t_map[tid] = {
+                        "truth_id": tid,
+                        "class_label": cls_lbl,
+                        "part": part_v,
+                        "row": row_v,
+                        "group_id": gid,
+                    }
+            ctx = (obs_map, t_map)
+            scene_truth_cache[obj.scene_res_idx] = ctx
+        obs_by_visit, truth_row_by_id = ctx
+        obj.truth_rows = _compute_truth_rows_for_object(
+            lc_rows=obj.lc_rows,
+            truth_row_by_id=truth_row_by_id,
+            obs_by_visit=obs_by_visit,
+            visit_meta_cache=visit_meta_cache,
+            obstable=obstable,
+            stamp_size=stamp_size,
+        )
 
     # Deterministically rank all surviving region objects and assign encoded int64 object_ids.
     assembled_objects.sort(key=lambda item: item.sort_key)
