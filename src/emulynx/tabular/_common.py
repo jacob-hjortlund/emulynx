@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable
 
 import numpy as np
+import pandas as pd
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import ArrayLike, NDArray
 
@@ -13,7 +14,7 @@ from .._validation import coerce_float64_array
 from ..exceptions import CompatibilityError
 from ..sampler import check_psf_sigma_compatibility
 from ..stages import _validate_obstable_pixel_scale, _validate_obstable_pointing
-from ..workspace import VisitContext, Workspace
+from ..workspace import VisitContext, Workspace, empty_detections_frame
 
 _COMPAT_TEST_FLUXES: tuple[float, ...] = (0.0, 100.0, 10_000.0)
 _FLUX_EVAL_CHUNK_SIZE: int = 4096
@@ -25,6 +26,12 @@ class _DisjointSet:
     def __init__(self, size: int) -> None:
         """Initialize ``size`` singleton sets ``0..size-1``."""
         self.parent: list[int] = list(range(size))
+
+    def add_labels(self, count: int) -> int:
+        """Append ``count`` new singleton sets and return the first new label index."""
+        start = len(self.parent)
+        self.parent.extend(range(start, start + count))
+        return start
 
     def find(self, a: int) -> int:
         """Return the canonical representative root of element ``a``."""
@@ -228,6 +235,12 @@ def _sigma_f_array(
     return np.asarray(err.reshape(orig_shape), dtype=np.float64)
 
 
+def _sigma_f_scalar(sigma_f: Callable[[ArrayLike], NDArray[np.float64]], flux_val: float) -> float:
+    """Invoke ``sigma_f`` for one scalar flux using a length-1 1D float64 array."""
+    out = _sigma_f_array(sigma_f, np.array([flux_val], dtype=np.float64))
+    return float(out[0])
+
+
 def _canonicalize_components(
     comp_x: ArrayLike,
     comp_y: ArrayLike,
@@ -426,3 +439,12 @@ def _sym2x2_eigh(a: float, b: float, d: float) -> tuple[float, float, float, flo
         v2x = -v1y
         v2y = v1x
     return lam1, lam2, v1x, v1y, v2x, v2y
+
+
+def _empty_tabular_detections_frame() -> pd.DataFrame:
+    """Return an empty ``detections`` DataFrame including tabular ``_draw_cell_*`` key columns."""
+    df = empty_detections_frame()
+    df["_draw_cell_i"] = pd.Series([], dtype=np.int64)
+    df["_draw_cell_j"] = pd.Series([], dtype=np.int64)
+    df["_draw_slot"] = pd.Series([], dtype=np.int64)
+    return df
