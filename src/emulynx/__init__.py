@@ -29,6 +29,7 @@ from .stages import (
     StaticLightStage,
     TemplatesStage,
 )
+from .tabular import GaussianCandidates, GaussianDetection, GaussianMeasurement
 from .workspace import (
     ColumnSpec,
     DetectionRowRef,
@@ -59,6 +60,9 @@ __all__ = [
     "ForcedPhotometryStage",
     "ForcedSelectionStage",
     "FriendsOfFriendsScenes",
+    "GaussianCandidates",
+    "GaussianDetection",
+    "GaussianMeasurement",
     "GaussianPSFModel",
     "KeyedSampler",
     "MeasurementStage",
