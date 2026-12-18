@@ -14,6 +14,7 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.obstable.opsim import OpSim
 from scipy import integrate, stats
 
+from emulynx.exceptions import CompatibilityError
 from emulynx.sampler import (
     _NOISE_FIELD_NORM,
     _STENCIL_DI,
@@ -26,6 +27,7 @@ from emulynx.sampler import (
     TAPER_OUTER_SIGMA,
     KeyedSampler,
     NoiseFieldSample,
+    _resolve_tabular_draw_keys,
     _taper_weights,
     _taper_weights_and_derivatives,
     _u64_to_normal,
@@ -930,3 +932,39 @@ def test_noise_field_derivatives_peak_memory_below_50mb(simple_obstable: ObsTabl
         tracemalloc.stop()
 
     assert peak_bytes < 50 * 1024 * 1024, f"Peak memory {peak_bytes / (1024**2):.1f} MB exceeded 50 MB"
+
+
+def test_resolve_tabular_draw_keys(simple_obstable: ObsTable) -> None:
+    """_resolve_tabular_draw_keys derives canonical keys and validates obstable, psf_sigma, and coords."""
+    sampler = KeyedSampler(17, "meas_test", obstable=simple_obstable)
+    sigma_v = float(compute_psf_sigma(simple_obstable, np.array([0], dtype=np.int64))[0])
+    tx = np.array([-2.1 * sigma_v, -2.05 * sigma_v, 1.4 * sigma_v], dtype=np.float64)
+    ty = np.array([-1.1 * sigma_v, -1.08 * sigma_v, 0.9 * sigma_v], dtype=np.float64)
+    ra_k, dec_k = sampler.tangent_to_sky(tx, ty, 0)
+    keyless_df = pd.DataFrame({"ra": ra_k, "dec": dec_k})
+
+    ci, cj, sl, derived = _resolve_tabular_draw_keys(
+        keyless_df, sampler=sampler, obs_idx=0, psf_sigma=sigma_v
+    )
+    ci_ref, cj_ref = sampler.sky_to_cell(ra_k, dec_k, 0)
+    sl_ref = assign_draw_slots(ci_ref, cj_ref, *sampler.sky_to_tangent(ra_k, dec_k, 0))
+    assert derived is True and int(np.max(sl)) >= 1
+    assert np.array_equal(ci, ci_ref) and np.array_equal(cj, cj_ref) and np.array_equal(sl, sl_ref)
+
+    with pytest.raises(ValueError, match="missing"):
+        _resolve_tabular_draw_keys(
+            keyless_df, sampler=sampler, obs_idx=0, psf_sigma=sigma_v, allow_derive=False
+        )
+    with pytest.raises(CompatibilityError, match="obstable"):
+        _resolve_tabular_draw_keys(
+            keyless_df, sampler=KeyedSampler(17, "meas_test"), obs_idx=0, psf_sigma=sigma_v
+        )
+    with pytest.raises(CompatibilityError, match="psf_sigma"):
+        _resolve_tabular_draw_keys(keyless_df, sampler=sampler, obs_idx=0, psf_sigma=None)
+    for bad_df, err_pat in (
+        (pd.DataFrame({"ra": [180.0]}), "ra"),
+        (pd.DataFrame({"ra": [float("nan")], "dec": [0.0]}), "finite"),
+        (pd.DataFrame({"ra": [180.0], "dec": [95.0]}), "90"),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            _resolve_tabular_draw_keys(bad_df, sampler=sampler, obs_idx=0, psf_sigma=sigma_v)
