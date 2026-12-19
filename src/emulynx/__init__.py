@@ -30,6 +30,13 @@ from .stages import (
     TemplatesStage,
 )
 from .tabular import GaussianCandidates, GaussianDetection, GaussianMeasurement
+from .vetting import (
+    ConstantVettingModel,
+    DetectionDraws,
+    VettingModel,
+    VettingStage,
+    VettingStep,
+)
 from .workspace import (
     ColumnSpec,
     DetectionRowRef,
@@ -54,6 +61,8 @@ __all__ = [
     "ColumnSpec",
     "CompatibilityError",
     "ComponentTable",
+    "ConstantVettingModel",
+    "DetectionDraws",
     "DetectionRowRef",
     "DetectionStage",
     "EmulynxError",
@@ -84,6 +93,9 @@ __all__ = [
     "Stage",
     "StaticLightStage",
     "TemplatesStage",
+    "VettingModel",
+    "VettingStage",
+    "VettingStep",
     "VisitContext",
     "Workspace",
     "WorkspaceAccessError",
