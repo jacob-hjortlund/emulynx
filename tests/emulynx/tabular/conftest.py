@@ -20,7 +20,7 @@ from numpy.typing import NDArray
 from emulynx.components import ComponentTable, build_component_table
 from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.sampler import KeyedSampler
-from emulynx.stages import SceneStage, Stage
+from emulynx.stages import DetectionStage, SceneStage, Stage
 from emulynx.workspace import Workspace
 
 
@@ -208,3 +208,31 @@ def run_tabular_stages() -> Callable[..., pd.DataFrame]:
         return captured[0]
 
     return _runner
+
+
+@pytest.fixture
+def make_fixed_detections() -> Callable[..., DetectionStage]:
+    """Return a factory creating a keyless fixed-position ``DetectionStage`` for measurement oracles."""
+
+    def _factory(
+        ra_arr: NDArray[np.float64],
+        dec_arr: NDArray[np.float64],
+        *,
+        snr: float = 25.0,
+    ) -> DetectionStage:
+        class _FixedDetections(DetectionStage):
+            def run(self, work: Workspace) -> None:
+                n = ra_arr.size
+                work["detections"] = pd.DataFrame(
+                    {
+                        "scene_id": np.zeros(n, dtype=np.int64),
+                        "obs_idx": np.zeros(n, dtype=np.int64),
+                        "ra": ra_arr.copy(),
+                        "dec": dec_arr.copy(),
+                        "snr": np.full(n, snr, dtype=np.float64),
+                    }
+                )
+
+        return _FixedDetections()
+
+    return _factory
