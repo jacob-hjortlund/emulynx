@@ -865,3 +865,84 @@ def test_run_scene_visit_order_sigma_f_nested_on_demand_and_payload_filtering(
             emu_nn.run_scene(
                 ct_bad, scene_id=0, region=(0, 0), survey_info=no_noise_survey_info, sampler=nn_sampler
             )
+
+
+def test_pipeline_cross_stage_interaction_radius_check(
+    make_survey_info: Callable[..., SurveyInfo],
+) -> None:
+    """PipelineEmulator.check_compatibility sums stage required_interaction_radius and checks SceneStage."""
+    from emulynx.scenes import FriendsOfFriendsScenes
+    from emulynx.tabular import GaussianCandidates, GaussianDetection
+
+    # seeing=[0.8, 1.5] -> max psf_sigma ~ 0.637" -> 2 * 2.4 * 0.637 ~ 3.058"; stamp_size=2 -> 0.283"
+    info = make_survey_info("cross_check", n_visits=2, pixel_scale=0.2, seeing=[0.8, 1.5])
+
+    class _RadiusStage(Stage):
+        def __init__(self, radius_value: Any) -> None:
+            self._radius_value = radius_value
+
+        def required_interaction_radius(
+            self, survey_info: SurveyInfo, *, stamp_size: int | None = None
+        ) -> float:
+            _ = (survey_info, stamp_size)
+            return self._radius_value  # type: ignore[no-any-return]
+
+        def run(self, work: Workspace) -> None:
+            _ = work
+
+    # (a) deblend=False + custom 1.0" stage needs ~4.06" > 3.0" -> fails naming both stages & worst obs_idx=1.
+    emu_fail = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=3.0),
+            GaussianCandidates(),
+            GaussianDetection(deblend=False),
+            _RadiusStage(1.0),
+        ],
+        stamp_size=2,
+    )
+    with pytest.raises(CompatibilityError) as exc_info:
+        emu_fail.check_compatibility(info)
+    msg = str(exc_info.value)
+    assert "GaussianDetection (stage 2)" in msg
+    assert "_RadiusStage (stage 3)" in msg
+    assert "obs_idx=1" in msg
+
+    # Sufficient interaction_radius passes cleanly.
+    emu_pass = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=4.5),
+            GaussianCandidates(),
+            GaussianDetection(deblend=False),
+            _RadiusStage(1.0),
+        ],
+        stamp_size=2,
+    )
+    emu_pass.check_compatibility(info)
+
+    # (b) deblend=True lowers requirement to 1.0" <= 3.0" and passes.
+    emu_deblend = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=3.0),
+            GaussianCandidates(),
+            GaussianDetection(deblend=True),
+            _RadiusStage(1.0),
+        ],
+        stamp_size=2,
+    )
+    emu_deblend.check_compatibility(info)
+
+    # (c) Singleton SceneStage passes regardless of required radius.
+    emu_singleton = PipelineEmulator(
+        [SceneStage(), GaussianCandidates(), GaussianDetection(deblend=False), _RadiusStage(50.0)],
+        stamp_size=2,
+    )
+    emu_singleton.check_compatibility(info)
+
+    # (d) Invalid required_interaction_radius return values raise CompatibilityError.
+    for bad_r in (-0.5, float("nan"), float("inf"), True):
+        emu_bad = PipelineEmulator(
+            [FriendsOfFriendsScenes(interaction_radius=10.0), _RadiusStage(bad_r)],
+            stamp_size=2,
+        )
+        with pytest.raises(CompatibilityError, match="required_interaction_radius"):
+            emu_bad.check_compatibility(info)

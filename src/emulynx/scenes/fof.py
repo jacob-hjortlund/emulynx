@@ -18,10 +18,12 @@ from ..hats_io import (
     _FULL_SKY_ARCSEC,
     DEFAULT_MAX_HATS_ORDER,
     _canonicalize_1d_sky_coords,
+    _chord_upper_bound,
     _sky_to_unit_vectors_canon,
     angular_separation_arcsec,
     angular_separation_arcsec_unit,
 )
+from ..sampler import compute_psf_sigma
 from ..stages import SceneStage, _validate_obstable_float_col
 
 __all__ = ["FriendsOfFriendsScenes"]
@@ -255,6 +257,55 @@ class FriendsOfFriendsScenes(SceneStage):
                 f"max pixel_scale={max_pixel_scale:.4f} arcsec/px)."
             )
 
+    def check_interaction_radius(
+        self,
+        required_radius: float,
+        *,
+        survey_info: SurveyInfo,
+        details: Sequence[tuple[str, float]] = (),
+    ) -> None:
+        """Verify ``interaction_radius`` covers the summed downstream stage radii.
+
+        Enforces ``interaction_radius >= required_radius`` as a necessary configured
+        lower bound (exact equality is a measure-zero boundary between strict ``<``
+        FoF linking and inclusive ``<=`` association matching).
+
+        Parameters
+        ----------
+        required_radius : float
+            Minimum required interaction radius in arcseconds [arcsec] (``>= 0.0``).
+        survey_info : SurveyInfo
+            Target survey metadata and observation table.
+        details : sequence of (str, float), optional
+            Per-stage ``(stage_label, radius_arcsec)`` breakdown of positive
+            contributions summed to form ``required_radius``.
+
+        Raises
+        ------
+        CompatibilityError
+            If ``interaction_radius < required_radius``.
+        """
+        if self.interaction_radius >= required_radius:
+            return
+        detail_str = f" ({', '.join(f'{lbl}: {r:.4f} arcsec' for lbl, r in details)})" if details else ""
+        psf_note = ""
+        obstable = survey_info.obstable
+        if len(obstable) > 0 and ("psf_footprint" in obstable or "seeing" in obstable):
+            try:
+                psf_sigmas = compute_psf_sigma(obstable, np.arange(len(obstable), dtype=np.int64))
+                worst_idx = int(np.argmax(psf_sigmas))
+                psf_note = (
+                    f"; ObsTable max psf_sigma={float(psf_sigmas[worst_idx]):.4f} arcsec "
+                    f"at obs_idx={worst_idx}"
+                )
+            except ValueError:
+                pass
+        raise CompatibilityError(
+            f"FriendsOfFriendsScenes(interaction_radius={self.interaction_radius:.4f} arcsec) "
+            f"is too small for survey '{survey_info.survey_name}': must be >= {required_radius:.4f} arcsec"
+            f"{detail_str}{psf_note}."
+        )
+
     def group(self, ra: NDArray[np.float64], dec: NDArray[np.float64]) -> NDArray[np.int64]:
         """Assign integer friends-of-friends scene labels for component sky coordinates.
 
@@ -302,7 +353,7 @@ class FriendsOfFriendsScenes(SceneStage):
 
         # Conservative candidate bounds; exact angular verification prevents false positives.
         pair_query_radius = 1.5 * chord_limit * (1.0 + 1e-6) + 4e-15
-        query_ub = chord_limit * (1.0 + 1e-6) + 4e-15
+        query_ub = _chord_upper_bound(self.interaction_radius)
         ambig_tol = 1e-9 * max(1.0, self.interaction_radius) + 1e-9
 
         n_cells = cell_centers.shape[0]

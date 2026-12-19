@@ -549,3 +549,20 @@ def test_obstable_compatibility_hazards_and_precedence() -> None:
     oob_dec._table["dec"] = [95.0]
     with pytest.raises(CompatibilityError, match="dec"):
         emu.check_compatibility(_info(oob_dec))
+
+
+def test_stage_required_interaction_radius_and_scene_stage_check_noop(
+    simple_survey_info: SurveyInfo,
+) -> None:
+    """Base Stage defaults required_interaction_radius to 0.0 and base SceneStage check is a no-op."""
+    stage = Stage()
+    assert stage.required_interaction_radius(simple_survey_info) == 0.0
+    assert stage.required_interaction_radius(simple_survey_info, stamp_size=51) == 0.0
+
+    scene_stage = SceneStage()
+    scene_stage.check_interaction_radius(100.0, survey_info=simple_survey_info)
+    scene_stage.check_interaction_radius(
+        100.0,
+        survey_info=simple_survey_info,
+        details=(("MockStage (stage 1)", 100.0),),
+    )

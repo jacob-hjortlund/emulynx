@@ -133,6 +133,12 @@ def _sin_cos_deg(deg: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray
     return np.asarray(sin_v, dtype=np.float64), np.asarray(cos_v, dtype=np.float64)
 
 
+def _chord_upper_bound(radius_arcsec: float) -> float:
+    """Return conservative 3D unit-sphere chord bound covering exact great-circle ``radius_arcsec``."""
+    theta_rad = min(math.radians(radius_arcsec / 3600.0), math.pi)
+    return 2.0 * math.sin(0.5 * theta_rad) * (1.0 + 1e-6) + 4e-15
+
+
 def _sky_to_unit_vectors_canon(
     ra_c: NDArray[np.float64],
     dec_c: NDArray[np.float64],

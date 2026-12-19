@@ -572,7 +572,13 @@ class PipelineEmulator:
         group_cols: Mapping[str, str] | None = None,
         class_labels: Sequence[str] | None = None,
     ) -> None:
-        """Validate survey metadata and invoke every stage's ``check_compatibility``.
+        """Validate survey metadata, per-stage compatibility, and cross-stage interaction radius.
+
+        Validates required ``ObsTable`` geometry/PSF columns and ``diff_noise_factor``
+        filter coverage, invokes every stage's :meth:`~emulynx.stages.Stage.check_compatibility`,
+        sums positive non-scene :meth:`~emulynx.stages.Stage.required_interaction_radius`
+        contributions, and verifies them via
+        :meth:`~emulynx.stages.SceneStage.check_interaction_radius`.
 
         Parameters
         ----------
@@ -584,6 +590,13 @@ class PipelineEmulator:
             Resolved per-class ``group_cols`` mapping.
         class_labels : sequence of str, optional
             Active class labels present in the current run.
+
+        Raises
+        ------
+        CompatibilityError
+            If ``survey_info``, ``ObsTable`` metadata, ``diff_noise_factor``, any
+            stage's compatibility check, any stage's ``required_interaction_radius``,
+            or the scene stage's ``check_interaction_radius`` fails validation.
         """
         if not isinstance(survey_info, SurveyInfo):
             raise CompatibilityError(
@@ -624,6 +637,24 @@ class PipelineEmulator:
                 output_path=output_path,
                 group_cols=group_cols,
                 class_labels=class_labels,
+            )
+
+        contrib: list[tuple[str, float]] = []
+        for idx, st in enumerate(self._stages[1:], start=1):
+            label = _stage_label(idx, st)
+            r = require_float(
+                st.required_interaction_radius(survey_info, stamp_size=self._stamp_size),
+                name=f"{label}.required_interaction_radius()",
+                min_val=0.0,
+                exc_type=CompatibilityError,
+            )
+            if r > 0.0:
+                contrib.append((label, r))
+        if contrib:
+            self._scene_stage.check_interaction_radius(
+                sum(r for _, r in contrib),
+                survey_info=survey_info,
+                details=tuple(contrib),
             )
 
     def _build_visit_context(

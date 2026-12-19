@@ -366,3 +366,43 @@ def test_fof_check_compatibility_stamp_geometry_and_zero_visit_obstable(
         ObsTable(df_override, pixel_scale={"r": True, "g": True}, survey_name="test_fof"), info_std
     )
     FriendsOfFriendsScenes(10.0).check_compatibility(info_override, stamp_size=51)
+
+
+def test_fof_check_interaction_radius_bounds_and_details(
+    make_survey_info: Callable[..., SurveyInfo],
+) -> None:
+    """FriendsOfFriendsScenes.check_interaction_radius enforces >= bound and formats diagnostics."""
+    info = make_survey_info("fof_diag", n_visits=3, pixel_scale=0.2, seeing=[0.7, 1.5, 0.9])
+    fof = FriendsOfFriendsScenes(interaction_radius=5.0)
+
+    # Pass when interaction_radius >= required_radius (including exact equality).
+    fof.check_interaction_radius(0.0, survey_info=info)
+    fof.check_interaction_radius(5.0, survey_info=info, details=(("StageA (stage 1)", 5.0),))
+
+    # Fail when interaction_radius < required_radius, reporting survey, breakdown, and worst obs_idx=1.
+    with pytest.raises(CompatibilityError) as exc_info:
+        fof.check_interaction_radius(
+            6.5,
+            survey_info=info,
+            details=(("GaussianDetection (stage 2)", 5.5), ("BipartiteAssociation (stage 3)", 1.0)),
+        )
+    msg = str(exc_info.value)
+    assert "fof_diag" in msg
+    assert "GaussianDetection (stage 2)" in msg
+    assert "BipartiteAssociation (stage 3)" in msg
+    assert "obs_idx=1" in msg
+    assert "psf_sigma=" in msg
+
+    # Clean handling with details=() and with ObsTable lacking PSF metadata or having 0 visits.
+    with pytest.raises(CompatibilityError, match="fof_diag"):
+        fof.check_interaction_radius(6.5, survey_info=info, details=())
+
+    df_no_psf = pd.DataFrame({"ra": [180.0], "dec": [0.0], "time": [60000.0], "filter": ["r"]})
+    info_no_psf = _wrap_obstable(ObsTable(df_no_psf, pixel_scale=0.2, survey_name="no_psf"), info)
+    with pytest.raises(CompatibilityError, match="no_psf") as no_psf_exc:
+        fof.check_interaction_radius(6.5, survey_info=info_no_psf, details=(("Assoc (stage 1)", 6.5),))
+    assert "obs_idx=" not in str(no_psf_exc.value)
+
+    info_empty = make_survey_info("empty_fof", n_visits=0, pixel_scale=0.2)
+    with pytest.raises(CompatibilityError, match="empty_fof"):
+        fof.check_interaction_radius(6.5, survey_info=info_empty, details=())

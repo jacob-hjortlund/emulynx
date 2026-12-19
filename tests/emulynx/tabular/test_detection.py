@@ -753,3 +753,26 @@ def test_footprint_rotated_negative_quadrants_and_tiled_parity(
     )
     assert fp_chain.shape == (n_chain,)
     assert int(np.unique(fp_chain).size) == n_chain
+
+
+def test_gaussian_detection_required_interaction_radius(
+    make_tabular_survey: Callable[..., SurveyInfo],
+    make_survey_info: Callable[..., SurveyInfo],
+) -> None:
+    """GaussianDetection reports 2 * grow * max(psf_sigma) when merging footprints and 0.0 otherwise."""
+    info = make_tabular_survey(seeing=[0.7, 1.4, 0.9], pixel_scale=0.2, noise_level=10.0)
+    max_psf_sigma = float(np.max(compute_psf_sigma(info.obstable, np.arange(len(info.obstable)))))
+
+    det_merge = GaussianDetection(footprint_grow_nsigma=2.4, deblend=False)
+    assert det_merge.required_interaction_radius(info) == pytest.approx(2.0 * 2.4 * max_psf_sigma)
+    assert det_merge.required_interaction_radius(info, stamp_size=51) == pytest.approx(
+        2.0 * 2.4 * max_psf_sigma
+    )
+
+    assert GaussianDetection(footprint_grow_nsigma=2.4, deblend=True).required_interaction_radius(info) == 0.0
+    assert (
+        GaussianDetection(footprint_grow_nsigma=0.0, deblend=False).required_interaction_radius(info) == 0.0
+    )
+
+    empty_info = make_survey_info("empty_det", n_visits=0, pixel_scale=0.2)
+    assert det_merge.required_interaction_radius(empty_info) == 0.0

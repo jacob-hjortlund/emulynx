@@ -8,13 +8,14 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import ArrayLike, NDArray
 from scipy.ndimage import distance_transform_edt
 from scipy.ndimage import label as ndimage_label
 from scipy.spatial import cKDTree
 
 from .._validation import coerce_float64_array, has_default_range_index, require_float
-from ..sampler import KeyedSampler, _extract_sky_coords, _resolve_tabular_draw_keys
+from ..sampler import KeyedSampler, _extract_sky_coords, _resolve_tabular_draw_keys, compute_psf_sigma
 from ..stages import DetectionStage
 from ..workspace import VisitContext, Workspace
 from ._common import (
@@ -1060,6 +1061,39 @@ class GaussianDetection(_TabularStageMixin, DetectionStage):
         if not isinstance(deblend, bool | np.bool_):
             raise TypeError(f"deblend must be a bool, got {type(deblend).__name__}.")
         self.deblend: bool = bool(deblend)
+
+    def required_interaction_radius(
+        self,
+        survey_info: SurveyInfo,
+        *,
+        stamp_size: int | None = None,
+    ) -> float:
+        """Return baseline footprint-merge interaction radius [arcsec] for ``survey_info``.
+
+        When ``deblend=False`` and ``survey_info.obstable`` has at least one visit,
+        returns ``2 * footprint_grow_nsigma * max(psf_sigma)`` as a necessary
+        configured lower bound (flux-dependent above-threshold footprint growth and
+        centroid climb are runtime-dependent). Returns ``0.0`` when ``deblend=True``,
+        ``footprint_grow_nsigma == 0.0``, or the observation table is empty.
+
+        Parameters
+        ----------
+        survey_info : SurveyInfo
+            Target survey metadata and observation table.
+        stamp_size : int, optional
+            Unused square cutout width [px] from the ``Stage`` protocol.
+
+        Returns
+        -------
+        float
+            Non-negative footprint-merge interaction radius in arcseconds [arcsec].
+        """
+        _ = stamp_size
+        if self.deblend or self.footprint_grow_nsigma == 0.0 or len(survey_info.obstable) == 0:
+            return 0.0
+        obstable = survey_info.obstable
+        psf_sigmas = compute_psf_sigma(obstable, np.arange(len(obstable), dtype=np.int64))
+        return 2.0 * self.footprint_grow_nsigma * float(np.max(psf_sigmas))
 
     def _merge_detected_footprints(
         self,

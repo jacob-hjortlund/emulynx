@@ -431,6 +431,33 @@ def empty_objects_frame() -> pd.DataFrame:
     return _EMPTY_PRODUCT_FRAMES["objects"].copy(deep=True)
 
 
+def _build_new_objects_frame(
+    *,
+    scene_id: int,
+    new_oids: NDArray[np.int64],
+    ra: NDArray[np.float64],
+    dec: NDArray[np.float64],
+    ra_err: NDArray[np.float64] | None,
+    dec_err: NDArray[np.float64] | None,
+    visit_mjd: float,
+) -> pd.DataFrame:
+    """Build a canonical-schema ``objects`` DataFrame for newly spawned objects."""
+    n_new = new_oids.shape[0]
+    return pd.DataFrame(
+        {
+            "scene_id": np.full(n_new, scene_id, dtype=np.int64),
+            "local_object_id": new_oids,
+            "ra": ra,
+            "dec": dec,
+            "ra_err": np.full(n_new, np.nan, dtype=np.float64) if ra_err is None else ra_err,
+            "dec_err": np.full(n_new, np.nan, dtype=np.float64) if dec_err is None else dec_err,
+            "n_detections": np.ones(n_new, dtype=np.int64),
+            "first_mjd": np.full(n_new, visit_mjd, dtype=np.float64),
+            "last_mjd": np.full(n_new, visit_mjd, dtype=np.float64),
+        }
+    )
+
+
 def empty_detection_links_frame() -> pd.DataFrame:
     """Return an empty ``detection_links`` DataFrame for multi-block per-scene association."""
     return _EMPTY_PRODUCT_FRAMES["detection_links"].copy(deep=True)

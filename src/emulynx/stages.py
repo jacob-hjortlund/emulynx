@@ -28,6 +28,7 @@ from .workspace import (
     ProductSpec,
     ResolvedPayload,
     Workspace,
+    _build_new_objects_frame,
     _extract_nonnull_int64,
     _safe_concat_frames,
     empty_candidates_frame,
@@ -264,6 +265,34 @@ class Stage:
             Active class labels present in the run's simulation inputs.
         """
 
+    def required_interaction_radius(
+        self,
+        survey_info: SurveyInfo,
+        *,
+        stamp_size: int | None = None,
+    ) -> float:
+        """Return baseline interaction radius [arcsec] contributed by this stage.
+
+        Used by :meth:`~emulynx.pipeline_emulator.PipelineEmulator.check_compatibility`
+        to verify that the pipeline's :class:`SceneStage` covers the configured sum of
+        footprint-merging and association radii across downstream stages.
+
+        Parameters
+        ----------
+        survey_info : SurveyInfo
+            Target survey metadata, observation table, passbands, and noise model.
+        stamp_size : int, optional
+            Square cutout width in pixels [px] configured on ``PipelineEmulator``.
+
+        Returns
+        -------
+        float
+            Non-negative baseline interaction radius contribution in arcseconds
+            [arcsec] (``0.0`` by default).
+        """
+        _ = (survey_info, stamp_size)
+        return 0.0
+
     def run(self, work: Workspace) -> None:
         """Execute this stage against a per-scene ``Workspace``.
 
@@ -328,6 +357,32 @@ class SceneStage(Stage):
         self.max_order: int = require_int(
             max_order, name="max_order", min_val=0, max_val=MAX_HATS_ORDER, exc_type=ValueError
         )
+
+    def check_interaction_radius(
+        self,
+        required_radius: float,
+        *,
+        survey_info: SurveyInfo,
+        details: Sequence[tuple[str, float]] = (),
+    ) -> None:
+        """Validate that this scene grouper covers ``required_radius`` [arcsec].
+
+        The base :class:`SceneStage` assigns singleton scenes (non-interacting
+        components) and therefore performs no check; spatial scene groupers such as
+        :class:`~emulynx.scenes.FriendsOfFriendsScenes` override this hook to
+        enforce their configured linking radius.
+
+        Parameters
+        ----------
+        required_radius : float
+            Minimum required interaction radius in arcseconds [arcsec] (``>= 0.0``).
+        survey_info : SurveyInfo
+            Target survey metadata and observation table.
+        details : sequence of (str, float), optional
+            Per-stage ``(stage_label, radius_arcsec)`` breakdown of positive
+            contributions summed to form ``required_radius``.
+        """
+        _ = (required_radius, survey_info, details)
 
     def group(self, ra: NDArray[np.float64], dec: NDArray[np.float64]) -> NDArray[np.int64]:
         """Assign a 1D integer scene label to every active component.
@@ -483,24 +538,22 @@ class AssociationStage(Stage):
         det_df["local_object_id"] = pd.Series(new_oids, dtype=pd.Int64Dtype())
 
         mjd_val = float(work.visit.mjd) if work.visit is not None else float("nan")
-        ra_vals, dec_vals, ra_err_vals, dec_err_vals = (
+        ra_vals, dec_vals = (
             det_df[col].to_numpy(dtype=np.float64)
             if col in det_df.columns
             else np.full(n_det, np.nan, dtype=np.float64)
-            for col in ("ra", "dec", "ra_err", "dec_err")
+            for col in ("ra", "dec")
         )
-        new_objects = pd.DataFrame(
-            {
-                "scene_id": np.full(n_det, work.scene.scene_id, dtype=np.int64),
-                "local_object_id": new_oids,
-                "ra": ra_vals,
-                "dec": dec_vals,
-                "ra_err": ra_err_vals,
-                "dec_err": dec_err_vals,
-                "n_detections": np.ones(n_det, dtype=np.int64),
-                "first_mjd": np.full(n_det, mjd_val, dtype=np.float64),
-                "last_mjd": np.full(n_det, mjd_val, dtype=np.float64),
-            }
+        ra_err_vals = det_df["ra_err"].to_numpy(dtype=np.float64) if "ra_err" in det_df.columns else None
+        dec_err_vals = det_df["dec_err"].to_numpy(dtype=np.float64) if "dec_err" in det_df.columns else None
+        new_objects = _build_new_objects_frame(
+            scene_id=work.scene.scene_id,
+            new_oids=new_oids,
+            ra=ra_vals,
+            dec=dec_vals,
+            ra_err=ra_err_vals,
+            dec_err=dec_err_vals,
+            visit_mjd=mjd_val,
         )
         work["detections"] = det_df
         work["objects"] = new_objects if len(objects) == 0 else _safe_concat_frames([objects, new_objects])
