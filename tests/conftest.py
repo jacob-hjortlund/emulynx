@@ -2,14 +2,53 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import multiprocessing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
+from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
+from lightcurvelynx.obstable.obs_table import ObsTable
 from nested_pandas import NestedFrame
+
+
+@pytest.fixture
+def simple_obstable() -> ObsTable:
+    """Return a 5-visit ObsTable spanning mid-latitudes, RA wraparound, and high Dec."""
+    seeing = np.array([0.7, 0.9, 0.6, 1.1, 0.8], dtype=np.float64)
+    pixel_scale = 0.2
+    psf_footprint = GAUSS_EFF_AREA2FWHM_SQ * (seeing / pixel_scale) ** 2
+    table = pd.DataFrame(
+        {
+            "ra": [180.0, 359.95, 0.05, 120.0, 240.0],
+            "dec": [0.0, -25.0, 15.0, 89.0, -89.0],
+            "time": [60000.0, 60001.0, 60002.0, 60003.0, 60004.0],
+            "filter": ["r", "g", "i", "r", "z"],
+            "seeing": seeing,
+            "psf_footprint": psf_footprint,
+        }
+    )
+    return ObsTable(table, pixel_scale=pixel_scale, survey_name="test_survey")
+
+
+@pytest.fixture
+def seeing_only_obstable() -> ObsTable:
+    """Return a 3-visit ObsTable with seeing (arcsec) only and no psf_footprint."""
+    table = pd.DataFrame(
+        {
+            "ra": [10.0, 20.0, 30.0],
+            "dec": [-10.0, 0.0, 10.0],
+            "time": [60010.0, 60011.0, 60012.0],
+            "filter": ["g", "r", "i"],
+            "seeing": [0.7, 0.9, 1.2],
+        }
+    )
+    return ObsTable(table, survey_name="seeing_only")
 
 
 def _build_nested_frame(
@@ -141,6 +180,68 @@ def obs_dict() -> Callable[..., dict[str, Any]]:
 def comp_row() -> Callable[..., dict[str, Any]]:
     """Return a factory constructing one synthetic outer NestedFrame component row dict."""
     return _comp_row
+
+
+class _SpawnPoolManager:
+    """Lazy session-scoped ``spawn`` ``ProcessPoolExecutor`` with automatic crash recovery."""
+
+    def __init__(self, max_workers: int = 2) -> None:
+        self._max_workers = max_workers
+        self._pool: ProcessPoolExecutor | None = None
+
+    def _is_healthy(self, *, probe: bool) -> bool:
+        """Return True if the live pool is neither broken nor shut down."""
+        if self._pool is None:
+            return False
+        if getattr(self._pool, "_broken", False) or getattr(self._pool, "_shutdown_thread", False):
+            return False
+        if not probe:
+            return True
+        try:
+            return self._pool.submit(int, 0).result(timeout=60) == 0
+        except (BrokenProcessPool, RuntimeError, TimeoutError):
+            return False
+
+    def get(self) -> ProcessPoolExecutor:
+        """Return a live ``spawn`` pool, creating or recreating it on demand."""
+        if self._pool is None:
+            self._pool = ProcessPoolExecutor(
+                max_workers=self._max_workers, mp_context=multiprocessing.get_context("spawn")
+            )
+            return self._pool
+        if not self._is_healthy(probe=True):
+            self.close(wait=False)
+            self._pool = ProcessPoolExecutor(
+                max_workers=self._max_workers, mp_context=multiprocessing.get_context("spawn")
+            )
+        assert self._pool is not None
+        return self._pool
+
+    def close(self, *, wait: bool = True) -> None:
+        """Shut down and discard the current pool if present."""
+        if self._pool is not None:
+            try:
+                self._pool.shutdown(wait=wait, cancel_futures=True)
+            finally:
+                self._pool = None
+
+
+@pytest.fixture(scope="session")
+def _spawn_pool_manager() -> Iterator[_SpawnPoolManager]:
+    """Provide one lazy session-wide manager for the shared ``spawn`` process pool."""
+    manager = _SpawnPoolManager(max_workers=2)
+    try:
+        yield manager
+    finally:
+        manager.close()
+
+
+@pytest.fixture
+def spawn_pool(_spawn_pool_manager: _SpawnPoolManager) -> Iterator[ProcessPoolExecutor]:
+    """Yield a live shared ``spawn`` ``ProcessPoolExecutor`` (pass directly, never ``with``)."""
+    yield _spawn_pool_manager.get()
+    if not _spawn_pool_manager._is_healthy(probe=False):
+        _spawn_pool_manager.close()
 
 
 @pytest.fixture
