@@ -1,8 +1,11 @@
 """Closed-form circular-Gaussian tabular emulation stages and public calibration helpers."""
 
 from .candidates import GaussianCandidates, find_gaussian_candidates
+from .detection import GaussianDetection, merge_gaussian_footprints
 
 __all__ = [
     "GaussianCandidates",
+    "GaussianDetection",
     "find_gaussian_candidates",
+    "merge_gaussian_footprints",
 ]

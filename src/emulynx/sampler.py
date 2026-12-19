@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,7 +24,9 @@ from ._validation import (
     require_float,
     require_int,
     require_nonempty_str,
+    series_to_int64,
 )
+from .exceptions import CompatibilityError
 
 __all__ = [
     "FWHM_TO_SIGMA",
@@ -1102,3 +1104,88 @@ class KeyedSampler:
         x, y, obs_b = self._project_sky(ra, dec, obs_idx)
         out = self._eval_noise_field(x, y, obs_b, derivatives=True)
         return NoiseFieldSample(*(np.asarray(out[k], dtype=np.float64) for k in range(6)))
+
+
+_TABULAR_DRAW_KEY_COLUMNS: tuple[str, str, str] = ("_draw_cell_i", "_draw_cell_j", "_draw_slot")
+
+
+def _extract_sky_coords(
+    df: pd.DataFrame, *, context: str = "Detections"
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Validate and extract finite 1D ``(ra, dec)`` float64 arrays (``dec`` in ``[-90, 90]``)."""
+    for col_name in ("ra", "dec"):
+        if col_name not in df.columns:
+            raise ValueError(f"{context} table must provide 'ra' and 'dec' columns.")
+    ra = coerce_float64_array(df["ra"], name=f"{context} column 'ra'")
+    dec = coerce_float64_array(df["dec"], name=f"{context} column 'dec'")
+    if ra.size > 0 and not (bool(np.all(np.isfinite(ra))) and bool(np.all(np.isfinite(dec)))):
+        raise ValueError(f"{context} 'ra' and 'dec' values must be finite.")
+    if dec.size > 0 and (bool(np.any(dec < -90.0)) or bool(np.any(dec > 90.0))):
+        raise ValueError(f"{context} 'dec' values must lie in [-90, 90] deg.")
+    return ra, dec
+
+
+def _validate_unique_draw_keys(
+    key_coords: Sequence[NDArray[np.int64]], *, label: str, context: str = "Detections"
+) -> None:
+    """Verify per-detection integer key tuples are unique within a single scene-visit."""
+    if not key_coords or key_coords[0].size <= 1:
+        return
+    order = np.lexsort(tuple(reversed(key_coords)))
+    same = np.ones(key_coords[0].size - 1, dtype=np.bool_)
+    for coord in key_coords:
+        sorted_c = coord[order]
+        same &= sorted_c[1:] == sorted_c[:-1]
+    if bool(np.any(same)):
+        raise ValueError(f"{context} table contains duplicate {label} keys within a single visit.")
+
+
+def _resolve_tabular_draw_keys(
+    det_df: pd.DataFrame,
+    *,
+    sampler: KeyedSampler,
+    obs_idx: int,
+    psf_sigma: float | None,
+    cx: NDArray[np.float64] | None = None,
+    cy: NDArray[np.float64] | None = None,
+    context: str = "Detections",
+    allow_derive: bool = True,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64], bool]:
+    """Validate explicit tabular draw keys or derive canonical keys from tangent ``(cx, cy)``."""
+    present = [col for col in _TABULAR_DRAW_KEY_COLUMNS if col in det_df.columns]
+    if 0 < len(present) < len(_TABULAR_DRAW_KEY_COLUMNS):
+        missing = [col for col in _TABULAR_DRAW_KEY_COLUMNS if col not in det_df.columns]
+        raise ValueError(f"{context} table has partial tabular draw-key columns; missing {missing}.")
+    if len(present) == 0 and not allow_derive:
+        raise ValueError(
+            f"{context} table is missing required tabular draw-key columns {list(_TABULAR_DRAW_KEY_COLUMNS)}."
+        )
+
+    if len(present) == len(_TABULAR_DRAW_KEY_COLUMNS):
+        cell_i, cell_j, slot = (
+            series_to_int64(det_df[col], name=f"{context} draw-key column {col!r}")
+            for col in _TABULAR_DRAW_KEY_COLUMNS
+        )
+        if slot.size > 0 and int(np.min(slot)) < 0:
+            raise ValueError(f"{context} '_draw_slot' values must be non-negative.")
+        _validate_unique_draw_keys(
+            (cell_i, cell_j, slot),
+            label="(_draw_cell_i, _draw_cell_j, _draw_slot)",
+            context=context,
+        )
+        return cell_i, cell_j, slot, False
+
+    if psf_sigma is None or not math.isfinite(psf_sigma) or psf_sigma <= 0.0:
+        raise CompatibilityError(
+            f"{context} keyless draw-key derivation requires finite positive visit.psf_sigma."
+        )
+    if cx is None or cy is None:
+        if sampler.obstable is None:
+            raise CompatibilityError(f"{context} keyless draw-key derivation requires sampler.obstable.")
+        ra, dec = _extract_sky_coords(det_df, context=context)
+        cx, cy = sampler.sky_to_tangent(ra, dec, obs_idx)
+
+    delta = LATTICE_SPACING_SIGMA * psf_sigma
+    cell_i, cell_j = KeyedSampler._checked_lattice_indices(cx / delta, cy / delta, offset=0.0)
+    slot = assign_draw_slots(cell_i, cell_j, cx, cy)
+    return cell_i, cell_j, slot, True
