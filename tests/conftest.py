@@ -19,7 +19,7 @@ from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
 from lightcurvelynx.noise_models.base_noise_models import ConstantFluxNoiseModel
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
-from nested_pandas import NestedFrame
+from nested_pandas import NestedDtype, NestedFrame
 
 from emulynx.components import ComponentTable, build_component_table
 from emulynx.sampler import KeyedSampler
@@ -374,6 +374,152 @@ def no_noise_survey_info(simple_obstable: ObsTable) -> SurveyInfo:
     )
     info.noise_model = None
     return info
+
+
+@pytest.fixture
+def make_survey_info() -> Callable[..., SurveyInfo]:
+    """Return a parameterized factory constructing synthetic photometric ``SurveyInfo``s."""
+
+    def _factory(
+        name: str = "lsst",
+        *,
+        n_visits: int = 2,
+        pixel_scale: float = 0.2,
+        ra_center: float = 180.0,
+        dec_center: float = 0.0,
+        rotation: Sequence[float] | None = None,
+        filters: Sequence[str] | None = None,
+        seeing: float | Sequence[float] = 0.8,
+        noise_err: float | None = 10.0,
+    ) -> SurveyInfo:
+        if n_visits == 0:
+            table = pd.DataFrame(
+                {
+                    "ra": pd.Series([], dtype=np.float64),
+                    "dec": pd.Series([], dtype=np.float64),
+                    "time": pd.Series([], dtype=np.float64),
+                    "filter": pd.Series([], dtype=object),
+                    "seeing": pd.Series([], dtype=np.float64),
+                    "psf_footprint": pd.Series([], dtype=np.float64),
+                }
+            )
+            band_names: tuple[str, ...] = ("r", "g") if filters is None else tuple(dict.fromkeys(filters))
+        else:
+            seeing_arr = (
+                np.full(n_visits, float(seeing), dtype=np.float64)
+                if isinstance(seeing, int | float)
+                else np.asarray(seeing, dtype=np.float64)
+            )
+            psf_footprint = GAUSS_EFF_AREA2FWHM_SQ * (seeing_arr / pixel_scale) ** 2
+            flt_list = (
+                ["r" if i % 2 == 0 else "g" for i in range(n_visits)] if filters is None else list(filters)
+            )
+            rot_list = [0.0] * n_visits if rotation is None else list(rotation)
+            table = pd.DataFrame(
+                {
+                    "ra": [ra_center + 0.01 * i for i in range(n_visits)],
+                    "dec": [dec_center for _ in range(n_visits)],
+                    "time": [60000.0 + float(i) for i in range(n_visits)],
+                    "filter": flt_list,
+                    "seeing": seeing_arr,
+                    "psf_footprint": psf_footprint,
+                    "rotation": rot_list,
+                }
+            )
+            band_names = tuple(dict.fromkeys(flt_list))
+        obstable = ObsTable(table, pixel_scale=pixel_scale, survey_name=name)
+        info = SurveyInfo(
+            obstable=obstable,
+            passbands=_make_test_passbands(band_names),
+            noise_model=ConstantFluxNoiseModel(10.0 if noise_err is None else noise_err),
+            validate=noise_err is not None,
+        )
+        if noise_err is None:
+            info.noise_model = None
+        return info
+
+    return _factory
+
+
+def _assert_emulated_catalogs_equal(
+    left: NestedFrame,
+    right: NestedFrame,
+    *,
+    ignore_object_id_and_order: bool = False,
+    ignore_truth_ids: bool = False,
+) -> None:
+    """Assert exact column-by-column equality of two emulated ``NestedFrame`` catalogs."""
+    assert list(left.columns) == list(right.columns)
+    assert len(left) == len(right)
+    nested_cols = [c for c in left.columns if isinstance(left[c].dtype, NestedDtype)]
+    assert nested_cols == [c for c in right.columns if isinstance(right[c].dtype, NestedDtype)]
+
+    if ignore_object_id_and_order:
+        sort_cols = ["first_mjd", "last_mjd", "ra", "dec", "n_detections"]
+        l_ord = left.sort_values(sort_cols, kind="mergesort").reset_index(drop=True)
+        r_ord = right.sort_values(sort_cols, kind="mergesort").reset_index(drop=True)
+    else:
+        l_ord = left.reset_index(drop=True)
+        r_ord = right.reset_index(drop=True)
+
+    drop_outer = [*nested_cols, *(["object_id"] if (ignore_object_id_and_order or ignore_truth_ids) else [])]
+    pd.testing.assert_frame_equal(
+        l_ord.drop(columns=drop_outer),
+        r_ord.drop(columns=drop_outer),
+        check_exact=True,
+        check_dtype=True,
+    )
+    for ncol in nested_cols:
+        assert l_ord[ncol].dtype == r_ord[ncol].dtype
+        arr_l = pa.array(l_ord[ncol].array)
+        arr_r = pa.array(r_ord[ncol].array)
+        if isinstance(arr_l, pa.ChunkedArray):
+            arr_l = arr_l.combine_chunks()
+        if isinstance(arr_r, pa.ChunkedArray):
+            arr_r = arr_r.combine_chunks()
+        if ncol == "truth" and ignore_truth_ids:
+            assert arr_l.type == arr_r.type and len(arr_l) == len(arr_r)
+            for i in range(len(l_ord)):
+                sub_l = l_ord[ncol].iloc[i]
+                sub_r = r_ord[ncol].iloc[i]
+                assert list(sub_l.columns) == list(sub_r.columns) and len(sub_l) == len(sub_r)
+                assert sorted(sub_l["class_label"].tolist()) == sorted(sub_r["class_label"].tolist())
+        else:
+            assert arr_l.equals(arr_r), f"Nested column {ncol!r} Arrow mismatch:\n{arr_l}\nvs\n{arr_r}"
+
+
+def _assert_catalog_blinded(frame: NestedFrame) -> None:
+    """Assert dropping ``truth`` removes all truth/internal columns across top and nested tables."""
+    assert "truth" in frame.columns
+    blinded = frame.drop(columns=["truth"])
+    forbidden = {
+        "truth",
+        "truth_id",
+        "class_label",
+        "part",
+        "row",
+        "group_id",
+        "n_components",
+        "component_count",
+    }
+    for col in blinded.columns:
+        assert not col.startswith("_") and col not in forbidden
+    for ncol in blinded.columns:
+        if isinstance(blinded[ncol].dtype, NestedDtype):
+            for sub in blinded[ncol].nest.columns:
+                assert not sub.startswith("_") and sub not in forbidden
+
+
+@pytest.fixture
+def assert_emulated_catalogs_equal() -> Callable[..., None]:
+    """Return a helper asserting exact bit-identity between two emulated ``NestedFrame``s."""
+    return _assert_emulated_catalogs_equal
+
+
+@pytest.fixture
+def assert_catalog_blinded() -> Callable[[NestedFrame], None]:
+    """Return a helper asserting ``frame.drop(columns=['truth'])`` contains zero truth/internal cols."""
+    return _assert_catalog_blinded
 
 
 @pytest.fixture
