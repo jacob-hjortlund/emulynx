@@ -65,9 +65,18 @@ def test_scalar_validators_int_float_str_and_missing() -> None:
 
     assert require_float(np.int64(3), name="x", min_val=0.0, strict_min=True) == 3.0
     assert require_float(0.0, name="x", min_val=0.0, max_val=1.0) == 0.0
+    assert require_float(float("inf"), name="x", min_val=0.0, allow_inf=True) == float("inf")
+    assert require_float(-float("inf"), name="x", allow_inf=True) == -float("inf")
     for bad in (True, np.bool_(False), float("nan"), float("inf"), -float("inf"), "1.0"):
         with pytest.raises(ValueError, match="x"):
             require_float(bad, name="x")
+    for bad_inf in (True, np.bool_(True), float("nan"), "inf"):
+        with pytest.raises(ValueError, match="x"):
+            require_float(bad_inf, name="x", allow_inf=True)
+    with pytest.raises(ValueError, match="x"):
+        require_float(-float("inf"), name="x", min_val=0.0, allow_inf=True)
+    with pytest.raises(ValueError, match="x"):
+        require_float(float("inf"), name="x", max_val=1.0, allow_inf=True)
     with pytest.raises(ValueError, match="x"):
         require_float(0.0, name="x", min_val=0.0, strict_min=True)
     with pytest.raises(ValueError, match="x"):

@@ -1005,6 +1005,218 @@ def _same_chunk_schema(ch: pd.DataFrame, ex: dict[str, Any], ch0: pd.DataFrame, 
     return ch.columns.equals(ch0.columns) and ch.dtypes.equals(ch0.dtypes) and ex.keys() == ex0.keys()
 
 
+def _readonly_view(arr: NDArray[Any]) -> NDArray[Any]:
+    """Return a read-only NumPy view of ``arr`` without modifying ``arr.flags.writeable``."""
+    view = arr.view()
+    view.flags.writeable = False
+    return view
+
+
+def _validate_mjd_bound(val: Any, *, name: str) -> float | None:
+    """Validate an optional MJD window bound accepting finite reals or ``+/-inf``."""
+    return None if val is None else require_float(val, name=name, allow_inf=True)
+
+
+def _is_masked_dtype(dt: Any) -> bool:
+    """Return True if ``dt`` is a pandas ``BaseMaskedDtype`` (nullable int/float/bool)."""
+    return isinstance(dt, pd.core.arrays.masked.BaseMaskedDtype)
+
+
+def _is_masked_numeric_dtype(dt: Any) -> bool:
+    """Return True if ``dt`` is a pandas nullable numeric/integer ``BaseMaskedDtype``."""
+    return _is_masked_dtype(dt) and dt.numpy_dtype.kind in ("f", "i", "u")
+
+
+def _masked_parts(ser: pd.Series) -> tuple[NDArray[Any], NDArray[np.bool_]]:
+    """Return underlying ``(data, na_mask)`` NumPy arrays for a pandas masked Series."""
+    ea = ser.array
+    return np.asarray(ea._data), np.asarray(ea._mask, dtype=np.bool_)
+
+
+def _series_to_readonly_array(ser: pd.Series) -> tuple[NDArray[Any], NDArray[np.bool_] | None]:
+    """Convert a pandas Series into read-only ``(values, valid_mask | None)`` NumPy arrays."""
+    dt = ser.dtype
+    if isinstance(dt, np.dtype):
+        arr = ser.to_numpy(copy=False)
+        if dt == np.dtype(object):
+            na = pd.isna(ser).to_numpy(dtype=np.bool_)
+            valid = _readonly_view(~na) if bool(na.any()) else None
+            return _readonly_view(arr), valid
+        return _readonly_view(arr), None
+    if _is_masked_dtype(dt):
+        data, na = _masked_parts(ser)
+        if bool(na.any()):
+            if data.dtype.kind == "f":
+                data = data.copy()
+                data[na] = np.nan
+            return _readonly_view(data), _readonly_view(~na)
+        return _readonly_view(data), None
+    if isinstance(dt, pd.ArrowDtype):
+        pa_type = dt.pyarrow_dtype
+        na = ser.isna().to_numpy(dtype=np.bool_)
+        has_na = bool(na.any())
+        valid = _readonly_view(~na) if has_na else None
+        if pa.types.is_floating(pa_type):
+            arr = ser.to_numpy(dtype=np.dtype(pa_type.to_pandas_dtype()), na_value=np.nan)
+            return _readonly_view(arr), valid
+        if pa.types.is_integer(pa_type):
+            np_dt = np.dtype(pa_type.to_pandas_dtype())
+            arr = ser.to_numpy(dtype=np_dt, na_value=0) if has_na else ser.to_numpy(dtype=np_dt)
+            return _readonly_view(arr), valid
+        if pa.types.is_boolean(pa_type):
+            arr = ser.to_numpy(dtype=np.bool_, na_value=False)
+            return _readonly_view(arr), valid
+        return _readonly_view(ser.to_numpy(dtype=object)), valid
+    na = ser.isna().to_numpy(dtype=np.bool_)
+    valid = _readonly_view(~na) if bool(na.any()) else None
+    return _readonly_view(ser.to_numpy(dtype=object, na_value=None)), valid
+
+
+def _col_buffer_spec(
+    ch0: pd.DataFrame, ex0: dict[str, Any], col: str
+) -> tuple[bool, Any, np.dtype[Any], bool] | None:
+    """Return ``(from_extra, pandas_dtype, np_dtype, nullable)`` for bufferable columns, else ``None``."""
+    if col in ex0:
+        if col == "filter":
+            return None
+        dt_ex = np.dtype(np.int64) if col in ("scene_id", "obs_idx") else np.dtype(np.float64)
+        return True, dt_ex, dt_ex, False
+    if col in ch0.columns:
+        dt = ch0[col].dtype
+        if isinstance(dt, np.dtype) and dt.kind in ("f", "i", "u"):
+            return False, dt, dt, False
+        if _is_masked_numeric_dtype(dt):
+            return False, dt, dt.numpy_dtype, True
+    return None
+
+
+class _ColumnBuffer:
+    """Amortized-O(1) geometric-growth column buffer for homogeneous ``SceneHistory`` numeric columns."""
+
+    __slots__ = (
+        "_col",
+        "_from_extra",
+        "_pandas_dtype",
+        "_np_dtype",
+        "_nullable",
+        "_is_float",
+        "_data",
+        "_valid",
+        "_len",
+        "_cap",
+        "_synced_chunks",
+    )
+
+    def __init__(
+        self,
+        col: str,
+        *,
+        from_extra: bool,
+        pandas_dtype: Any,
+        np_dtype: np.dtype[Any],
+        nullable: bool,
+    ) -> None:
+        self._col = col
+        self._from_extra = from_extra
+        self._pandas_dtype = pandas_dtype
+        self._np_dtype = np_dtype
+        self._nullable = nullable
+        self._is_float = np_dtype.kind == "f"
+        self._data: NDArray[Any] = np.empty(0, dtype=np_dtype)
+        self._valid: NDArray[np.bool_] | None = None
+        self._len: int = 0
+        self._cap: int = 0
+        self._synced_chunks: int = 0
+
+    def _ensure_capacity(self, needed: int) -> None:
+        """Grow backing arrays geometrically to hold at least ``needed`` rows."""
+        if needed <= self._cap:
+            return
+        new_cap = max(16, self._cap * 2, needed)
+        new_data = np.empty(new_cap, dtype=self._np_dtype)
+        if self._len > 0:
+            new_data[: self._len] = self._data[: self._len]
+        self._data = new_data
+        if self._valid is not None:
+            new_valid = np.ones(new_cap, dtype=np.bool_)
+            if self._len > 0:
+                new_valid[: self._len] = self._valid[: self._len]
+            self._valid = new_valid
+        self._cap = new_cap
+
+    def sync(self, chunks: Sequence[pd.DataFrame], extras: Sequence[dict[str, Any]]) -> None:
+        """Ingest newly appended homogeneous chunks into the growable backing arrays."""
+        n_chunks = len(chunks)
+        if self._synced_chunks >= n_chunks:
+            return
+        add_rows = sum(len(chunks[i]) for i in range(self._synced_chunks, n_chunks))
+        self._ensure_capacity(self._len + add_rows)
+        off = self._len
+        col = self._col
+        if self._from_extra:
+            for i in range(self._synced_chunks, n_chunks):
+                n = len(chunks[i])
+                self._data[off : off + n] = extras[i][col]
+                off += n
+        elif not self._nullable:
+            for i in range(self._synced_chunks, n_chunks):
+                n = len(chunks[i])
+                self._data[off : off + n] = chunks[i][col].to_numpy(copy=False)
+                off += n
+        else:
+            for i in range(self._synced_chunks, n_chunks):
+                ch = chunks[i]
+                n = len(ch)
+                src_data, src_mask = _masked_parts(ch[col])
+                dst = self._data[off : off + n]
+                dst[:] = src_data
+                if bool(src_mask.any()):
+                    if self._is_float:
+                        dst[src_mask] = np.nan
+                    if self._valid is None:
+                        self._valid = np.ones(self._cap, dtype=np.bool_)
+                    self._valid[off : off + n] = ~src_mask
+                elif self._valid is not None:
+                    self._valid[off : off + n] = True
+                off += n
+        self._len = off
+        self._synced_chunks = n_chunks
+
+    def all_values(self) -> NDArray[Any]:
+        """Return internal populated values slice covering all synced rows."""
+        return self._data[: self._len]
+
+    def select_readonly(
+        self, sel: slice | NDArray[np.bool_]
+    ) -> tuple[NDArray[Any], NDArray[np.bool_] | None]:
+        """Return read-only ``(values, valid_mask | None)`` selected by slice or boolean mask."""
+        is_slice = isinstance(sel, slice)
+        raw = self._data[: self._len][sel]
+        vals = _readonly_view(raw) if is_slice else raw
+        if not is_slice:
+            vals.flags.writeable = False
+        if self._valid is None or vals.size == 0:
+            return vals, None
+        v_raw = self._valid[: self._len][sel]
+        if bool(v_raw.all()):
+            return vals, None
+        if is_slice:
+            return vals, _readonly_view(v_raw)
+        v_raw.flags.writeable = False
+        return vals, v_raw
+
+    def select_series(self, sel: slice | NDArray[np.bool_]) -> pd.Series:
+        """Return an isolated deep-copied ``pandas.Series`` selected by slice or boolean mask."""
+        arr_copy = np.array(self._data[: self._len][sel], copy=True)
+        v_sub = None if self._valid is None else self._valid[: self._len][sel]
+        idx = pd.RangeIndex(arr_copy.shape[0])
+        if not self._nullable:
+            return pd.Series(arr_copy, dtype=self._pandas_dtype, index=idx, name=self._col)
+        na_mask = np.zeros(arr_copy.shape[0], dtype=np.bool_) if v_sub is None else ~v_sub
+        ea = self._pandas_dtype.construct_array_type()(arr_copy, na_mask, copy=False)
+        return pd.Series(ea, index=idx, name=self._col)
+
+
 def _consolidate_history_chunks(
     chunks: Sequence[pd.DataFrame],
     extras: Sequence[dict[str, Any]],
@@ -1050,6 +1262,8 @@ class SceneHistory:
         self._det_chunks: list[pd.DataFrame] = []
         self._det_extras: list[dict[str, Any]] = []
         self._det_homogeneous: bool = True
+        self._det_mjd_sorted: bool = True
+        self._det_last_mjd: float = -math.inf
         self._forced_chunks: list[pd.DataFrame] = []
         self._forced_extras: list[dict[str, Any]] = []
         self._forced_homogeneous: bool = True
@@ -1060,6 +1274,7 @@ class SceneHistory:
         self._forced_cache_n: int = 0
         self._det_summary: dict[int, tuple[int, float, float]] = {}
         self._det_summary_err: Exception | None = None
+        self._col_buffers: dict[str, _ColumnBuffer] = {}
         self._col_cache: dict[tuple[str, ...], tuple[int, pd.DataFrame]] = {}
 
     def _detections_view(self) -> pd.DataFrame:
@@ -1093,6 +1308,108 @@ class SceneHistory:
             )
             self._forced_cache_n = n_chunks
         return self._forced_cache
+
+    def _get_col_buffer(self, col: str) -> _ColumnBuffer | None:
+        """Return a synced ``_ColumnBuffer`` for ``col`` if homogeneous and bufferable, else ``None``."""
+        if not self._det_homogeneous or not self._det_chunks:
+            return None
+        buf = self._col_buffers.get(col)
+        if buf is None:
+            spec = _col_buffer_spec(self._det_chunks[0], self._det_extras[0], col)
+            if spec is None:
+                return None
+            from_extra, pandas_dtype, np_dtype, nullable = spec
+            buf = _ColumnBuffer(
+                col,
+                from_extra=from_extra,
+                pandas_dtype=pandas_dtype,
+                np_dtype=np_dtype,
+                nullable=nullable,
+            )
+            self._col_buffers[col] = buf
+        buf.sync(self._det_chunks, self._det_extras)
+        return buf
+
+    def _project_fallback_df(self, cols: tuple[str, ...]) -> pd.DataFrame:
+        """Consolidate ``cols`` through ``_col_cache`` for heterogeneous or non-bufferable columns."""
+        n_chunks = len(self._det_chunks)
+        cached = self._col_cache.get(cols)
+        cached_n, proj_df = (0, None) if cached is None else cached
+        if cached_n < n_chunks:
+            proj_df = _consolidate_history_chunks(
+                self._det_chunks,
+                self._det_extras,
+                proj_df,
+                cached_n,
+                homogeneous=self._det_homogeneous,
+                cols=cols,
+            )
+            self._col_cache[cols] = (n_chunks, proj_df)
+        assert proj_df is not None
+        return proj_df
+
+    def _resolve_mjd_window(self, min_mjd: float | None, max_mjd: float | None) -> slice | NDArray[np.bool_]:
+        """Resolve inclusive ``[min_mjd, max_mjd]`` bounds to a row ``slice`` or boolean mask."""
+        if min_mjd is None and max_mjd is None:
+            return slice(0, self._det_count)
+        mjd_buf = self._get_col_buffer("mjd")
+        if mjd_buf is not None:
+            mjd_raw = mjd_buf.all_values()
+            mjd_f64 = mjd_raw if mjd_raw.dtype == np.float64 else mjd_raw.astype(np.float64, copy=False)
+        else:
+            mjd_ser = self._project_fallback_df(("mjd",))["mjd"]
+            mjd_f64 = coerce_float64_array(mjd_ser, name="history.detections.mjd")
+        if self._det_mjd_sorted:
+            lo = 0 if min_mjd is None else int(np.searchsorted(mjd_f64, min_mjd, side="left"))
+            hi = self._det_count if max_mjd is None else int(np.searchsorted(mjd_f64, max_mjd, side="right"))
+            return slice(lo, max(lo, hi))
+        mask = np.ones(self._det_count, dtype=np.bool_)
+        if min_mjd is not None:
+            mask &= mjd_f64 >= min_mjd
+        if max_mjd is not None:
+            mask &= mjd_f64 <= max_mjd
+        return mask
+
+    def _partition_requested_cols(
+        self, cols: tuple[str, ...]
+    ) -> tuple[dict[str, _ColumnBuffer], tuple[str, ...]]:
+        """Split requested columns into synced ``_ColumnBuffer``s and consolidated fallback columns."""
+        if not self._det_homogeneous:
+            return {}, cols
+        ch0, ex0 = self._det_chunks[0], self._det_extras[0]
+        bufs: dict[str, _ColumnBuffer] = {}
+        fallback: list[str] = []
+        for col in cols:
+            if col not in ex0 and col not in ch0.columns:
+                continue
+            buf = self._get_col_buffer(col)
+            if buf is not None:
+                bufs[col] = buf
+            else:
+                fallback.append(col)
+        return bufs, tuple(fallback)
+
+    def _prepare_detection_projection(
+        self,
+        columns: Sequence[str],
+        min_mjd: float | None,
+        max_mjd: float | None,
+    ) -> tuple[
+        tuple[str, ...],
+        slice | NDArray[np.bool_] | None,
+        dict[str, _ColumnBuffer],
+        pd.DataFrame | None,
+    ]:
+        """Validate projection args and resolve MJD window, synced buffers, and fallback frame."""
+        cols = normalize_str_tuple(columns, name="columns", deduplicate=True)
+        min_b = _validate_mjd_bound(min_mjd, name="min_mjd")
+        max_b = _validate_mjd_bound(max_mjd, name="max_mjd")
+        if not cols or not self._det_chunks:
+            return cols, None, {}, None
+        window = self._resolve_mjd_window(min_b, max_b)
+        bufs, fallback = self._partition_requested_cols(cols)
+        proj_df = self._project_fallback_df(fallback) if fallback else None
+        return cols, window, bufs, proj_df
 
     @property
     def n_detections(self) -> int:
@@ -1137,53 +1454,132 @@ class SceneHistory:
             raise self._det_summary_err
         return dict(self._det_summary)
 
-    def detection_columns(self, columns: Sequence[str]) -> dict[str, pd.Series]:
-        """Return deep-copied archived detection Series for the requested columns.
+    def detection_columns(
+        self,
+        columns: Sequence[str],
+        *,
+        min_mjd: float | None = None,
+        max_mjd: float | None = None,
+    ) -> dict[str, pd.Series]:
+        """Return deep-copied archived detection Series for the requested columns and MJD window.
 
         Parameters
         ----------
         columns : sequence of str
             Non-string sequence of detection column names to project. Duplicate
             names are deduplicated in first-seen order.
+        min_mjd : float, optional
+            Inclusive lower epoch bound in MJD [days] (finite or ``+/-inf``).
+            When ``None``, no lower bound is applied.
+        max_mjd : float, optional
+            Inclusive upper epoch bound in MJD [days] (finite or ``+/-inf``).
+            When ``None``, no upper bound is applied.
 
         Returns
         -------
         dict of str to pandas.Series
             Mapping ``{col: series}`` for each requested column present in archived
             detections (or in the canonical empty detection schema when no detections
-            are archived), each with a canonical 0-based ``RangeIndex`` and deep-copied
-            data. Columns absent from all archived chunks are omitted.
+            are archived), filtered to rows satisfying ``min_mjd <= mjd <= max_mjd``,
+            each with a canonical 0-based ``RangeIndex``, exact original dtype,
+            ``series.name == col``, and deep-copied data. Columns absent from all
+            archived chunks are omitted.
+
+        Raises
+        ------
+        ValueError
+            If ``columns`` is not a sequence of non-empty strings or if ``min_mjd`` /
+            ``max_mjd`` is boolean, non-numeric, or ``NaN``.
 
         Notes
         -----
-        Consolidates only the requested columns incrementally per column-tuple key
-        for homogeneous histories, falling back to full safe concatenation on any
-        schema or dtype divergence.
+        When both ``min_mjd`` and ``max_mjd`` are ``None``, all archived rows are
+        returned (including any rows with ``NaN`` MJD). When either bound is non-``None``
+        (including ``+/-inf``), rows with ``NaN`` MJD are excluded.
         """
-        cols = normalize_str_tuple(columns, name="columns", deduplicate=True)
+        cols, window, bufs, proj_df = self._prepare_detection_projection(columns, min_mjd, max_mjd)
         if not cols:
             return {}
-        if not self._det_chunks:
+        if window is None:
             return {
                 c: _EMPTY_HISTORY_DET_FRAME[c].copy(deep=True)
                 for c in cols
                 if c in _EMPTY_HISTORY_DET_FRAME.columns
             }
-        n_chunks = len(self._det_chunks)
-        cached = self._col_cache.get(cols)
-        cached_n, proj_df = (0, None) if cached is None else cached
-        if cached_n < n_chunks:
-            proj_df = _consolidate_history_chunks(
-                self._det_chunks,
-                self._det_extras,
-                proj_df,
-                cached_n,
-                homogeneous=self._det_homogeneous,
-                cols=cols,
-            )
-            self._col_cache[cols] = (n_chunks, proj_df)
-        assert proj_df is not None
-        return {c: proj_df[c].copy(deep=True) for c in cols if c in proj_df.columns}
+        out: dict[str, pd.Series] = {}
+        for col in cols:
+            if col in bufs:
+                out[col] = bufs[col].select_series(window)
+            elif proj_df is not None and col in proj_df.columns:
+                s = proj_df[col].iloc[window].copy(deep=True)
+                s.index = pd.RangeIndex(len(s))
+                out[col] = s
+        return out
+
+    def detection_column_arrays(
+        self,
+        columns: Sequence[str],
+        *,
+        min_mjd: float | None = None,
+        max_mjd: float | None = None,
+    ) -> dict[str, tuple[NDArray[Any], NDArray[np.bool_] | None]]:
+        """Return read-only archived detection NumPy arrays for the requested columns and MJD window.
+
+        Parameters
+        ----------
+        columns : sequence of str
+            Non-string sequence of detection column names to project. Duplicate
+            names are deduplicated in first-seen order.
+        min_mjd : float, optional
+            Inclusive lower epoch bound in MJD [days] (finite or ``+/-inf``).
+            When ``None``, no lower bound is applied.
+        max_mjd : float, optional
+            Inclusive upper epoch bound in MJD [days] (finite or ``+/-inf``).
+            When ``None``, no upper bound is applied.
+
+        Returns
+        -------
+        dict of str to (numpy.ndarray, numpy.ndarray or None)
+            Mapping ``{col: (values, valid_mask)}`` for each requested column present
+            in archived detections (or in the canonical empty detection schema when no
+            detections are archived), filtered inclusively to
+            ``min_mjd <= mjd <= max_mjd``. Both ``values`` and ``valid_mask`` (when not
+            ``None``) are read-only NumPy arrays (``flags.writeable is False``);
+            ``valid_mask`` is ``None`` when all returned entries are valid / non-null.
+            When ``valid_mask`` is not ``None``, ``valid_mask[i] == False`` marks
+            missing (``pd.NA`` / ``None``) entries whose placeholder values in
+            ``values`` are ``NaN`` for floating dtypes and arbitrary/zero for integer
+            or boolean dtypes (callers must mask with ``valid_mask``). Columns absent
+            from all archived chunks are omitted.
+
+        Raises
+        ------
+        ValueError
+            If ``columns`` is not a sequence of non-empty strings or if ``min_mjd`` /
+            ``max_mjd`` is boolean, non-numeric, or ``NaN``.
+
+        Notes
+        -----
+        When both ``min_mjd`` and ``max_mjd`` are ``None``, all archived rows are
+        returned (including any rows with ``NaN`` MJD). When either bound is non-``None``
+        (including ``+/-inf``), rows with ``NaN`` MJD are excluded.
+        """
+        cols, window, bufs, proj_df = self._prepare_detection_projection(columns, min_mjd, max_mjd)
+        if not cols:
+            return {}
+        if window is None:
+            return {
+                c: _series_to_readonly_array(_EMPTY_HISTORY_DET_FRAME[c])
+                for c in cols
+                if c in _EMPTY_HISTORY_DET_FRAME.columns
+            }
+        out: dict[str, tuple[NDArray[Any], NDArray[np.bool_] | None]] = {}
+        for col in cols:
+            if col in bufs:
+                out[col] = bufs[col].select_readonly(window)
+            elif proj_df is not None and col in proj_df.columns:
+                out[col] = _series_to_readonly_array(proj_df[col].iloc[window])
+        return out
 
     def _update_det_summary(self, oids: NDArray[np.int64], visit_mjd: float) -> None:
         """Incrementally update per-object detection counts and MJD bounds for one archived chunk."""
@@ -1250,10 +1646,20 @@ class SceneHistory:
                 forced_chunk.index = pd.RangeIndex(len(forced_chunk))
 
         if det_chunk is not None:
-            if self._det_chunks and self._det_homogeneous:
-                self._det_homogeneous = _same_chunk_schema(
-                    det_chunk, det_extra, self._det_chunks[0], self._det_extras[0]
-                )
+            if (
+                self._det_chunks
+                and self._det_homogeneous
+                and not _same_chunk_schema(det_chunk, det_extra, self._det_chunks[0], self._det_extras[0])
+            ):
+                self._det_homogeneous = False
+                self._col_buffers.clear()
+                self._col_cache.clear()
+            mjd_f = float(visit.mjd)
+            if self._det_mjd_sorted:
+                if not math.isfinite(mjd_f) or (self._det_chunks and mjd_f < self._det_last_mjd):
+                    self._det_mjd_sorted = False
+                else:
+                    self._det_last_mjd = mjd_f
             self._det_chunks.append(det_chunk)
             self._det_extras.append(det_extra)
             self._det_count += len(det_chunk)

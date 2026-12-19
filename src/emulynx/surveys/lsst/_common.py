@@ -1,4 +1,4 @@
-"""Shared internal validation, ID-mapping, and score-gating helpers for LSST alert stages."""
+"""Shared internal validation, ID-mapping, score-gating, and window helpers for LSST stages."""
 
 from __future__ import annotations
 
@@ -8,9 +8,14 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
-from ..._validation import coerce_float64_array, require_float, series_to_int64
+from ..._validation import coerce_float64_array, coerce_int64_array, require_float, series_to_int64
 from ...exceptions import CompatibilityError
 from ...workspace import Workspace
+
+
+def _validate_history_window(value: Any) -> float:
+    """Validate a trailing history window [days] accepting finite values ``>= 0.0`` or ``+inf``."""
+    return require_float(value, name="history_window", min_val=0.0, allow_inf=True)
 
 
 def _require_visit_mjd(work: Workspace, *, stage_name: str) -> tuple[float, int]:
@@ -49,6 +54,55 @@ def _sorted_unique_object_ids(
     return oids_sorted, obj_order
 
 
+def _extract_history_oids(
+    raw_oids: NDArray[Any], oid_valid: NDArray[np.bool_] | None
+) -> NDArray[np.int64] | None:
+    """Coerce non-null archived ``local_object_id`` values to ``int64``, or ``None`` if all null."""
+    if raw_oids.dtype == np.bool_:
+        raise ValueError("history.detections.local_object_id must be integer-valued, not bool.")
+    if raw_oids.size == 0:
+        return None
+    if oid_valid is not None:
+        if not bool(oid_valid.any()):
+            return None
+        sub = raw_oids[oid_valid]
+    else:
+        if raw_oids.dtype.kind == "f" and bool(np.all(np.isnan(raw_oids))):
+            return None
+        sub = raw_oids
+    if sub.dtype == np.int64:
+        return sub
+    return coerce_int64_array(sub, name="history.detections.local_object_id", ndim=1, exc_type=ValueError)
+
+
+def _map_oids_to_positions(query_oids: NDArray[np.int64], obj_ids: NDArray[np.int64]) -> NDArray[np.int64]:
+    """Return index in strictly ascending ``obj_ids`` for each entry in ``query_oids`` (``-1`` if absent)."""
+    pos = np.searchsorted(obj_ids, query_oids)
+    in_bounds = pos < obj_ids.size
+    safe_pos = np.minimum(pos, obj_ids.size - 1)
+    matched = in_bounds & (obj_ids[safe_pos] == query_oids)
+    return np.asarray(np.where(matched, pos, -1), dtype=np.int64)
+
+
+def _history_array_to_float64(
+    vals: NDArray[Any],
+    valid_mask: NDArray[np.bool_] | None,
+    *,
+    name: str,
+) -> NDArray[np.float64]:
+    """Convert an archived ``(values, valid_mask)`` pair to ``float64`` with ``NaN`` placeholders."""
+    if vals.dtype == np.float64:
+        return vals
+    if valid_mask is None:
+        return coerce_float64_array(vals, name=name)
+    if vals.dtype == np.bool_:
+        raise ValueError(f"{name} cannot contain booleans.")
+    out = np.full(vals.shape[0], np.nan, dtype=np.float64)
+    if bool(valid_mask.any()):
+        out[valid_mask] = coerce_float64_array(vals[valid_mask], name=name)
+    return out
+
+
 def _score_pass_mask_array(
     values: NDArray[Any] | None,
     valid_mask: NDArray[np.bool_] | None,
@@ -60,13 +114,7 @@ def _score_pass_mask_array(
     """Return boolean mask of rows passing ``score >= min_score`` from raw array and validity mask."""
     if values is None:
         return np.full(n_rows, min_score <= 1.0, dtype=np.bool_)
-    if values.dtype == object and valid_mask is not None:
-        passes = np.zeros(n_rows, dtype=np.bool_)
-        if bool(valid_mask.any()):
-            sub = coerce_float64_array(values[valid_mask], name=f"{context}.score")
-            passes[valid_mask] = np.isfinite(sub) & (sub >= min_score)
-        return passes
-    arr = values if values.dtype == np.float64 else coerce_float64_array(values, name=f"{context}.score")
+    arr = _history_array_to_float64(values, valid_mask, name=f"{context}.score")
     passes = np.isfinite(arr) & (arr >= min_score)
     if valid_mask is not None:
         passes &= valid_mask

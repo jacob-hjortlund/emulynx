@@ -61,14 +61,17 @@ def require_float(
     min_val: float | None = None,
     max_val: float | None = None,
     strict_min: bool = False,
+    allow_inf: bool = False,
     exc_type: type[Exception] = ValueError,
 ) -> float:
-    """Validate a strict non-boolean finite real scalar and optional bounds."""
+    """Validate a strict non-boolean real scalar (finite by default) and optional bounds."""
+    kind = "real number or +/-inf" if allow_inf else "finite real number"
     if isinstance(val, bool | np.bool_) or not isinstance(val, int | float | np.integer | np.floating):
-        raise exc_type(f"{name} must be a finite real number, got {val!r}.")
+        raise exc_type(f"{name} must be a {kind}, got {val!r}.")
     fval = float(val)
-    if not math.isfinite(fval):
-        raise exc_type(f"{name} must be finite, got {fval}.")
+    if math.isnan(fval) or (not allow_inf and not math.isfinite(fval)):
+        msg = f"{name} cannot be NaN." if allow_inf else f"{name} must be finite, got {fval}."
+        raise exc_type(msg)
     if min_val is not None and (fval <= min_val if strict_min else fval < min_val):
         raise exc_type(f"{name} must be {'>' if strict_min else '>='} {min_val}, got {fval}.")
     if max_val is not None and fval > max_val:

@@ -704,6 +704,442 @@ def test_scene_history_heterogeneous_consolidation_atomicity_and_deferred_id_err
             )
 
 
+def test_scene_history_windowed_detection_columns_and_arrays() -> None:
+    """SceneHistory supports inclusive MJD windows, read-only array views, >2**53 Int64, and Float64 NA."""
+    big_a = (1 << 60) + 1
+    big_b = (1 << 60) + 3
+    empty_hist = SceneHistory()
+
+    assert empty_hist.detection_column_arrays(()) == {}
+    empty_arrs = empty_hist.detection_column_arrays(
+        ("mjd", "local_object_id", "filter", "score"), min_mjd=60000.0, max_mjd=60010.0
+    )
+    assert list(empty_arrs.keys()) == ["mjd", "local_object_id", "filter"]
+    assert empty_arrs["mjd"][0].dtype == np.float64 and empty_arrs["mjd"][0].size == 0
+    assert empty_arrs["local_object_id"][0].dtype == np.int64 and empty_arrs["local_object_id"][0].size == 0
+    for vals, valid in empty_arrs.values():
+        assert vals.flags.writeable is False
+        assert valid is None
+
+    empty_cols = empty_hist.detection_columns(("mjd", "score"), min_mjd=60000.0, max_mjd=60010.0)
+    assert list(empty_cols.keys()) == ["mjd"] and len(empty_cols["mjd"]) == 0
+
+    for bad_bound in (True, False, np.bool_(True), float("nan"), "60000"):
+        with pytest.raises(ValueError):
+            empty_hist.detection_columns(("mjd",), min_mjd=bad_bound)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            empty_hist.detection_column_arrays(("mjd",), max_mjd=bad_bound)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="sequence"):
+        empty_hist.detection_column_arrays("mjd")
+
+    hist = SceneHistory()
+    rows = [
+        (0, 60000.0, "g", 10.0, big_a, 0.8),
+        (1, 60010.0, "r", 10.1, pd.NA, pd.NA),
+        (2, 60020.0, "i", 10.2, big_b, 0.4),
+        (3, 60030.0, "z", 10.3, big_a, 0.9),
+    ]
+    for obs_idx, mjd, band, ra, oid, score in rows:
+        visit = VisitContext(obs_idx, mjd, band, 0.2, 0.0, 0.3, None)
+        det = pd.DataFrame(
+            {
+                "ra": np.array([ra], dtype=np.float64),
+                "local_object_id": pd.array([oid], dtype=pd.Int64Dtype()),
+                "score": pd.array([score], dtype=pd.Float64Dtype()),
+            }
+        )
+        hist._append_visit(visit, det, None, None, scene_id=0)
+
+    # Inclusive [min_mjd, max_mjd] window with nullable Int64 (>2**53) and Float64 (pd.NA)
+    win_arrs = hist.detection_column_arrays(
+        ("mjd", "ra", "local_object_id", "score", "absent"), min_mjd=60010.0, max_mjd=60020.0
+    )
+    assert list(win_arrs.keys()) == ["mjd", "ra", "local_object_id", "score"]
+    np.testing.assert_array_equal(win_arrs["mjd"][0], np.array([60010.0, 60020.0]))
+    np.testing.assert_array_equal(win_arrs["ra"][0], np.array([10.1, 10.2]))
+    assert win_arrs["mjd"][1] is None and win_arrs["ra"][1] is None
+
+    oid_vals, oid_valid = win_arrs["local_object_id"]
+    assert oid_vals.dtype == np.int64 and oid_valid is not None
+    assert oid_valid.tolist() == [False, True]
+    assert int(oid_vals[1]) == big_b
+
+    score_vals, score_valid = win_arrs["score"]
+    assert score_vals.dtype == np.float64 and score_valid is not None
+    assert score_valid.tolist() == [False, True]
+    assert math.isnan(float(score_vals[0])) and float(score_vals[1]) == pytest.approx(0.4)
+
+    # Read-only immutability on values and valid masks
+    with pytest.raises(ValueError, match="read-only"):
+        win_arrs["ra"][0][0] = -1.0
+    with pytest.raises(ValueError, match="read-only"):
+        oid_valid[0] = True
+
+    # Slice with no nulls returns valid_mask=None even though another row outside window is NA
+    clean_arrs = hist.detection_column_arrays(("local_object_id", "score"), min_mjd=60020.0, max_mjd=60030.0)
+    assert clean_arrs["local_object_id"][1] is None and clean_arrs["score"][1] is None
+    assert clean_arrs["local_object_id"][0].tolist() == [big_b, big_a]
+
+    # detection_columns preserves exact pandas nullable dtypes, Series.name, >2**53 Int64, and isolation
+    win_cols = hist.detection_columns(
+        ("mjd", "ra", "local_object_id", "score", "filter"), min_mjd=60010.0, max_mjd=60020.0
+    )
+    for col_name, ser in win_cols.items():
+        assert ser.name == col_name
+    assert list(win_cols["mjd"].index) == [0, 1]
+    assert win_cols["local_object_id"].dtype == pd.Int64Dtype()
+    assert pd.isna(win_cols["local_object_id"].iloc[0]) and int(win_cols["local_object_id"].iloc[1]) == big_b
+    assert win_cols["score"].dtype == pd.Float64Dtype()
+    assert pd.isna(win_cols["score"].iloc[0]) and float(win_cols["score"].iloc[1]) == pytest.approx(0.4)
+    assert win_cols["filter"].tolist() == ["r", "i"]
+    joined = pd.concat(
+        hist.detection_columns(("ra", "score"), min_mjd=60010.0, max_mjd=60020.0).values(), axis=1
+    )
+    assert list(joined.columns) == ["ra", "score"]
+    win_cols["score"].iloc[1] = -99.0
+    assert float(hist.detection_columns(("score",), min_mjd=60020.0)["score"].iloc[0]) == pytest.approx(0.4)
+
+    # Single-sided, +/-inf, and inverted min_mjd > max_mjd bounds
+    assert hist.detection_column_arrays(("mjd",), min_mjd=-math.inf, max_mjd=math.inf)["mjd"][0].size == 4
+    assert hist.detection_column_arrays(("mjd",), min_mjd=60020.0)["mjd"][0].tolist() == [60020.0, 60030.0]
+    assert hist.detection_column_arrays(("mjd",), max_mjd=60010.0)["mjd"][0].tolist() == [60000.0, 60010.0]
+    for lo, hi in ((60025.0, 60005.0), (math.inf, -math.inf), (math.inf, math.inf), (-math.inf, -math.inf)):
+        inv_arr = hist.detection_column_arrays(("mjd", "score"), min_mjd=lo, max_mjd=hi)
+        assert inv_arr["mjd"][0].size == 0 and inv_arr["mjd"][0].flags.writeable is False
+        assert inv_arr["score"][0].size == 0 and inv_arr["score"][1] is None
+        inv_col = hist.detection_columns(("mjd", "score"), min_mjd=lo, max_mjd=hi)
+        assert len(inv_col["mjd"]) == 0 and inv_col["score"].dtype == pd.Float64Dtype()
+
+
+def test_scene_history_buffers_extras_nan_mjd_and_retained_views() -> None:
+    """SceneHistory handles det_extra polymorphism, NaN MJD atomicity, retained views, and dtype fallbacks."""
+    # (a1) det_extra scalar float (1-row visit) <-> 1D ndarray (2-row visit) polymorphism
+    h_poly = SceneHistory()
+    obj_a = pd.DataFrame({"local_object_id": [0], "ra": [15.0], "dec": [-5.0]})
+    obj_b = pd.DataFrame({"local_object_id": [0], "ra": [15.5], "dec": [-5.5]})
+    h_poly._append_visit(
+        VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None),
+        pd.DataFrame({"local_object_id": pd.array([0], dtype=pd.Int64Dtype()), "ra": [15.0]}),
+        None,
+        obj_a,
+        scene_id=0,
+    )
+    h_poly._append_visit(
+        VisitContext(1, 60005.0, "r", 0.2, 0.0, 0.3, None),
+        pd.DataFrame({"local_object_id": pd.array([0, 0], dtype=pd.Int64Dtype()), "ra": [15.4, 15.6]}),
+        None,
+        obj_b,
+        scene_id=0,
+    )
+    assert h_poly._det_homogeneous is True
+    assert isinstance(h_poly._det_extras[0]["obj_ra"], float)
+    assert isinstance(h_poly._det_extras[1]["obj_ra"], np.ndarray)
+    poly_arr = h_poly.detection_column_arrays(("obj_ra", "obj_dec"))
+    np.testing.assert_allclose(poly_arr["obj_ra"][0], [15.0, 15.5, 15.5])
+    np.testing.assert_allclose(poly_arr["obj_dec"][0], [-5.0, -5.5, -5.5])
+
+    # (a2) det_extra precedence over partial-NaN obj_ra/obj_dec already present in detections
+    h_over = SceneHistory()
+    h_over._append_visit(
+        VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None),
+        pd.DataFrame(
+            {
+                "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+                "obj_ra": [np.nan],
+                "obj_dec": [np.nan],
+            }
+        ),
+        None,
+        obj_a,
+        scene_id=0,
+    )
+    h_over._append_visit(
+        VisitContext(1, 60005.0, "r", 0.2, 0.0, 0.3, None),
+        pd.DataFrame(
+            {
+                "local_object_id": pd.array([0, 0], dtype=pd.Int64Dtype()),
+                "obj_ra": [np.nan, 16.0],
+                "obj_dec": [np.nan, -6.0],
+            }
+        ),
+        None,
+        obj_b,
+        scene_id=0,
+    )
+    assert h_over._det_homogeneous is True
+    over_arr = h_over.detection_column_arrays(("obj_ra", "obj_dec"))
+    np.testing.assert_allclose(over_arr["obj_ra"][0], [15.0, 15.5, 16.0])
+    np.testing.assert_allclose(over_arr["obj_dec"][0], [-5.0, -5.5, -6.0])
+    np.testing.assert_allclose(h_over.detection_columns(("obj_ra",))["obj_ra"].to_numpy(), [15.0, 15.5, 16.0])
+
+    # (b) Atomic rollback on failed forced validation vs valid NaN / decreasing MJD fallback
+    h_mjd = SceneHistory()
+    h_mjd._append_visit(
+        VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None),
+        pd.DataFrame({"ra": [1.0]}),
+        None,
+        None,
+        scene_id=0,
+    )
+    h_mjd._append_visit(
+        VisitContext(1, 60005.0, "r", 0.2, 0.0, 0.3, None),
+        pd.DataFrame({"ra": [2.0]}),
+        None,
+        None,
+        scene_id=0,
+    )
+    assert h_mjd._det_mjd_sorted is True
+    for bad_mjd, bad_obs in ((float("nan"), 2), (59990.0, 2)):
+        with pytest.raises(ValueError, match="obs_idx"):
+            h_mjd._append_visit(
+                VisitContext(bad_obs, bad_mjd, "r", 0.2, 0.0, 0.3, None),
+                pd.DataFrame({"ra": [9.0]}),
+                pd.DataFrame({"obs_idx": [999], "forced_flux": [1.0]}),
+                None,
+                scene_id=0,
+            )
+    assert h_mjd._det_mjd_sorted is True and h_mjd.n_detections == 2
+
+    h_mjd._append_visit(
+        VisitContext(2, float("nan"), "r", 0.2, 0.0, 0.3, None),
+        pd.DataFrame({"ra": [3.0]}),
+        None,
+        None,
+        scene_id=0,
+    )
+    assert h_mjd._det_mjd_sorted is False
+    unbounded = h_mjd.detection_column_arrays(("mjd", "ra"))
+    assert unbounded["ra"][0].tolist() == [1.0, 2.0, 3.0] and math.isnan(float(unbounded["mjd"][0][2]))
+    bounded_inf = h_mjd.detection_column_arrays(("mjd", "ra"), min_mjd=-math.inf, max_mjd=math.inf)
+    assert bounded_inf["ra"][0].tolist() == [1.0, 2.0]
+    bounded_cols = h_mjd.detection_columns(("mjd", "ra"), min_mjd=60000.0, max_mjd=60010.0)
+    assert bounded_cols["ra"].tolist() == [1.0, 2.0] and list(bounded_cols["ra"].index) == [0, 1]
+
+    # Decreasing MJD with nullable Int64/Float64 exercises mask_readonly & mask_series with _valid != None
+    h_dec = SceneHistory()
+    for obs_idx, mjd, ra, oid, sc in (
+        (0, 60010.0, 10.0, 10, 0.8),
+        (1, 60000.0, 20.0, pd.NA, pd.NA),
+        (2, 60005.0, 30.0, 20, 0.6),
+        (3, 60015.0, 40.0, 30, 0.9),
+    ):
+        h_dec._append_visit(
+            VisitContext(obs_idx, mjd, "r", 0.2, 0.0, 0.3, None),
+            pd.DataFrame(
+                {
+                    "ra": [ra],
+                    "local_object_id": pd.array([oid], dtype=pd.Int64Dtype()),
+                    "score": pd.array([sc], dtype=pd.Float64Dtype()),
+                }
+            ),
+            None,
+            None,
+            scene_id=0,
+        )
+    assert h_dec._det_mjd_sorted is False
+    dec_arr = h_dec.detection_column_arrays(
+        ("mjd", "ra", "local_object_id", "score"), min_mjd=60000.0, max_mjd=60005.0
+    )
+    assert dec_arr["ra"][0].tolist() == [20.0, 30.0] and dec_arr["ra"][0].flags.writeable is False
+    assert dec_arr["local_object_id"][1] is not None and dec_arr["local_object_id"][1].tolist() == [
+        False,
+        True,
+    ]
+    assert (
+        dec_arr["local_object_id"][1].flags.writeable is False and int(dec_arr["local_object_id"][0][1]) == 20
+    )
+    assert dec_arr["score"][1] is not None and dec_arr["score"][1].tolist() == [False, True]
+    assert math.isnan(float(dec_arr["score"][0][0])) and float(dec_arr["score"][0][1]) == pytest.approx(0.6)
+    dec_cols = h_dec.detection_columns(("local_object_id", "score"), min_mjd=60000.0, max_mjd=60005.0)
+    assert dec_cols["local_object_id"].name == "local_object_id" and pd.isna(
+        dec_cols["local_object_id"].iloc[0]
+    )
+    assert dec_cols["score"].name == "score" and dec_cols["score"].dtype == pd.Float64Dtype()
+    # Subset with no nulls returns valid_mask=None even when buffer._valid is allocated
+    dec_clean = h_dec.detection_column_arrays(("local_object_id", "score"), min_mjd=60005.0, max_mjd=60015.0)
+    assert dec_clean["local_object_id"][1] is None and dec_clean["score"][1] is None
+    assert dec_clean["local_object_id"][0].tolist() == [10, 20, 30]
+    assert h_dec.detection_column_arrays(("ra",), min_mjd=60008.0, max_mjd=60002.0)["ra"][0].size == 0
+
+    # (c) Retained read-only views stay valid across appends, _data/_valid reallocations, and het transition
+    h_ret = SceneHistory()
+    for i in range(4):
+        h_ret._append_visit(
+            VisitContext(i, 60000.0 + i, "r", 0.2, 0.0, 0.3, None),
+            pd.DataFrame(
+                {
+                    "ra": [10.0 + i],
+                    "local_object_id": pd.array([i], dtype=pd.Int64Dtype()),
+                    "score": pd.array([0.5 + 0.01 * i], dtype=pd.Float64Dtype()),
+                }
+            ),
+            None,
+            None,
+            scene_id=0,
+        )
+    v_before_na = h_ret.detection_column_arrays(("mjd", "ra", "local_object_id", "score"))
+    early_ra, early_oid = v_before_na["ra"][0], v_before_na["local_object_id"][0]
+    assert early_ra.flags.writeable is False and v_before_na["local_object_id"][1] is None
+
+    # Introduce pd.NA at row 4 (allocating _valid at cap=16), retain view, then grow past cap=16 and cap=32
+    h_ret._append_visit(
+        VisitContext(4, 60004.0, "r", 0.2, 0.0, 0.3, None),
+        pd.DataFrame(
+            {
+                "ra": [14.0],
+                "local_object_id": pd.array([pd.NA], dtype=pd.Int64Dtype()),
+                "score": pd.array([pd.NA], dtype=pd.Float64Dtype()),
+            }
+        ),
+        None,
+        None,
+        scene_id=0,
+    )
+    v_after_na = h_ret.detection_column_arrays(("local_object_id", "score"))
+    after_oid_vals, after_oid_valid = v_after_na["local_object_id"]
+    after_sc_vals, after_sc_valid = v_after_na["score"]
+    assert after_oid_valid is not None and after_sc_valid is not None
+    assert after_oid_valid.tolist() == [True, True, True, True, False]
+    assert after_oid_valid.flags.writeable is False and after_sc_valid.flags.writeable is False
+
+    for i in range(5, 40):
+        is_na = i % 7 == 0
+        h_ret._append_visit(
+            VisitContext(i, 60000.0 + i, "r", 0.2, 0.0, 0.3, None),
+            pd.DataFrame(
+                {
+                    "ra": [10.0 + i],
+                    "local_object_id": pd.array([pd.NA if is_na else i], dtype=pd.Int64Dtype()),
+                    "score": pd.array([pd.NA if is_na else 0.5 + 0.01 * i], dtype=pd.Float64Dtype()),
+                }
+            ),
+            None,
+            None,
+            scene_id=0,
+        )
+    v_mid = h_ret.detection_column_arrays(("ra", "local_object_id"), min_mjd=60005.0, max_mjd=60010.0)
+    mid_ra = v_mid["ra"][0]
+    assert mid_ra.flags.writeable is False
+    assert v_mid["local_object_id"][1] is not None and v_mid["local_object_id"][1].tolist() == [
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+    ]
+    full_ret = h_ret.detection_column_arrays(("local_object_id", "score"))
+    assert full_ret["local_object_id"][1] is not None
+    expected_valid = [not (i == 4 or (i >= 5 and i % 7 == 0)) for i in range(40)]
+    assert full_ret["local_object_id"][1].tolist() == expected_valid
+    assert full_ret["score"][1] is not None and full_ret["score"][1].tolist() == expected_valid
+    np.testing.assert_array_equal(early_ra, np.array([10.0, 11.0, 12.0, 13.0]))
+    np.testing.assert_array_equal(early_oid, np.array([0, 1, 2, 3], dtype=np.int64))
+    assert after_oid_valid.tolist() == [True, True, True, True, False]
+    assert math.isnan(float(after_sc_vals[4]))
+
+    # Heterogeneous chunk clears _col_buffers & _col_cache while all retained views remain intact
+    h_ret._append_visit(
+        VisitContext(40, 60040.0, "r", 0.2, 0.0, 0.3, None),
+        pd.DataFrame(
+            {
+                "ra": [50.0],
+                "local_object_id": pd.array([40], dtype=pd.Int64Dtype()),
+                "score": pd.array([0.9], dtype=pd.Float64Dtype()),
+                "late_col": [99],
+            }
+        ),
+        None,
+        None,
+        scene_id=0,
+    )
+    assert h_ret._det_homogeneous is False and not h_ret._col_buffers
+    np.testing.assert_array_equal(early_ra, np.array([10.0, 11.0, 12.0, 13.0]))
+    np.testing.assert_array_equal(early_oid, np.array([0, 1, 2, 3], dtype=np.int64))
+    assert after_oid_valid.tolist() == [True, True, True, True, False]
+    assert after_oid_vals[:4].tolist() == [0, 1, 2, 3]
+    np.testing.assert_array_equal(mid_ra, np.arange(15.0, 21.0))
+    assert early_ra.flags.writeable is False and mid_ra.flags.writeable is False
+    post_het = h_ret.detection_column_arrays(("ra", "late_col"), min_mjd=60039.0, max_mjd=60040.0)
+    np.testing.assert_array_equal(post_het["ra"][0], np.array([49.0, 50.0]))
+    assert post_het["late_col"][1] is not None and post_het["late_col"][1].tolist() == [False, True]
+    assert int(post_het["late_col"][0][1]) == 99
+
+    # (d) Unsupported homogeneous dtypes (StringDtype, ArrowDtype, CategoricalDtype, object, BooleanDtype)
+    h_unsup = SceneHistory()
+    big_u = (1 << 60) + 7
+    for idx, (mjd, tag, pa_i, cat, obj_v, flag) in enumerate(
+        (
+            (60000.0, "s0", big_u, "a", {"k": 0}, True),
+            (60010.0, pd.NA, None, "b", None, pd.NA),
+            (60020.0, "s2", 42, "a", {"k": 2}, False),
+        )
+    ):
+        det_u = pd.DataFrame(
+            {
+                "ra": np.array([float(idx)], dtype=np.float64),
+                "str_col": pd.Series([tag], dtype=pd.StringDtype()),
+                "arrow_i64": pd.Series(pa.array([pa_i], type=pa.int64()), dtype=pd.ArrowDtype(pa.int64())),
+                "cat_col": pd.Series(pd.Categorical([cat], categories=["a", "b"])),
+                "obj_col": pd.Series([obj_v], dtype=object),
+                "bool_col": pd.Series(pd.array([flag], dtype=pd.BooleanDtype())),
+            }
+        )
+        h_unsup._append_visit(VisitContext(idx, mjd, "r", 0.2, 0.0, 0.3, None), det_u, None, None, scene_id=0)
+    assert h_unsup._det_homogeneous is True
+    req = ("ra", "str_col", "arrow_i64", "cat_col", "obj_col", "bool_col")
+    u_cols = h_unsup.detection_columns(req, min_mjd=60000.0, max_mjd=60010.0)
+    assert u_cols["str_col"].dtype == pd.StringDtype() and pd.isna(u_cols["str_col"].iloc[1])
+    assert (
+        u_cols["arrow_i64"].dtype == pd.ArrowDtype(pa.int64()) and int(u_cols["arrow_i64"].iloc[0]) == big_u
+    )
+    assert isinstance(u_cols["cat_col"].dtype, pd.CategoricalDtype)
+    assert u_cols["bool_col"].dtype == pd.BooleanDtype() and bool(u_cols["bool_col"].iloc[0]) is True
+    u_arrs = h_unsup.detection_column_arrays(req, min_mjd=60000.0, max_mjd=60010.0)
+    assert u_arrs["arrow_i64"][0].dtype == np.int64 and int(u_arrs["arrow_i64"][0][0]) == big_u
+    assert u_arrs["arrow_i64"][1] is not None and u_arrs["arrow_i64"][1].tolist() == [True, False]
+    assert u_arrs["bool_col"][0].dtype == np.bool_ and u_arrs["bool_col"][1] is not None
+    assert u_arrs["str_col"][1] is not None and u_arrs["str_col"][1].tolist() == [True, False]
+    for vals, valid in u_arrs.values():
+        assert vals.flags.writeable is False
+        if valid is not None:
+            assert valid.flags.writeable is False
+
+
+def test_scene_history_buffer_geometric_reallocation_count() -> None:
+    """Appending 512 single-row visits triggers O(log N) geometric buffer reallocations (<= 12)."""
+    hist = SceneHistory()
+    seen_ptrs: dict[str, set[int]] = {"mjd": set(), "ra": set(), "local_object_id": set()}
+    retained: list[object] = []
+    for i in range(512):
+        mjd = 60000.0 + float(i)
+        det = pd.DataFrame(
+            {
+                "ra": np.array([10.0 + 1e-4 * i], dtype=np.float64),
+                "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+            }
+        )
+        hist._append_visit(VisitContext(i, mjd, "r", 0.2, 0.0, 0.3, None), det, None, None, scene_id=0)
+        unb = hist.detection_column_arrays(("mjd", "ra", "local_object_id"))
+        for col in ("mjd", "ra", "local_object_id"):
+            arr = unb[col][0]
+            ptr = arr.__array_interface__["data"][0]
+            if ptr not in seen_ptrs[col]:
+                seen_ptrs[col].add(ptr)
+                retained.append(arr)
+        win = hist.detection_column_arrays(("mjd", "ra", "local_object_id"), min_mjd=mjd - 50.0, max_mjd=mjd)
+        expected_len = min(i + 1, 51)
+        assert win["mjd"][0].size == expected_len
+        assert win["ra"][0].size == expected_len
+        assert win["local_object_id"][1] is None
+
+    for col in ("mjd", "ra", "local_object_id"):
+        assert len(seen_ptrs[col]) <= 12
+    assert len(retained) >= 3
+    last_win = hist.detection_column_arrays(("mjd", "ra"), min_mjd=60461.0, max_mjd=60511.0)
+    np.testing.assert_array_equal(last_win["mjd"][0], np.arange(60461.0, 60512.0))
+
+
 def test_payload_refs_and_scene_context() -> None:
     """Payload reference dataclasses validate scalar values and skip_if_detected precondition."""
     sc = SceneContext(scene_id=3, region=(0, 0))

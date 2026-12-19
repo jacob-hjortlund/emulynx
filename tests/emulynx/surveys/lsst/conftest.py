@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 from lightcurvelynx.survey_info import SurveyInfo
 
-from emulynx.surveys.lsst import BipartiteAssociation, NearestNeighbourAssociation
+from emulynx.surveys.lsst import BipartiteAssociation, NearestNeighbourAssociation, ObjectUpdate
 from emulynx.workspace import VisitContext, Workspace
 
 
@@ -176,5 +176,32 @@ def run_assoc(
             work._products["objects"] = objects
         run_stage_in_workspace(work, stage, 1)
         return work._get_internal("detections"), work._get_internal("objects")
+
+    return _run
+
+
+@pytest.fixture
+def run_update_sequence(
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    simple_survey_info: SurveyInfo,
+) -> Callable[..., tuple[pd.DataFrame, Workspace]]:
+    """Return a helper archiving ``visit_dets[:-1]`` into SceneHistory and running ``ObjectUpdate``."""
+
+    def _run(
+        stage: ObjectUpdate,
+        visit_dets: list[tuple[int, float, pd.DataFrame]],
+        objects: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, Workspace]:
+        work = make_workspace(survey_info=simple_survey_info, seed=23)
+        history = work._get_internal("history")
+        for obs_idx, mjd, df in visit_dets[:-1]:
+            history._append_visit(_make_lsst_visit(obs_idx=obs_idx, mjd=mjd), df, None, objects, scene_id=0)
+        last_obs, last_mjd, last_df = visit_dets[-1]
+        work._set_visit(_make_lsst_visit(obs_idx=last_obs, mjd=last_mjd))
+        work._products["objects"] = objects
+        work._products["detections"] = last_df
+        run_stage_in_workspace(work, stage, 1)
+        return work._get_internal("objects"), work
 
     return _run
