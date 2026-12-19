@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -18,22 +19,28 @@ from ._validation import (
     coerce_float64_array,
     coerce_int64_array,
     is_missing_scalar,
+    is_path_sequence,
     require_int,
     require_nonempty_str,
     series_to_int64,
 )
 
 __all__ = [
+    "DEFAULT_CLASS_LABEL",
     "ClassRound",
     "ComponentTable",
+    "SimulationRounds",
     "build_component_table",
     "extract_params_columns",
     "format_grouped_id",
     "format_singleton_group_id",
     "resolve_param_patterns",
+    "simulation_rounds_to_class_rounds",
     "validate_group_invariant_params",
 ]
 
+DEFAULT_CLASS_LABEL: str = "default"
+"""Default class label used when single-class non-mapping results are passed to ``emulate_products``."""
 _REQUIRED_OUTER_COLUMNS: frozenset[str] = frozenset({"id", "ra", "dec", "lightcurve"})
 _REQUIRED_LC_COLUMNS: tuple[str, ...] = ("mjd", "filter", "flux_perfect", "survey_idx", "obs_idx")
 
@@ -99,6 +106,91 @@ class ClassRound:
             if not isinstance(frame, pd.DataFrame):
                 raise TypeError(f"ClassRound.parts[{idx}] must be a DataFrame, got {type(frame).__name__}.")
         object.__setattr__(self, "parts", parts_tuple)
+
+
+@dataclass(frozen=True, init=False)
+class SimulationRounds:
+    """Explicit sequence of independent simulation rounds for one class.
+
+    Each entry in ``rounds`` represents one independent ``simulate_lightcurves``
+    run (receiving its own ``round_idx`` during component ingestion so restarting
+    ``group_col`` values never collide across rounds).
+
+    Parameters
+    ----------
+    rounds : sequence of pandas.DataFrame or ClassRound
+        Non-empty ordered sequence of per-round inputs. A bare ``DataFrame`` entry
+        represents a single-part round; a ``ClassRound`` represents a multi-part
+        in-memory round.
+
+    Raises
+    ------
+    TypeError
+        If ``rounds`` is a single ``DataFrame``, ``ClassRound``, ``str``, ``bytes``,
+        ``Path``, not a sequence, or contains an unsupported entry type (including a
+        bare nested sequence of ``DataFrame``s).
+    NotImplementedError
+        If any round entry is a ``pathlib.Path``, ``str``, or sequence of paths
+        (Parquet file ingestion is not yet supported).
+    ValueError
+        If ``rounds`` is empty.
+    """
+
+    rounds: tuple[pd.DataFrame | ClassRound, ...]
+
+    def __init__(self, rounds: Sequence[pd.DataFrame | ClassRound]) -> None:
+        if isinstance(
+            rounds, pd.DataFrame | ClassRound | str | bytes | bytearray | os.PathLike
+        ) or not isinstance(rounds, Sequence):
+            raise TypeError(
+                "SimulationRounds.rounds must be a non-empty sequence of DataFrame or ClassRound entries."
+            )
+        rounds_tuple = tuple(rounds)
+        if not rounds_tuple:
+            raise ValueError("SimulationRounds.rounds must be non-empty.")
+
+        for idx, entry in enumerate(rounds_tuple):
+            if isinstance(entry, pd.DataFrame | ClassRound):
+                continue
+            if isinstance(entry, os.PathLike | str) or is_path_sequence(entry):
+                raise NotImplementedError(
+                    "Parquet path inputs in SimulationRounds are not yet supported; "
+                    "pass in-memory DataFrames or ClassRound instances."
+                )
+            if (
+                isinstance(entry, Sequence)
+                and not isinstance(entry, bytes | bytearray)
+                and entry
+                and all(isinstance(item, pd.DataFrame) for item in entry)
+            ):
+                raise TypeError(
+                    f"Ambiguous sequence of DataFrames at SimulationRounds.rounds[{idx}]: "
+                    "wrap multi-part in-memory DataFrames for one round in ClassRound((part0, part1, ...))."
+                )
+            raise TypeError(
+                f"SimulationRounds.rounds[{idx}] must be a DataFrame or ClassRound, "
+                f"got {type(entry).__name__}."
+            )
+        object.__setattr__(self, "rounds", rounds_tuple)
+
+
+def simulation_rounds_to_class_rounds(sim_rounds: SimulationRounds) -> tuple[ClassRound, ...]:
+    """Convert an in-memory ``SimulationRounds`` instance to a tuple of ``ClassRound`` objects.
+
+    Parameters
+    ----------
+    sim_rounds : SimulationRounds
+        Validated in-memory sequence of independent simulation rounds.
+
+    Returns
+    -------
+    tuple of ClassRound
+        Normalized per-round ``ClassRound`` sequence suitable for
+        :func:`build_component_table`.
+    """
+    return tuple(
+        entry if isinstance(entry, ClassRound) else ClassRound((entry,)) for entry in sim_rounds.rounds
+    )
 
 
 def _slice_observations_by_truth_ids(

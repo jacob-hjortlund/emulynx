@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -18,6 +19,16 @@ UINT64_SIGN_BIT: np.uint64 = np.uint64(1 << 63)
 def is_missing_scalar(val: Any) -> bool:
     """Return True if scalar ``val`` is ``None``, ``pd.NA``, or float ``NaN``."""
     return val is None or val is pd.NA or (isinstance(val, float | np.floating) and math.isnan(float(val)))
+
+
+def is_path_sequence(val: Any) -> bool:
+    """Return True if ``val`` is a non-empty non-string sequence of path-like entries."""
+    return (
+        isinstance(val, Sequence)
+        and not isinstance(val, str | bytes | bytearray)
+        and len(val) > 0
+        and all(isinstance(item, os.PathLike | str) for item in val)
+    )
 
 
 def require_int(

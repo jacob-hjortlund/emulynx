@@ -6,6 +6,7 @@ import multiprocessing
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -14,7 +15,14 @@ import pyarrow as pa
 import pytest
 from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
 from lightcurvelynx.obstable.obs_table import ObsTable
+from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedFrame
+
+from emulynx.components import ComponentTable, build_component_table
+from emulynx.sampler import KeyedSampler
+from emulynx.workspace import STANDARD_PRODUCTS, SceneContext, VisitContext, Workspace
+
+_DEFAULT_OBSTABLE: Any = object()
 
 
 @pytest.fixture
@@ -248,3 +256,65 @@ def spawn_pool(_spawn_pool_manager: _SpawnPoolManager) -> Iterator[ProcessPoolEx
 def make_nested_frame() -> Callable[..., NestedFrame]:
     """Return a factory function constructing ``lightcurvelynx``-shaped ``NestedFrame``s."""
     return _build_nested_frame
+
+
+@pytest.fixture
+def make_workspace(
+    simple_obstable: ObsTable,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> Callable[..., Workspace]:
+    """Return a factory building a minimal valid ``Workspace``."""
+
+    def _factory(
+        *,
+        survey_info: SurveyInfo | None = None,
+        components: ComponentTable | None = None,
+        visit: VisitContext | None = None,
+        obstable: ObsTable | None = _DEFAULT_OBSTABLE,
+        extra_lifetimes: dict[str, Any] | None = None,
+        stage_dir: Path | None = None,
+        seed: int = 7,
+    ) -> Workspace:
+        if components is None:
+            nf = make_nested_frame(
+                [
+                    _comp_row(
+                        row_id=0,
+                        ra=180.0,
+                        dec=0.0,
+                        lc=[
+                            _obs_dict(obs_idx=0, mjd=60000.0, flux=100.0, band="r"),
+                            _obs_dict(obs_idx=1, mjd=60001.0, flux=120.0, band="g"),
+                        ],
+                    )
+                ]
+            )
+            ct = build_component_table({"SNIa": nf}, survey_idx=0)
+        else:
+            ct = components
+        info = (
+            survey_info
+            if survey_info is not None
+            else SurveyInfo(
+                simple_obstable, passbands=None, noise_model=None, survey_name="none", validate=False
+            )
+        )
+        sampler_obstable = info.obstable if obstable is _DEFAULT_OBSTABLE else obstable
+        sampler = KeyedSampler(seed=seed, survey_name=info.survey_name, obstable=sampler_obstable)
+        lifetimes = {k: v.lifetime for k, v in STANDARD_PRODUCTS.items()}
+        if extra_lifetimes:
+            lifetimes.update(extra_lifetimes)
+        work = Workspace(
+            components=ct,
+            survey_info=info,
+            sampler=sampler,
+            stamp_size=51,
+            scene=SceneContext(scene_id=0, region=(0, 0)),
+            product_lifetimes=lifetimes,
+            stage_dir=stage_dir,
+        )
+        if visit is not None:
+            work._set_visit(visit)
+        return work
+
+    return _factory
