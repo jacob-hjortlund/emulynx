@@ -3,9 +3,16 @@
 from ._version import __version__
 from .components import DEFAULT_CLASS_LABEL, ClassRound, ComponentTable, SimulationRounds
 from .emulate import emulate_products, get_default_emulator, register_default_emulator
-from .exceptions import CompatibilityError, EmulynxError, PipelineOrderError, WorkspaceAccessError
+from .exceptions import (
+    CompatibilityError,
+    EmulynxError,
+    PipelineOrderError,
+    RegionBorderError,
+    WorkspaceAccessError,
+)
 from .pipeline_emulator import PipelineEmulator
 from .sampler import KeyedSampler
+from .scenes import FriendsOfFriendsScenes
 from .stages import (
     AssociationStage,
     BaseVettingStage,
@@ -51,6 +58,7 @@ __all__ = [
     "EmulynxError",
     "ForcedPhotometryStage",
     "ForcedSelectionStage",
+    "FriendsOfFriendsScenes",
     "GaussianPSFModel",
     "KeyedSampler",
     "MeasurementStage",
@@ -62,6 +70,7 @@ __all__ = [
     "PipelineEmulator",
     "PipelineOrderError",
     "ProductSpec",
+    "RegionBorderError",
     "ResolvedPayload",
     "SceneContext",
     "SceneHistory",
