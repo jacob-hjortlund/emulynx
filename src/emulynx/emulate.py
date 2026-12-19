@@ -1,19 +1,27 @@
-"""In-memory single-region catalog emulation entry point and default emulator registry."""
+"""In-memory multi-region catalog emulation entry point and default emulator registry."""
 
 from __future__ import annotations
 
+import inspect
+import multiprocessing
+import multiprocessing.pool
 import os
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 from lightcurvelynx.astro_utils.spectrograph import Spectrograph
 from lightcurvelynx.survey_info import SurveyInfo
+from lightcurvelynx.utils.parallelization_utils import JoblibExecutor, assert_safe_executor
 from nested_pandas import NestedFrame
+from numpy.typing import NDArray
 from tqdm import tqdm
 
-from ._validation import coerce_int64_array, is_path_sequence, require_nonempty_str
+from ._validation import coerce_int64_array, is_path_sequence, require_int, require_nonempty_str
 from .components import (
     DEFAULT_CLASS_LABEL,
     ClassRound,
@@ -23,6 +31,7 @@ from .components import (
     build_component_table,
     simulation_rounds_to_class_rounds,
 )
+from .hats_io import partition_sky
 from .pipeline_emulator import PipelineEmulator, SceneExecutionResult
 from .sampler import KeyedSampler, seed_from_rng
 from .schema import assemble_region_output
@@ -226,7 +235,7 @@ class _SceneTableSlicer:
                 if cls_str in self._param_pos_by_cls:
                     by_cls.setdefault(cls_str, []).append(self._param_pos_by_cls[cls_str][tid])
             for cls_str, rows in by_cls.items():
-                scene_params[cls_str] = self._comp_table.params[cls_str].iloc[rows].copy()
+                scene_params[cls_str] = self._comp_table.params[cls_str].iloc[rows]
 
         return ComponentTable(
             survey_idx=self._comp_table.survey_idx,
@@ -236,8 +245,10 @@ class _SceneTableSlicer:
         )
 
 
-def _group_scene_truth_ids(emulator: PipelineEmulator, components_df: pd.DataFrame) -> list[list[int]]:
-    """Group active component ``truth_id`` values into scenes sorted by minimum ``truth_id``."""
+def _group_scene_truth_ids(
+    emulator: PipelineEmulator, components_df: pd.DataFrame
+) -> tuple[list[list[int]], NDArray[np.int64]]:
+    """Group component ``truth_id`` values into canonical scenes and return per-row scene IDs."""
     ra = components_df["ra"].to_numpy(dtype=np.float64)
     dec = components_df["dec"].to_numpy(dtype=np.float64)
     labels = coerce_int64_array(
@@ -250,19 +261,237 @@ def _group_scene_truth_ids(emulator: PipelineEmulator, components_df: pd.DataFra
             f"length {n}, got length {len(labels)}."
         )
     if n == 0:
-        return []
+        return [], np.empty(0, dtype=np.int64)
     truth_ids = components_df["truth_id"].to_numpy(dtype=np.int64)
     if n == 1:
-        return [[int(truth_ids[0])]]
+        return [[int(truth_ids[0])]], np.zeros(1, dtype=np.int64)
 
     order = np.lexsort((truth_ids, labels))
     s_labels, s_tids = labels[order], truth_ids[order]
     uniq_labels, starts = np.unique(s_labels, return_index=True)
     stops = np.empty_like(starts)
-    stops[:-1] = starts[1:]
-    stops[-1] = n
+    stops[:-1], stops[-1] = starts[1:], n
     g_order = np.lexsort((uniq_labels, s_tids[starts]))
-    return [s_tids[int(starts[g]) : int(stops[g])].tolist() for g in g_order.tolist()]
+    scene_groups: list[list[int]] = []
+    component_scene_ids = np.empty(n, dtype=np.int64)
+    for sid, g in enumerate(g_order.tolist()):
+        s, e = int(starts[g]), int(stops[g])
+        scene_groups.append(s_tids[s:e].tolist())
+        component_scene_ids[order[s:e]] = sid
+    return scene_groups, component_scene_ids
+
+
+@dataclass(frozen=True)
+class _RegionTask:
+    """Self-contained, stdlib-picklable payload for emulating one HEALPix region."""
+
+    region: tuple[int, int]
+    scene_entries: tuple[tuple[int, tuple[int, ...]], ...]
+    region_components: ComponentTable
+    emulator: PipelineEmulator
+    survey_info: SurveyInfo
+    master_seed: int
+    stage_dir: Path | None = None
+
+
+def _run_region_task(task: _RegionTask) -> tuple[tuple[int, int], NestedFrame]:
+    """Execute all complete scenes in one region, apply border filtering, and finalize stages."""
+    sampler = KeyedSampler(
+        seed=task.master_seed,
+        survey_name=task.survey_info.survey_name,
+        obstable=task.survey_info.obstable,
+    )
+    slicer = _SceneTableSlicer(task.region_components)
+    shared_psf = GaussianPSFModel(task.survey_info.obstable)
+    scene_results: list[SceneExecutionResult] = [
+        task.emulator._run_scene_with_psf(
+            slicer.slice_scene(scene_truth_ids),
+            scene_id=scene_id,
+            region=task.region,
+            survey_info=task.survey_info,
+            sampler=sampler,
+            stage_dir=task.stage_dir,
+            default_psf=shared_psf,
+        )
+        for scene_id, scene_truth_ids in task.scene_entries
+    ]
+    frame, payloads_by_stage = assemble_region_output(
+        scene_results,
+        declared_columns=task.emulator.declared_columns,
+        obstable=task.survey_info.obstable,
+        stamp_size=task.emulator.stamp_size,
+        region=task.region,
+        n_stages=len(task.emulator.stages),
+        margin=task.emulator.scene_stage.margin,
+    )
+    for stage_idx in range(1, len(task.emulator.stages)):
+        task.emulator.stages[stage_idx].finalize_region(
+            payloads_by_stage[stage_idx],
+            stage_dir=task.stage_dir,
+            region=task.region,
+        )
+    return task.region, frame
+
+
+def _validate_executor_and_num_jobs(executor: Any, num_jobs: int | None) -> int | None:
+    """Validate ``executor`` and ``num_jobs`` arguments upfront before launching workers."""
+    if executor is not None and num_jobs is not None:
+        raise ValueError("Pass either 'executor' or 'num_jobs', not both.")
+
+    if executor is not None:
+        if not (hasattr(executor, "map") and callable(executor.map)):
+            raise TypeError(f"executor must provide a callable .map() method, got {type(executor).__name__}.")
+        assert_safe_executor(executor)
+        if isinstance(executor, multiprocessing.pool.ThreadPool):
+            raise ValueError(
+                "multiprocessing.pool.ThreadPool is not supported; use a process-based executor."
+            )
+        if isinstance(executor, JoblibExecutor):
+            parallel = executor.parallel
+            backend_obj = getattr(parallel, "_backend", None)
+            b_name = type(backend_obj).__name__ if backend_obj is not None else ""
+            if b_name == "ThreadingBackend" or (
+                b_name != "SequentialBackend" and bool(getattr(backend_obj, "uses_threads", False))
+            ):
+                raise ValueError(
+                    "JoblibExecutor with a threading backend is not supported; use 'loky' or "
+                    "another process-based backend."
+                )
+            if b_name == "MultiprocessingBackend":
+                backend_kwargs = (
+                    getattr(parallel, "_backend_kwargs", None)
+                    or getattr(parallel, "_backend_args", None)
+                    or {}
+                )
+                ctx = backend_kwargs.get("context") if isinstance(backend_kwargs, Mapping) else None
+                start_method = (
+                    ctx.get_start_method()
+                    if ctx is not None and callable(getattr(ctx, "get_start_method", None))
+                    else multiprocessing.get_start_method()
+                )
+                if start_method == "fork":
+                    raise ValueError(
+                        "JoblibExecutor with a 'fork' multiprocessing backend is not supported; use 'loky' "
+                        "or a 'spawn'/'forkserver' multiprocessing context."
+                    )
+        return None
+
+    return require_int(num_jobs, name="num_jobs", min_val=1) if num_jobs is not None else None
+
+
+def _map_accepts_pure(executor: Any) -> bool:
+    """Return True if ``executor.map`` explicitly declares a ``pure`` keyword parameter."""
+    try:
+        param = inspect.signature(executor.map).parameters.get("pure")
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _collect_mapped_tasks(
+    active_executor: Any,
+    tasks: Sequence[_RegionTask],
+    *,
+    progress_bar: bool,
+    survey_name: str,
+) -> list[tuple[tuple[int, int], NestedFrame]]:
+    """Map ``_run_region_task`` across ``active_executor`` and resolve futures with progress."""
+    raw_results = (
+        active_executor.map(_run_region_task, tasks, pure=False)
+        if _map_accepts_pure(active_executor)
+        else active_executor.map(_run_region_task, tasks)
+    )
+    collected: list[tuple[tuple[int, int], NestedFrame]] = []
+    with tqdm(
+        total=len(tasks), desc=f"Emulating {survey_name}", unit="region", disable=not progress_bar
+    ) as pbar:
+        for item in raw_results:
+            collected.append(item.result() if hasattr(item, "result") and callable(item.result) else item)
+            pbar.update(1)
+    return collected
+
+
+def _execute_region_tasks(
+    tasks: Sequence[_RegionTask],
+    *,
+    executor: Any,
+    num_jobs: int | None,
+    progress_bar: bool,
+    survey_name: str,
+) -> list[tuple[tuple[int, int], NestedFrame]]:
+    """Dispatch region tasks through ``executor``, auto ``JoblibExecutor``, or serial loop.
+
+    Distributed executors may still retry region tasks after worker faults despite
+    ``pure=False``; region-finalization hooks should therefore be idempotent or atomic.
+    """
+    n_tasks = len(tasks)
+    if n_tasks == 0:
+        return []
+    if executor is not None:
+        return _collect_mapped_tasks(executor, tasks, progress_bar=progress_bar, survey_name=survey_name)
+    if num_jobs is not None and num_jobs > 1 and n_tasks > 1:
+        with joblib.Parallel(
+            n_jobs=min(num_jobs, n_tasks), backend="loky", mmap_mode="c", return_as="generator"
+        ) as parallel:
+            return _collect_mapped_tasks(
+                JoblibExecutor(parallel), tasks, progress_bar=progress_bar, survey_name=survey_name
+            )
+
+    results: list[tuple[tuple[int, int], NestedFrame]] = []
+    with tqdm(
+        total=n_tasks, desc=f"Emulating {survey_name}", unit="region", disable=not progress_bar
+    ) as pbar:
+        for task in tasks:
+            results.append(_run_region_task(task))
+            pbar.update(1)
+    return results
+
+
+def _build_region_tasks(
+    comp_table: ComponentTable,
+    scene_groups: Sequence[Sequence[int]],
+    component_scene_ids: NDArray[np.int64],
+    *,
+    emulator: PipelineEmulator,
+    survey_info: SurveyInfo,
+    master_seed: int,
+) -> list[_RegionTask]:
+    """Partition active components into HATS sky regions and build picklable region tasks."""
+    partition = partition_sky(
+        comp_table.components["ra"].to_numpy(dtype=np.float64),
+        comp_table.components["dec"].to_numpy(dtype=np.float64),
+        component_scene_ids,
+        max_rows_per_region=emulator.scene_stage.max_rows_per_region,
+        margin=emulator.scene_stage.margin,
+        max_order=emulator.scene_stage.max_order,
+    )
+    single_region = len(partition.regions) == 1
+    slicer = None if single_region else _SceneTableSlicer(comp_table)
+    tasks: list[_RegionTask] = []
+    for reg in partition.regions:
+        reg_sids = partition.region_scene_ids[reg]
+        scene_entries = tuple((sid, tuple(scene_groups[sid])) for sid in reg_sids)
+        if single_region:
+            reg_comp_table = comp_table
+        else:
+            assert slicer is not None
+            reg_tids = sorted({tid for _, tids in scene_entries for tid in tids})
+            reg_comp_table = slicer.slice_scene(reg_tids)
+        tasks.append(
+            _RegionTask(
+                region=reg,
+                scene_entries=scene_entries,
+                region_components=reg_comp_table,
+                emulator=emulator,
+                survey_info=survey_info,
+                master_seed=master_seed,
+                stage_dir=None,
+            )
+        )
+    return tasks
 
 
 def _resolve_active_surveys(
@@ -313,6 +542,26 @@ def _resolve_active_surveys(
     return active
 
 
+def _merge_region_outputs(
+    region_outputs: list[tuple[tuple[int, int], NestedFrame]],
+    expected_regions: list[tuple[int, int]],
+    *,
+    survey_name: str,
+) -> NestedFrame:
+    """Sort region frames by ``(order, pixel)``, verify region completeness, and concatenate."""
+    # Sort explicitly by (order, pixel) so unordered executors preserve ascending object_id.
+    region_outputs.sort(key=lambda pair: pair[0])
+    returned_regions = [reg for reg, _ in region_outputs]
+    if returned_regions != expected_regions:
+        raise RuntimeError(
+            f"Executor returned mismatched regions for survey '{survey_name}': "
+            f"expected {len(expected_regions)} unique regions ({expected_regions[:5]}), "
+            f"got {len(returned_regions)} ({returned_regions[:5]})."
+        )
+    sorted_frames = [frame for _, frame in region_outputs]
+    return sorted_frames[0] if len(sorted_frames) == 1 else pd.concat(sorted_frames, ignore_index=True)
+
+
 def emulate_products(
     results: (
         pd.DataFrame
@@ -326,6 +575,8 @@ def emulate_products(
     surveys: Sequence[str] | None = None,
     group_cols: str | Mapping[str, str] | None = None,
     rng: int | np.integer[Any] | np.random.Generator | None = None,
+    executor: Any = None,
+    num_jobs: int | None = None,
     progress_bar: bool = True,
 ) -> dict[str, NestedFrame]:
     """Emulate survey catalog products from in-memory ``simulate_lightcurves`` outputs.
@@ -347,15 +598,22 @@ def emulate_products(
         Optional ``'<node>.<param>'`` column identifying physical systems per class.
     rng : int, numpy.integer, or numpy.random.Generator, optional
         Random seed or generator deriving independent keyed streams per survey.
+    executor : Any, optional
+        Optional process-based parallel executor exposing ``.map(fn, iterable)``
+        (mutually exclusive with ``num_jobs``).
+    num_jobs : int, optional
+        Optional positive worker count for auto ``loky`` ``JoblibExecutor`` dispatch
+        when ``executor is None`` (mutually exclusive with ``executor``).
     progress_bar : bool, default True
-        Whether to display a ``tqdm`` progress bar over scenes.
+        Whether to display a ``tqdm`` progress bar over sky regions.
 
     Returns
     -------
     dict of str to nested_pandas.NestedFrame
         Mapping from each active ``SurveyInfo.survey_name`` to its canonical emulated
-        catalog ``NestedFrame``.
+        catalog ``NestedFrame`` sorted by ascending ``object_id``.
     """
+    resolved_num_jobs = _validate_executor_and_num_jobs(executor, num_jobs)
     survey_list = _normalize_survey_list(survey_info)
     normalized_results, resolved_group_cols = _normalize_results_and_group_cols(results, group_cols)
     active_surveys = _resolve_active_surveys(survey_list, emulators=emulators, surveys=surveys)
@@ -367,7 +625,6 @@ def emulate_products(
         )
 
     master_seed = seed_from_rng(rng)
-    region = (0, 0)
     outputs: dict[str, NestedFrame] = {}
     for survey_idx, info, emu in active_surveys:
         comp_table = build_component_table(
@@ -377,38 +634,36 @@ def emulate_products(
             params=emu._merged_params,
             group_invariant_params=emu._merged_group_invariant_params,
         )
-        scene_groups = _group_scene_truth_ids(emu, comp_table.components)
-        slicer = _SceneTableSlicer(comp_table)
-        sampler = KeyedSampler(seed=master_seed, survey_name=info.survey_name, obstable=info.obstable)
-        shared_psf = GaussianPSFModel(info.obstable)
-
-        scene_iter: Any = enumerate(scene_groups)
-        if progress_bar and scene_groups:
-            scene_iter = tqdm(scene_iter, total=len(scene_groups), desc=f"Emulating {info.survey_name}")
-
-        scene_results: list[SceneExecutionResult] = [
-            emu._run_scene_with_psf(
-                slicer.slice_scene(scene_truth_ids),
-                scene_id=scene_id,
-                region=region,
-                survey_info=info,
-                sampler=sampler,
-                stage_dir=None,
-                default_psf=shared_psf,
+        scene_groups, component_scene_ids = _group_scene_truth_ids(emu, comp_table.components)
+        if len(comp_table) == 0:
+            empty_frame, _ = assemble_region_output(
+                [],
+                declared_columns=emu.declared_columns,
+                obstable=info.obstable,
+                stamp_size=emu.stamp_size,
+                region=(0, 0),
+                n_stages=len(emu.stages),
             )
-            for scene_id, scene_truth_ids in scene_iter
-        ]
+            outputs[info.survey_name] = empty_frame
+            continue
 
-        frame, payloads_by_stage = assemble_region_output(
-            scene_results,
-            declared_columns=emu.declared_columns,
-            obstable=info.obstable,
-            stamp_size=emu.stamp_size,
-            region=region,
-            n_stages=len(emu.stages),
+        tasks = _build_region_tasks(
+            comp_table,
+            scene_groups,
+            component_scene_ids,
+            emulator=emu,
+            survey_info=info,
+            master_seed=master_seed,
         )
-        for stage_idx in range(1, len(emu.stages)):
-            emu.stages[stage_idx].finalize_region(payloads_by_stage[stage_idx], stage_dir=None, region=region)
-        outputs[info.survey_name] = frame
+        region_outputs = _execute_region_tasks(
+            tasks,
+            executor=executor,
+            num_jobs=resolved_num_jobs,
+            progress_bar=progress_bar,
+            survey_name=info.survey_name,
+        )
+        outputs[info.survey_name] = _merge_region_outputs(
+            region_outputs, [task.region for task in tasks], survey_name=info.survey_name
+        )
 
     return outputs

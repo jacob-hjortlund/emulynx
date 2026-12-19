@@ -16,6 +16,8 @@ from nested_pandas import NestedFrame
 
 import emulynx.schema as schema_mod
 from emulynx.components import ComponentTable, build_component_table
+from emulynx.exceptions import RegionBorderError
+from emulynx.hats_io import objects_in_region_mask
 from emulynx.pipeline_emulator import SceneExecutionResult
 from emulynx.sampler import sky_to_tangent, tangent_to_sky
 from emulynx.schema import (
@@ -52,6 +54,7 @@ def _assemble(
     stamp_size: int = 51,
     region: tuple[int, int] = (0, 0),
     n_stages: int = 1,
+    margin: float | None = None,
 ) -> tuple[NestedFrame, list[list[ResolvedPayload]]]:
     """Invoke ``assemble_region_output`` with compact test defaults."""
     return assemble_region_output(
@@ -61,6 +64,7 @@ def _assemble(
         stamp_size=stamp_size,
         region=region,
         n_stages=n_stages,
+        margin=margin,
     )
 
 
@@ -1355,3 +1359,296 @@ def test_schema_review_regressions_nullable_nan_object_na_bool_coords_and_arrow_
         _assemble(
             [SceneExecutionResult(0, ct_pos0_zero1, objs_base, None, h_zero_late_dec, {}, [])], obstable
         )
+
+
+def test_assemble_region_output_border_filtering_and_payload_pruning(
+    make_nested_frame: Callable[..., NestedFrame],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Border filtering keeps only in-region objects, skips dropped truth geometry, and prunes payloads."""
+    dec_edge = math.degrees(math.asin(2.0 / 3.0))
+    ra_s0, dec_s0 = 0.0, dec_edge - 50.0 / 3600.0  # firmly inside (0, 4)
+    ra_s1_comp, dec_s1_comp = 0.0, dec_edge - 2.0 / 3600.0  # inside (0, 4), 2" south of edge
+    ra_s1_obj, dec_s1_obj = 0.0, dec_edge + 3.0 / 3600.0  # shifted 5" north into (0, 0)
+    obstable = ObsTable(
+        pd.DataFrame({"ra": [0.0], "dec": [dec_edge], "time": [60000.0], "filter": ["r"]}),
+        pixel_scale=0.2,
+        survey_name="border_test",
+    )
+    v0 = VisitContext(
+        obs_idx=0, mjd=60000.0, filter="r", pixel_scale=0.2, rotation=0.0, psf_sigma=0.3, sigma_f=None
+    )
+
+    def _make_border_scene(
+        scene_id: int,
+        comp_ra: float,
+        comp_dec: float,
+        obj_ra: float,
+        obj_dec: float,
+        flux: float,
+        tag: str,
+    ) -> SceneExecutionResult:
+        nf = make_nested_frame(
+            [
+                {
+                    "id": scene_id,
+                    "ra": comp_ra,
+                    "dec": comp_dec,
+                    "lightcurve": [
+                        {"mjd": 60000.0, "filter": "r", "flux_perfect": flux, "survey_idx": 0, "obs_idx": 0}
+                    ],
+                }
+            ]
+        )
+        ct = build_component_table({"SNIa": nf}, survey_idx=0)
+        objs = _make_obj_df(scene_id=scene_id, local_object_id=0, ra=obj_ra, dec=obj_dec, first_mjd=60000.0)
+        hist = SceneHistory()
+        hist._append_visit(
+            v0,
+            pd.DataFrame(
+                {
+                    "scene_id": [scene_id],
+                    "obs_idx": [0],
+                    "ra": [obj_ra],
+                    "dec": [obj_dec],
+                    "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+                }
+            ),
+            None,
+            objs,
+            scene_id=scene_id,
+        )
+        payloads = [
+            _PendingPayload(
+                stage_index=1,
+                stage_key="det",
+                row_ref=DetectionRowRef(0, "obs_idx", 0),
+                payload=f"{tag}_det",
+                registration_seq=0,
+                resolved_history_det_idx=0,
+            ),
+            _PendingPayload(
+                stage_index=2,
+                stage_key="obj",
+                row_ref=ObjectRowRef(0, obs_idx=0),
+                payload=f"{tag}_obj",
+                registration_seq=1,
+            ),
+        ]
+        return SceneExecutionResult(scene_id, ct, objs, None, hist, {}, payloads)
+
+    scene_results = [
+        _make_border_scene(0, ra_s0, dec_s0, ra_s0, dec_s0, 100.0, "s0"),
+        _make_border_scene(1, ra_s1_comp, dec_s1_comp, ra_s1_obj, dec_s1_obj, 120.0, "s1"),
+    ]
+
+    truth_build_calls = 0
+    orig_build = schema_mod._build_scene_obs_by_visit
+
+    def _counting_build(*args: Any, **kwargs: Any) -> Any:
+        nonlocal truth_build_calls
+        truth_build_calls += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(schema_mod, "_build_scene_obs_by_visit", _counting_build)
+
+    # Region (0, 4) keeps ONLY Scene 0 and its payloads; Scene 1 + payloads are pruned before truth build.
+    f4, p4 = _assemble(scene_results, obstable, region=(0, 4), n_stages=3, margin=10.0)
+    assert len(f4) == 1
+    assert truth_build_calls == 1
+    assert int(f4["object_id"].iloc[0]) == encode_object_id(0, 4, 0)
+    assert float(f4["dec"].iloc[0]) == pytest.approx(dec_s0)
+    assert [rp.payload for rp in p4[1]] == ["s0_det"]
+    assert [rp.payload for rp in p4[2]] == ["s0_obj"]
+
+    # Region (0, 0) on the exact same scene_results keeps ONLY Scene 1 and its payloads.
+    truth_build_calls = 0
+    f0, p0 = _assemble(scene_results, obstable, region=(0, 0), n_stages=3, margin=10.0)
+    assert len(f0) == 1
+    assert truth_build_calls == 1
+    assert int(f0["object_id"].iloc[0]) == encode_object_id(0, 0, 0)
+    assert float(f0["dec"].iloc[0]) == pytest.approx(dec_s1_obj)
+    assert [rp.payload for rp in p0[1]] == ["s1_det"]
+    assert [rp.payload for rp in p0[2]] == ["s1_obj"]
+
+    # Disjoint region (0, 3) prunes all scenes before truth geometry build and preserves schema parity.
+    truth_build_calls = 0
+    f3, p3 = _assemble(scene_results, obstable, region=(0, 3), n_stages=3, margin=10.0)
+    assert len(f3) == 0
+    assert truth_build_calls == 0
+    assert p3 == [[], [], []]
+    assert list(f3.columns) == list(f4.columns)
+    for col_name in f4.columns:
+        assert f3[col_name].dtype == f4[col_name].dtype
+    for nname in ("lightcurve", "truth"):
+        assert list(f3[nname].nest.columns) == list(f4[nname].nest.columns)
+
+
+def test_assemble_region_output_border_errors_and_boundary_tolerance(
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """Out-of-margin, invalid-coord, and 0-component objects raise RegionBorderError; exact bounds pass."""
+    obstable = ObsTable(
+        pd.DataFrame(
+            {
+                "ra": [180.0, 45.5, 0.0, 14.35],
+                "dec": [0.0, 0.0, 89.5, 27.0],
+                "time": [60000.0, 60001.0, 60002.0, 60003.0],
+                "filter": ["r", "r", "r", "r"],
+            }
+        ),
+        pixel_scale=0.2,
+        survey_name="border_err_test",
+    )
+
+    def _single_scene(
+        comp_ra: float,
+        comp_dec: float,
+        obj_ra: float,
+        obj_dec: float,
+        *,
+        obs_idx: int = 0,
+        promoted: bool = False,
+    ) -> SceneExecutionResult:
+        mjd_val = 60000.0 + float(obs_idx)
+        v_ctx = VisitContext(
+            obs_idx=obs_idx,
+            mjd=mjd_val,
+            filter="r",
+            pixel_scale=0.2,
+            rotation=0.0,
+            psf_sigma=0.3,
+            sigma_f=None,
+        )
+        nf = make_nested_frame(
+            [
+                {
+                    "id": 0,
+                    "ra": comp_ra,
+                    "dec": comp_dec,
+                    "lightcurve": [
+                        {
+                            "mjd": mjd_val,
+                            "filter": "r",
+                            "flux_perfect": 100.0,
+                            "survey_idx": 0,
+                            "obs_idx": obs_idx,
+                        }
+                    ],
+                }
+            ]
+        )
+        ct = build_component_table({"SNIa": nf}, survey_idx=0)
+        hist = SceneHistory()
+        if promoted:
+            hist._append_visit(
+                v_ctx,
+                pd.DataFrame({"scene_id": [0], "obs_idx": [obs_idx], "ra": [obj_ra], "dec": [obj_dec]}),
+                None,
+                None,
+                scene_id=0,
+            )
+            return SceneExecutionResult(0, ct, None, None, hist, {}, [])
+        objs = _make_obj_df(scene_id=0, local_object_id=0, ra=obj_ra, dec=obj_dec, first_mjd=mjd_val)
+        hist._append_visit(
+            v_ctx,
+            pd.DataFrame(
+                {
+                    "scene_id": [0],
+                    "obs_idx": [obs_idx],
+                    "ra": [obj_ra],
+                    "dec": [obj_dec],
+                    "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+                }
+            ),
+            None,
+            objs,
+            scene_id=0,
+        )
+        return SceneExecutionResult(0, ct, objs, None, hist, {}, [])
+
+    # 1. Explicit object shifted 10.5" > margin=10.0" raises RegionBorderError (even if inside region).
+    with pytest.raises(RegionBorderError, match="margin"):
+        _assemble(
+            [_single_scene(180.0, 0.0, 180.0 + 10.5 / 3600.0, 0.0, obs_idx=0)],
+            obstable,
+            region=(0, 6),
+            margin=10.0,
+        )
+
+    # 2. Promoted unassociated detection shifted 10.5" > margin=10.0" raises RegionBorderError.
+    with pytest.raises(RegionBorderError, match="margin"):
+        _assemble(
+            [_single_scene(180.0, 0.0, 180.0 + 10.5 / 3600.0, 0.0, obs_idx=0, promoted=True)],
+            obstable,
+            region=(0, 6),
+            margin=10.0,
+        )
+
+    # 3. Non-finite coordinates and |dec| > 90 raise RegionBorderError.
+    for bad_ra, bad_dec in ((float("nan"), 0.0), (0.0, float("inf")), (180.0, 90.5), (180.0, -90.5)):
+        with pytest.raises(RegionBorderError):
+            _assemble(
+                [_single_scene(180.0, 0.0, bad_ra, bad_dec, obs_idx=0)],
+                obstable,
+                region=(0, 6),
+                margin=10.0,
+            )
+
+    # 4. Object in a 0-component scene raises RegionBorderError.
+    empty_nf = make_nested_frame([{"id": 0, "ra": 0.0, "dec": 0.0, "lightcurve": []}])
+    empty_base = build_component_table({"SNIa": empty_nf}, survey_idx=0)
+    empty_ct = ComponentTable(
+        survey_idx=0, components=empty_base.components, observations=empty_base.observations, params={}
+    )
+    sr_zero_comp = _single_scene(180.0, 0.0, 180.0, 0.0, obs_idx=0)
+    sr_zero_comp = SceneExecutionResult(0, empty_ct, sr_zero_comp.objects, None, sr_zero_comp.history, {}, [])
+    with pytest.raises(RegionBorderError):
+        _assemble([sr_zero_comp], obstable, region=(0, 6), margin=10.0)
+
+    # 5. Exact float-boundary displacement: (45, 0) -> (46, 0) passes at margin=3600.0".
+    f_1deg, _ = _assemble(
+        [_single_scene(45.0, 0.0, 46.0, 0.0, obs_idx=1)], obstable, region=(0, 5), margin=3600.0
+    )
+    assert len(f_1deg) == 1
+
+    # 6. Review Focus #2: margin=0.0 passes exact pole equivalence (0, 90) -> (90, 90), rejects tiny shift.
+    pole_reg = (0, 0)
+    assert objects_in_region_mask(np.array([0.0]), np.array([90.0]), pole_reg).tolist() == [True]
+    f_pole, _ = _assemble(
+        [_single_scene(0.0, 90.0, 90.0, 90.0, obs_idx=2)], obstable, region=pole_reg, margin=0.0
+    )
+    assert len(f_pole) == 1
+
+    with pytest.raises(RegionBorderError):
+        _assemble(
+            [_single_scene(180.0, 0.0, 180.0 + 1e-4 / 3600.0, 0.0, obs_idx=0)],
+            obstable,
+            region=(0, 6),
+            margin=0.0,
+        )
+
+    # 6b. Zero-margin 1-ULP HEALPix edge-straddling coordinates must raise RegionBorderError
+    # (never silently drop via float64 unit-vector rounding to 0.0") for both associated and promoted objects.
+    edge_ra = 14.358816976731843
+    comp_edge_dec = 26.99697466930222
+    obj_edge_dec = 26.996974669302222
+    assert objects_in_region_mask(np.array([edge_ra]), np.array([comp_edge_dec]), (0, 4)).tolist() == [True]
+    assert objects_in_region_mask(np.array([edge_ra]), np.array([obj_edge_dec]), (0, 0)).tolist() == [True]
+    for promoted_flag in (False, True):
+        with pytest.raises(RegionBorderError, match="margin=0.0"):
+            _assemble(
+                [
+                    _single_scene(
+                        edge_ra, comp_edge_dec, edge_ra, obj_edge_dec, obs_idx=3, promoted=promoted_flag
+                    )
+                ],
+                obstable,
+                region=(0, 4),
+                margin=0.0,
+            )
+
+    # 7. Invalid margin argument raises ValueError.
+    for bad_margin in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="margin"):
+            _assemble([], obstable, region=(0, 0), margin=bad_margin)  # type: ignore[arg-type]

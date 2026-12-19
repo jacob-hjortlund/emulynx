@@ -21,6 +21,14 @@ from ._validation import (
     require_int,
     series_to_int64,
 )
+from .exceptions import RegionBorderError
+from .hats_io import (
+    _sky_to_unit_vectors_canon,
+    angular_separation_arcsec,
+    angular_separation_arcsec_unit,
+    canonicalize_sky_coords,
+    objects_in_region_mask,
+)
 from .pipeline_emulator import SceneExecutionResult
 from .sampler import _sky_to_tangent_validated
 from .workspace import (
@@ -678,6 +686,97 @@ def _compute_truth_slice(
     if not matched_tids:
         return None
     return (ctx.comp_df, np.array([comp_pos_by_tid[tid] for tid in sorted(matched_tids)], dtype=np.int64))
+
+
+def _validate_scene_objects_within_margin(
+    scene_id: int,
+    scene_objects: Sequence[_AssembledObject],
+    comp_df: pd.DataFrame,
+    margin: float,
+    margin_limit: float,
+) -> None:
+    """Validate all assembled objects of one scene lie within ``margin`` of a scene component."""
+    obj_ra = np.array([o.top_core[0] for o in scene_objects], dtype=np.float64)
+    obj_dec = np.array([o.top_core[1] for o in scene_objects], dtype=np.float64)
+    bad_finite = ~(np.isfinite(obj_ra) & np.isfinite(obj_dec))
+    if bool(np.any(bad_finite)):
+        i = int(np.flatnonzero(bad_finite)[0])
+        o = scene_objects[i]
+        raise RegionBorderError(
+            f"Object (scene_id={scene_id}, local_object_id={o.local_object_id}) has non-finite "
+            f"final coordinates (ra={obj_ra[i]}, dec={obj_dec[i]}) [deg] and cannot be assigned to a region."
+        )
+    bad_dec = (obj_dec < -90.0) | (obj_dec > 90.0)
+    if bool(np.any(bad_dec)):
+        i = int(np.flatnonzero(bad_dec)[0])
+        o = scene_objects[i]
+        raise RegionBorderError(
+            f"Object (scene_id={scene_id}, local_object_id={o.local_object_id}) has out-of-range "
+            f"declination dec={obj_dec[i]} deg (expected [-90, 90])."
+        )
+    if len(comp_df) == 0:
+        o = scene_objects[0]
+        raise RegionBorderError(
+            f"Object (scene_id={scene_id}, local_object_id={o.local_object_id}) at "
+            f"(ra={obj_ra[0]}, dec={obj_dec[0]}) belongs to a scene with zero components "
+            f"(cannot satisfy margin={margin} arcsec)."
+        )
+
+    comp_ra_c, comp_dec_c = canonicalize_sky_coords(
+        comp_df["ra"].to_numpy(dtype=np.float64),
+        comp_df["dec"].to_numpy(dtype=np.float64),
+    )
+    obj_ra_c, obj_dec_c = canonicalize_sky_coords(obj_ra, obj_dec)
+    if margin == 0.0:
+        # At zero margin, require exact canonicalized coordinate-pair equality against at least
+        # one scene component so 1-ULP shifts across a HEALPix edge never round to d_min == 0.0.
+        comp_pairs = set(zip(comp_ra_c.tolist(), comp_dec_c.tolist(), strict=True))
+        for i, (ra_v, dec_v) in enumerate(zip(obj_ra_c.tolist(), obj_dec_c.tolist(), strict=True)):
+            if (ra_v, dec_v) not in comp_pairs:
+                o = scene_objects[i]
+                d_min = float(np.min(angular_separation_arcsec(ra_v, dec_v, comp_ra_c, comp_dec_c)))
+                raise RegionBorderError(
+                    f"Object (scene_id={scene_id}, local_object_id={o.local_object_id}) at "
+                    f"(ra={obj_ra[i]:.17g}, dec={obj_dec[i]:.17g}) does not match any scene component "
+                    f"under margin=0.0 arcsec (d_min={d_min:.6e} arcsec)."
+                )
+        return
+
+    comp_xyz = _sky_to_unit_vectors_canon(comp_ra_c, comp_dec_c)
+    obj_xyz = _sky_to_unit_vectors_canon(obj_ra_c, obj_dec_c)
+    chunk = max(1, 16_384 // comp_xyz.shape[0])
+    for start in range(0, obj_xyz.shape[0], chunk):
+        seps = angular_separation_arcsec_unit(obj_xyz[start : start + chunk, None, :], comp_xyz[None, :, :])
+        d_min_arr = np.min(seps, axis=1)
+        bad = np.flatnonzero(d_min_arr > margin_limit)
+        if bad.size > 0:
+            i = start + int(bad[0])
+            o = scene_objects[i]
+            raise RegionBorderError(
+                f"Object (scene_id={scene_id}, local_object_id={o.local_object_id}) at "
+                f"(ra={obj_ra[i]:.6f}, dec={obj_dec[i]:.6f}) lies {float(d_min_arr[int(bad[0])]):.6f} arcsec "
+                f"from all scene components, exceeding margin={margin:.6f} arcsec."
+            )
+
+
+def _filter_and_match_truth(
+    assembled_objects: list[_AssembledObject],
+    obstable: ObsTable,
+    *,
+    region: tuple[int, int],
+    margin_f: float | None,
+) -> list[_AssembledObject]:
+    """Filter out-of-region objects when ``margin_f`` is set, sort, and match truth lazily."""
+    if margin_f is not None and assembled_objects:
+        obj_ras = np.array([o.top_core[0] for o in assembled_objects], dtype=np.float64)
+        obj_decs = np.array([o.top_core[1] for o in assembled_objects], dtype=np.float64)
+        keep_mask = objects_in_region_mask(obj_ras, obj_decs, region)
+        assembled_objects = [
+            obj for obj, keep in zip(assembled_objects, keep_mask.tolist(), strict=True) if keep
+        ]
+    assembled_objects.sort(key=lambda item: item.sort_key)
+    _match_region_truth(assembled_objects, obstable)
+    return assembled_objects
 
 
 def _match_region_truth(assembled_objects: Sequence[_AssembledObject], obstable: ObsTable) -> None:
@@ -1341,6 +1440,7 @@ def assemble_region_output(
     stamp_size: int,
     region: tuple[int, int],
     n_stages: int,
+    margin: float | None = None,
 ) -> tuple[NestedFrame, list[list[ResolvedPayload]]]:
     """Assemble a region's canonical blinded-ready ``NestedFrame`` and resolved stage payloads.
 
@@ -1355,9 +1455,17 @@ def assemble_region_output(
     stamp_size : int
         Square cutout width in pixels [px].
     region : tuple of (int, int)
-        ``(healpix_order, healpix_pixel)`` identifier used to encode ``object_id``.
+        ``(healpix_order, healpix_pixel)`` identifier used to encode ``object_id`` and
+        filter surviving objects when ``margin`` is provided.
     n_stages : int
         Total number of stages in ``PipelineEmulator.stages``.
+    margin : float, optional
+        Sky border margin in arcseconds [arcsec]. When provided, validates every assembled
+        object lies within ``margin`` of its scene (with ``margin * (1 + 1e-9) + 1e-9``
+        arcsec floating-point rounding tolerance for ``margin > 0``, or exact canonicalized
+        coordinate-pair equality at ``margin == 0.0``, raising
+        :class:`~emulynx.RegionBorderError` otherwise) and retains only objects landing
+        inside ``region`` and their payloads.
 
     Returns
     -------
@@ -1370,6 +1478,8 @@ def assemble_region_output(
     """
     s_size = require_int(stamp_size, name="stamp_size", min_val=1, exc_type=ValueError)
     region_order, region_pixel = region
+    margin_f = require_float(margin, name="margin", min_val=0.0) if margin is not None else None
+    margin_limit = 0.0 if (margin_f is None or margin_f == 0.0) else margin_f * (1.0 + 1e-9) + 1e-9
     obj_stage_cols = [c for c in declared_columns if c.row_kind == "object"]
     nested_stage_cols = [c for c in declared_columns if c.row_kind == "nested"]
 
@@ -1385,20 +1495,22 @@ def assemble_region_output(
     assembled_objects: list[_AssembledObject] = []
     scene_payload_records: list[tuple[int, list[_PendingPayload]]] = []
     for scene_res in scene_results:
-        assembled_objects.extend(
-            _assemble_scene_objects(
-                scene_res,
-                obj_stage_cols=obj_stage_cols,
-                nested_stage_cols=nested_stage_cols,
-                det_stage_names=det_stage_names,
-                forced_stage_names=forced_stage_names,
-                stamp_size=s_size,
-            )
+        scene_objs = _assemble_scene_objects(
+            scene_res,
+            obj_stage_cols=obj_stage_cols,
+            nested_stage_cols=nested_stage_cols,
+            det_stage_names=det_stage_names,
+            forced_stage_names=forced_stage_names,
+            stamp_size=s_size,
         )
+        if margin_f is not None and scene_objs:
+            _validate_scene_objects_within_margin(
+                scene_res.scene_id, scene_objs, scene_res.components.components, margin_f, margin_limit
+            )
+        assembled_objects.extend(scene_objs)
         scene_payload_records.append((scene_res.scene_id, list(scene_res.deferred_payloads)))
 
-    assembled_objects.sort(key=lambda item: item.sort_key)
-    _match_region_truth(assembled_objects, obstable)
+    assembled_objects = _filter_and_match_truth(assembled_objects, obstable, region=region, margin_f=margin_f)
 
     n_obj = len(assembled_objects)
     object_ids = [encode_object_id(region_order, region_pixel, rank) for rank in range(n_obj)]
