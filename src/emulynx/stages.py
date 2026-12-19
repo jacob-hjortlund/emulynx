@@ -20,6 +20,7 @@ from ._validation import (
     series_to_int64,
 )
 from .exceptions import CompatibilityError, WorkspaceAccessError
+from .hats_io import DEFAULT_MAX_HATS_ORDER, MAX_HATS_ORDER
 from .workspace import (
     _DETECTION_FLOAT_COLUMNS,
     STANDARD_CORE_COLUMNS,
@@ -282,6 +283,9 @@ class Stage:
     ) -> None:
         """Optional stateless hook invoked once per region with surviving deferred payloads.
 
+        Distributed executors may retry region tasks despite ``pure=False``, so
+        file-producing implementations should be idempotent or write atomically.
+
         Parameters
         ----------
         payloads : sequence of ResolvedPayload
@@ -304,15 +308,26 @@ class SceneStage(Stage):
         Soft target maximum number of active components per HEALPix sky region (> 0).
     margin : float, default 10.0
         Sky border margin [arcsec] used for whole-scene region evaluation (>= 0).
+    max_order : int, default 10
+        Maximum HEALPix order in ``[0, 10]`` allowed for HATS region alignment.
     """
 
     scope: StageScope = "survey"
 
-    def __init__(self, *, max_rows_per_region: int = 100_000, margin: float = 10.0) -> None:
+    def __init__(
+        self,
+        *,
+        max_rows_per_region: int = 100_000,
+        margin: float = 10.0,
+        max_order: int = DEFAULT_MAX_HATS_ORDER,
+    ) -> None:
         self.max_rows_per_region: int = require_int(
             max_rows_per_region, name="max_rows_per_region", min_val=1, exc_type=ValueError
         )
         self.margin: float = require_float(margin, name="margin", min_val=0.0)
+        self.max_order: int = require_int(
+            max_order, name="max_order", min_val=0, max_val=MAX_HATS_ORDER, exc_type=ValueError
+        )
 
     def group(self, ra: NDArray[np.float64], dec: NDArray[np.float64]) -> NDArray[np.int64]:
         """Assign a 1D integer scene label to every active component.

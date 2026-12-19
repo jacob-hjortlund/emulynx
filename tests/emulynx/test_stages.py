@@ -73,7 +73,11 @@ def test_scene_stage_validation_grouping_and_run_rejection(
     """SceneStage validates args, assigns singleton scene labels, and forbids run(work)."""
     ss = SceneStage(max_rows_per_region=50_000, margin=12.5)
     assert ss.scope == "survey" and ss.on_demand is False
-    assert ss.max_rows_per_region == 50_000 and ss.margin == 12.5
+    assert ss.max_rows_per_region == 50_000 and ss.margin == 12.5 and ss.max_order == 10
+
+    ss_ord = SceneStage(max_order=4)
+    assert ss_ord.max_order == 4
+    assert pickle.loads(pickle.dumps(ss_ord)).max_order == 4
 
     labels = ss.group(np.array([10.0, 20.0, 30.0]), np.array([-5.0, 0.0, 5.0]))
     assert labels.dtype == np.int64
@@ -92,6 +96,9 @@ def test_scene_stage_validation_grouping_and_run_rejection(
     for bad_margin in (-1.0, float("nan"), float("inf"), True):
         with pytest.raises(ValueError):
             SceneStage(margin=bad_margin)  # type: ignore[arg-type]
+    for bad_order in (-1, 11, True, 2.5):
+        with pytest.raises(ValueError):
+            SceneStage(max_order=bad_order)  # type: ignore[arg-type]
 
     work = make_workspace(survey_info=simple_survey_info, seed=11)
     with pytest.raises(WorkspaceAccessError):
