@@ -13,12 +13,16 @@ from typing import Any
 
 import hats
 import joblib
+import nested_pandas as npd
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from hats.io.validation import is_valid_catalog
+from lightcurvelynx.models.basic_models import ConstantSEDModel
+from lightcurvelynx.models.strong_lens_model import ResolvedStrongLensModel
+from lightcurvelynx.simulate import simulate_lightcurves
 from lightcurvelynx.survey_info import SurveyInfo
 from lightcurvelynx.utils.parallelization_utils import JoblibExecutor
 from nested_pandas import NestedFrame
@@ -299,10 +303,11 @@ def test_default_emulator_registry_lifecycle() -> None:
 
 
 def test_emulate_products_input_normalization_and_validation(
+    tmp_path: Path,
     make_nested_frame: Callable[..., NestedFrame],
     make_survey_info: Callable[..., SurveyInfo],
 ) -> None:
-    """Covers bare NestedFrame, ClassRound, SimulationRounds, dict, group_cols, and error rejections."""
+    """Covers bare NestedFrame, ClassRound, SimulationRounds, paths, dict, group_cols, and work_dir."""
     survey = make_survey_info("lsst", n_visits=2)
     emu = PipelineEmulator([SceneStage(), _StubDetect()], stamp_size=51)
 
@@ -340,6 +345,14 @@ def test_emulate_products_input_normalization_and_validation(
     assert list(out_bare["lsst"]["truth"].iloc[0]["class_label"]) == [DEFAULT_CLASS_LABEL]
     assert list(out_bare["lsst"]["truth"].iloc[0]["group_id"]) == [f"{DEFAULT_CLASS_LABEL}:r0:0"]
 
+    # Bare Path + bare-string group_cols works identically on single-class file inputs.
+    p_r0 = tmp_path / "r0.parquet"
+    nf_r0.to_parquet(p_r0)
+    out_bare_path = emulate_products(
+        p_r0, survey, emulators={"LSST": emu}, group_cols="lens.system_id", rng=7, progress_bar=False
+    )
+    assert list(out_bare_path["lsst"]["truth"].iloc[0]["group_id"]) == [f"{DEFAULT_CLASS_LABEL}:r0:0"]
+
     assert (
         len(
             emulate_products(
@@ -362,14 +375,20 @@ def test_emulate_products_input_normalization_and_validation(
         "glSNIa:r1:0",
     ]
 
-    for bad_path in (
-        Path("/tmp/sim.parquet"),
-        "/tmp/sim.parquet",
-        [Path("/tmp/sim.parquet")],
-        {"SNIa": Path("/tmp/sim.parquet")},
-    ):
-        with pytest.raises(NotImplementedError):
-            emulate_products(bad_path, survey, emulators={"lsst": emu})  # type: ignore[arg-type]
+    # Upfront file existence, directory, mixed memory/file, sequence, group_cols, and work_dir errors.
+    missing = tmp_path / "does_not_exist.parquet"
+    for bad_missing in (missing, str(missing), [missing], {"SNIa": missing}):
+        with pytest.raises(FileNotFoundError):
+            emulate_products(bad_missing, survey, emulators={"lsst": emu})
+
+    dir_as_file = tmp_path / "a_dir"
+    dir_as_file.mkdir()
+    with pytest.raises(IsADirectoryError):
+        emulate_products(dir_as_file, survey, emulators={"lsst": emu})
+
+    with pytest.raises(TypeError, match="mix"):
+        emulate_products({"SNIa": nf_r0, "AGN": p_r0}, survey, emulators={"lsst": emu})
+
     for bad_seq in ([nf_r0], {"SNIa": [nf_r0]}):
         with pytest.raises(TypeError):
             emulate_products(bad_seq, survey, emulators={"lsst": emu})  # type: ignore[arg-type]
@@ -380,6 +399,15 @@ def test_emulate_products_input_normalization_and_validation(
         emulate_products(
             {"glSNIa": nf_r0}, survey, emulators={"lsst": emu}, group_cols={"unknown": "lens.id"}
         )
+
+    work_file = tmp_path / "not_a_dir.txt"
+    work_file.write_text("x", encoding="utf-8")
+    with pytest.raises(NotADirectoryError):
+        emulate_products(p_r0, survey, emulators={"lsst": emu}, work_dir=work_file)
+    with pytest.raises(ValueError, match="work_dir"):
+        emulate_products(p_r0, survey, emulators={"lsst": emu}, work_dir="   ")
+    with pytest.raises(TypeError, match="work_dir"):
+        emulate_products(p_r0, survey, emulators={"lsst": emu}, work_dir=b"/tmp/bad")  # type: ignore[call-overload]
 
 
 def test_emulate_products_survey_selection_skipping_and_original_survey_idx(
@@ -1804,3 +1832,513 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
                 progress_bar=False,
             )
         assert sibling_done == [True]
+
+
+# ---------------------------------------------------------------------------
+# PR 8b: Out-of-core 3-pass Parquet input re-sort, work_dir, parity & scaling
+# ---------------------------------------------------------------------------
+
+
+class _WildcardParamCheckStage(Stage):
+    """Verify projected wildcard/unified params on every scene and attach a summary object column."""
+
+    scope = "scene"
+    reads = ("components", "objects")
+    writes = ("objects",)
+    params = {"SNIa": ("host.*",)}
+    group_invariant_params = {"glSNIa": ("lens.z_lens",)}
+    columns = (ColumnSpec("host_vec_sum", "object", np.float64),)
+
+    def run(self, work: Workspace) -> None:
+        objs = work["objects"]
+        if objs is None or len(objs) == 0:
+            return
+        comp_tbl = work["components"]
+        val = 0.0
+        if "SNIa" in comp_tbl.params and "host.vec" in comp_tbl.params["SNIa"].columns:
+            vec_s = comp_tbl.params["SNIa"]["host.vec"]
+            assert isinstance(vec_s.dtype, pd.ArrowDtype)
+            assert vec_s.dtype.pyarrow_dtype == pa.list_(pa.float64())
+            for item in vec_s.tolist():
+                val += sum(item)
+        obj_out = objs.copy()
+        obj_out["host_vec_sum"] = np.full(len(obj_out), val, dtype=np.float64)
+        work["objects"] = obj_out
+
+
+def test_emulate_products_parquet_inputs_exact_parity_all_modes(
+    tmp_path: Path,
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    spectrograph_survey_info: SurveyInfo,
+    spawn_pool: ProcessPoolExecutor,
+    assert_emulated_catalogs_equal: Callable[..., None],
+    assert_parquet_matches_frame: Callable[..., None],
+) -> None:
+    """Parquet inputs match ClassRound in-memory reference bit-for-bit across all 3 output modes."""
+    times = [60000.0, 60005.0, 60010.0, 60400.0]
+    filters = ["r", "g", "r", "g"]
+    survey = make_survey_info(
+        "lsst", ra_center=0.0, dec_center=0.0, times=times, filters=filters, seeing=0.8, noise_err=10.0
+    )
+    survey_list = [spectrograph_survey_info, survey]  # active lsst is at survey_idx=1!
+
+    def _s1_obs(flux: float = 500.0, *, long_span: bool = False) -> list[dict[str, Any]]:
+        obs = [
+            obs_dict(0, 60000.0, flux, "r", survey_idx=1),
+            obs_dict(1, 60005.0, flux, "g", survey_idx=1),
+            obs_dict(2, 60010.0, 0.0, "r", survey_idx=1),
+        ]
+        if long_span:
+            obs.append(obs_dict(3, 60400.0, flux, "g", survey_idx=1))
+        return obs
+
+    dict_t = pa.dictionary(pa.int32(), pa.string())
+    # SNIa: flat list[Path] with shuffled IDs, zero-visit row, inactive intermediate part,
+    # RA=0/360 border blend partner, fixed_size_list in part 0 + 1-row list final batch in part 2.
+    sn_p0 = make_nested_frame(
+        [
+            comp_row(20, 359.9997, 0.0, _s1_obs(450.0, long_span=True)),
+            comp_row(5, 10.0, 15.0, []),  # 0-visit row (null lightcurve in Parquet)
+            comp_row(10, 12.0, 20.0, _s1_obs(550.0, long_span=False)),
+        ],
+        params={
+            "host.z": [0.1, 0.2, 0.3],
+            "host.vec": [[1.0, 2.0], [9.0, 9.0], [3.0, 4.0]],
+            "host.tag": ["spiral", "unused", "elliptical"],
+        },
+        params_arrow_types={"host.vec": pa.list_(pa.float64(), 2), "host.tag": dict_t},
+        categorical_filter=True,
+    )
+    sn_p1_inactive = make_nested_frame(
+        [comp_row(0, 25.0, 5.0, [obs_dict(0, 60000.0, 100.0, "r", survey_idx=0)])],
+        params={"host.z": [0.0], "host.vec": [[0.0, 0.0]], "host.tag": ["none"]},
+        params_arrow_types={"host.vec": pa.list_(pa.float64(), 2), "host.tag": dict_t},
+    )
+    sn_p2_single = make_nested_frame(
+        [comp_row(3, 330.0, -25.0, _s1_obs(600.0, long_span=True))],
+        params={"host.z": [0.4], "host.vec": [[5.0, 6.0]], "host.tag": ["dwarf"]},
+        params_arrow_types={"host.vec": pa.list_(pa.float64()), "host.tag": dict_t},
+    )
+
+    # glSNIa: multi-round SimulationRounds straddling files & RA=0/360 border (blending with SNIa id=20).
+    gl_r0_p0 = make_nested_frame(
+        [comp_row(0, 0.0003, 0.0, _s1_obs(480.0, long_span=True))],
+        params={"lens.system_id": [7], "lens.z_lens": [0.45]},
+    )
+    gl_r0_p1 = make_nested_frame(
+        [comp_row(1, 35.0, -5.0, _s1_obs(520.0, long_span=False))],
+        params={"lens.system_id": [7], "lens.z_lens": [0.45]},
+    )
+    gl_r1_p0 = make_nested_frame(
+        [comp_row(0, 345.0, -10.0, _s1_obs(510.0, long_span=True))],
+        params={"lens.system_id": [7], "lens.z_lens": [0.65]},
+    )
+
+    # AGN: single bare Path.
+    agn_p0 = make_nested_frame([comp_row(0, 12.0005, 20.0, _s1_obs(420.0, long_span=False))])
+
+    in_dir = tmp_path / "inputs"
+    in_dir.mkdir()
+    sn_paths = [in_dir / "sn_p0.parquet", in_dir / "sn_p1.parquet", in_dir / "sn_p2.parquet"]
+    sn_p0.to_parquet(sn_paths[0], row_group_size=2)
+    sn_p1_inactive.to_parquet(sn_paths[1])
+    sn_p2_single.to_parquet(sn_paths[2])
+
+    gl_r0_paths = [in_dir / "gl_r0_p0.parquet", in_dir / "gl_r0_p1.parquet"]
+    gl_r1_path = in_dir / "gl_r1_p0.parquet"
+    gl_r0_p0.to_parquet(gl_r0_paths[0])
+    gl_r0_p1.to_parquet(gl_r0_paths[1])
+    gl_r1_p0.to_parquet(gl_r1_path)
+
+    agn_path = in_dir / "agn.parquet"
+    agn_p0.to_parquet(agn_path)
+
+    base_lsst = LSSTAlertEmulator(bands=("g", "r"), max_rows_per_region=2, max_order=2, margin=10.0)
+    emu = PipelineEmulator([*base_lsst.stages, _WildcardParamCheckStage()], stamp_size=base_lsst.stamp_size)
+
+    # Reference built from the exact same ordered part files loaded individually into ClassRound.
+    mem_results = {
+        "SNIa": ClassRound(tuple(npd.read_parquet(p) for p in sn_paths)),
+        "glSNIa": SimulationRounds(
+            (
+                ClassRound(tuple(npd.read_parquet(p) for p in gl_r0_paths)),
+                npd.read_parquet(gl_r1_path),
+            )
+        ),
+        "AGN": npd.read_parquet(agn_path),
+    }
+    file_results = {
+        "SNIa": sn_paths,
+        "glSNIa": SimulationRounds((gl_r0_paths, gl_r1_path)),
+        "AGN": agn_path,
+    }
+    gcols = {"glSNIa": "lens.system_id"}
+
+    ref = emulate_products(
+        mem_results,
+        survey_list,
+        emulators={"lsst": emu},
+        group_cols=gcols,
+        rng=2026,
+        progress_bar=False,
+    )["lsst"]
+    assert len(ref) >= 4
+    assert list(ref["object_id"]) == sorted(ref["object_id"].tolist())
+
+    # 1. Parquet-in -> in-memory NestedFrame (serial, unordered executor).
+    explicit_work = tmp_path / "work_root"
+    for executor in (None, _UnorderedMapExecutor()):
+        got = emulate_products(
+            file_results,
+            survey_list,
+            emulators={"lsst": emu},
+            group_cols=gcols,
+            rng=2026,
+            work_dir=explicit_work,
+            executor=executor,
+            progress_bar=False,
+        )["lsst"]
+        assert_emulated_catalogs_equal(ref, got)
+    assert explicit_work.is_dir() and list(explicit_work.iterdir()) == []
+
+    # 2. Parquet-in -> Parquet-out (spawn_pool).
+    pq_out_root = tmp_path / "pq_out"
+    pq_paths = emulate_products(
+        file_results,
+        survey_list,
+        emulators={"lsst": emu},
+        group_cols=gcols,
+        rng=2026,
+        output_path=pq_out_root,
+        output_format="parquet",
+        executor=spawn_pool,
+        progress_bar=False,
+    )["lsst"]
+    assert_parquet_matches_frame(pq_paths, ref, is_hats=False)
+    assert not any(tmp_path.glob(".emulynx_work_*"))
+
+    # 3. Parquet-in -> HATS-out (num_jobs=2) + strict validation + LSDB read.
+    hats_out_root = tmp_path / "hats_out"
+    cat_dir = emulate_products(
+        file_results,
+        survey_list,
+        emulators={"lsst": emu},
+        group_cols=gcols,
+        rng=2026,
+        output_path=hats_out_root,
+        output_format="hats",
+        num_jobs=2,
+        progress_bar=False,
+    )["lsst"]
+    assert is_valid_catalog(cat_dir, strict=True)
+    part_paths = _hats_partition_paths(cat_dir)
+    assert_parquet_matches_frame(part_paths, ref, is_hats=True)
+    assert not any(tmp_path.glob(".emulynx_work_*"))
+
+    # 0-active Parquet input short-circuits cleanly without creating work_dir or stage_dir.
+    empty_work = tmp_path / "empty_work"
+    empty_out = emulate_products(
+        {"SNIa": [sn_paths[1]]},
+        survey_list,
+        emulators={"lsst": emu},
+        rng=2026,
+        work_dir=empty_work,
+        progress_bar=False,
+    )["lsst"]
+    assert len(empty_out) == 0 and not empty_work.exists()
+
+    lsdb = pytest.importorskip("lsdb")
+    lcat = lsdb.open_catalog(cat_dir)
+    assert list(lcat.columns) == list(ref.columns)
+    ldf = lcat.compute().sort_values("object_id", kind="mergesort").reset_index(drop=True)
+    assert list(ldf["object_id"]) == list(ref["object_id"])
+
+
+def test_emulate_products_cross_part_lens_mismatch_aborts_before_pass3(
+    tmp_path: Path,
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cross-part & cross-region group_invariant_params mismatch raises before Pass 3 and cleans work_dir."""
+    survey = make_survey_info("lsst", n_visits=2)
+    emu = PipelineEmulator(
+        [FriendsOfFriendsScenes(max_rows_per_region=1, max_order=2), _StubDetect()],
+        stamp_size=51,
+    )
+    p0 = make_nested_frame(
+        [comp_row(0, 10.0, 0.0, [obs_dict(0, 60000.0, 100.0, "r")])],
+        params={"lens.system_id": [11], "lens.z_lens": [0.4]},
+    )
+    p1 = make_nested_frame(
+        [comp_row(0, 200.0, -20.0, [obs_dict(0, 60000.0, 100.0, "r")])],
+        params={"lens.system_id": [11], "lens.z_lens": [0.8]},
+    )
+    f0, f1 = tmp_path / "lens_p0.parquet", tmp_path / "lens_p1.parquet"
+    p0.to_parquet(f0)
+    p1.to_parquet(f1)
+
+    pass3_calls = 0
+    orig_region_fn = emulate_mod._run_region_task
+
+    def _spy_region(task: Any) -> Any:
+        nonlocal pass3_calls
+        pass3_calls += 1
+        return orig_region_fn(task)
+
+    monkeypatch.setattr(emulate_mod, "_run_region_task", _spy_region)
+    work_root = tmp_path / "work"
+    with pytest.raises(ValueError) as exc_info:
+        emulate_products(
+            {"glSNIa": [f0, f1]},
+            survey,
+            emulators={"lsst": emu},
+            group_cols={"glSNIa": "lens.system_id"},
+            work_dir=work_root,
+            progress_bar=False,
+        )
+    msg = str(exc_info.value)
+    assert "lens" in msg and "lens.z_lens" in msg and "glSNIa" in msg and "glSNIa:r0:11" in msg
+    assert pass3_calls == 0
+    assert work_root.is_dir() and list(work_root.iterdir()) == []
+
+
+def test_emulate_products_parquet_worker_failure_drains_and_cleans_work_dir(
+    tmp_path: Path,
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    spawn_pool: ProcessPoolExecutor,
+) -> None:
+    """Worker failure on Parquet inputs drains siblings, preserves work_dir parent, and cleans run subdir."""
+    survey, nf, _, fail_emu = _make_two_region_fail_setup(
+        make_survey_info, make_nested_frame, comp_row, obs_dict
+    )
+    pq_in = tmp_path / "in.parquet"
+    nf.to_parquet(pq_in)
+
+    work_root = tmp_path / "explicit_work"
+    out_root = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="Simulated region failure"):
+        emulate_products(
+            {"SNIa": pq_in},
+            survey,
+            emulators={"lsst": fail_emu},
+            rng=5,
+            output_path=out_root,
+            output_format="parquet",
+            work_dir=work_root,
+            executor=spawn_pool,
+            progress_bar=False,
+        )
+    assert work_root.is_dir() and list(work_root.iterdir()) == []
+    assert not (out_root / "lsst" / ".tmp_write").exists()
+    assert len(list((out_root / "lsst_aux").glob("finished_*.txt"))) >= 1
+
+    # Concurrent Pass 2 worker failure under spawn_pool drains sibling Pass 2 writer and cleans work_dir.
+    pass2_emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, margin=10.0),
+            _PosKeyedBlendDetect(),
+            _StubAssociate(),
+        ],
+        stamp_size=51,
+    )
+    p2_bad = make_nested_frame(
+        [comp_row(0, 170.0, 0.0, [obs_dict(-1, 60000.0, 100.0, "r")])]  # negative obs_idx fails in Pass 2!
+    )
+    p2_good = make_nested_frame(
+        [comp_row(i, 190.0 + 0.01 * i, 0.0, [obs_dict(0, 60000.0, 120.0, "r")]) for i in range(40)]
+    )
+    p2_bad_pq, p2_good_pq = tmp_path / "p2_bad.parquet", tmp_path / "p2_good.parquet"
+    p2_bad.to_parquet(p2_bad_pq)
+    p2_good.to_parquet(p2_good_pq)
+    with pytest.raises(ValueError, match="Negative obs_idx"):
+        emulate_products(
+            {"SNIa": [p2_bad_pq, p2_good_pq]},
+            survey,
+            emulators={"lsst": pass2_emu},
+            work_dir=work_root,
+            executor=spawn_pool,
+            progress_bar=False,
+        )
+    assert work_root.is_dir() and list(work_root.iterdir()) == []
+
+    # Explicit work_dir overlapping managed survey output or auxiliary directories is rejected upfront.
+    overlap_out = tmp_path / "overlap_out"
+    for bad_work in (
+        overlap_out / "lsst",
+        overlap_out / "lsst" / "dataset",
+        overlap_out / "lsst" / ".tmp_write",
+        overlap_out / "lsst_aux",
+    ):
+        with pytest.raises(ValueError, match="work_dir"):
+            emulate_products(
+                {"SNIa": pq_in},
+                survey,
+                emulators={"lsst": pass2_emu},
+                output_path=overlap_out,
+                work_dir=bad_work,
+                progress_bar=False,
+            )
+
+
+def test_emulate_products_parquet_scaling_many_parts_regions_and_groups(
+    tmp_path: Path,
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    assert_emulated_catalogs_equal: Callable[..., None],
+) -> None:
+    """8 files, 80 components, multiple regions, and 10 cross-part groups match in-memory reference."""
+    survey = make_survey_info("lsst", ra_center=180.0, dec_center=0.0, n_visits=2, rotation=(0.0, 25.0))
+    rng = np.random.default_rng(12345)
+    n_parts, comps_per_part, n_groups = 8, 10, 10
+    group_z = rng.uniform(0.1, 1.2, size=n_groups)
+
+    part_paths: list[Path] = []
+    for p_idx in range(n_parts):
+        rows: list[dict[str, Any]] = []
+        sys_ids: list[int] = []
+        z_vals: list[float] = []
+        for k in range(comps_per_part):
+            gid = k  # Each of 10 groups spans all 8 parts!
+            ra = float(rng.uniform(135.0, 225.0))
+            dec = float(rng.uniform(-40.0, 40.0))
+            rows.append(
+                comp_row(
+                    k,
+                    ra,
+                    dec,
+                    [
+                        obs_dict(0, 60000.0, 100.0 + 2.0 * k, "r"),
+                        obs_dict(1, 60001.0, 90.0 + float(p_idx), "g"),
+                    ],
+                )
+            )
+            sys_ids.append(gid)
+            z_vals.append(float(group_z[gid]))
+        df_p = make_nested_frame(rows, params={"lens.system_id": sys_ids, "lens.z_lens": z_vals})
+        p_path = tmp_path / f"scale_part_{p_idx}.parquet"
+        df_p.to_parquet(p_path)
+        part_paths.append(p_path)
+
+    emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=10, max_order=2),
+            _StubDetect(),
+            _StubAssociate(),
+        ],
+        stamp_size=51,
+    )
+    mem_ref = emulate_products(
+        {"glSNIa": ClassRound(tuple(npd.read_parquet(p) for p in part_paths))},
+        survey,
+        emulators={"lsst": emu},
+        group_cols={"glSNIa": "lens.system_id"},
+        rng=99,
+        progress_bar=False,
+    )["lsst"]
+    assert len({decode_object_id(int(oid))[:2] for oid in mem_ref["object_id"].tolist()}) >= 4
+
+    work_root = tmp_path / "scale_work"
+    pq_got = emulate_products(
+        {"glSNIa": part_paths},
+        survey,
+        emulators={"lsst": emu},
+        group_cols={"glSNIa": "lens.system_id"},
+        rng=99,
+        work_dir=work_root,
+        progress_bar=False,
+    )["lsst"]
+    assert_emulated_catalogs_equal(mem_ref, pq_got)
+    assert work_root.is_dir() and list(work_root.iterdir()) == []
+
+
+def test_emulate_products_lightcurvelynx_parquet_integration(
+    tmp_path: Path,
+    make_survey_info: Callable[..., SurveyInfo],
+    assert_emulated_catalogs_equal: Callable[..., None],
+) -> None:
+    """Real lightcurvelynx.simulate_lightcurves Parquet outputs (single + multi-batch) match ClassRound."""
+    survey = make_survey_info("lsst", ra_center=180.0, dec_center=0.0, n_visits=3, noise_err=10.0)
+    survey.obstable.survey_values["radius"] = 2.0
+
+    # 1. Single-batch bare Path via ConstantSEDModel.
+    sn_model = ConstantSEDModel(
+        brightness=500.0, ra=180.0, dec=0.0, redshift=0.2, t0=60000.0, node_label="sn"
+    )
+    sn_path = simulate_lightcurves(
+        sn_model,
+        num_samples=4,
+        survey_info=survey,
+        batch_size=10,
+        output_file_path=tmp_path / "sn_single.parquet",
+        apply_saturation=False,
+        progress_bar=False,
+        rng=np.random.default_rng(101),
+    )
+    assert isinstance(sn_path, Path) and sn_path.is_file()
+
+    # 2. Multi-batch list[Path] (including 1-row final batch!) via ResolvedStrongLensModel.
+    src_model = ConstantSEDModel(
+        brightness=600.0, ra=180.01, dec=0.0, redshift=0.5, t0=60000.0, node_label="src"
+    )
+    lens_model = ResolvedStrongLensModel(
+        src_model,
+        source_x=0.1,
+        source_y=-0.05,
+        image_x=np.array([0.6, -0.6]),
+        image_y=np.array([0.2, -0.2]),
+        macro_magnifications=np.array([3.0, 2.0]),
+        time_delays=np.array([0.0, 1.5]),
+        node_label="lens",
+    )
+    lens_paths = simulate_lightcurves(
+        lens_model,
+        num_samples=5,
+        survey_info=survey,
+        batch_size=2,  # 2 + 2 + 1 (1-row final batch!)
+        output_file_path=tmp_path / "lensed.parquet",
+        apply_saturation=False,
+        progress_bar=False,
+        rng=np.random.default_rng(202),
+    )
+    assert isinstance(lens_paths, list) and len(lens_paths) == 3
+
+    emu = LSSTAlertEmulator(bands=("g", "r"), max_rows_per_region=10, max_order=2)
+    mem_single = emulate_products(
+        npd.read_parquet(sn_path), survey, emulators={"lsst": emu}, rng=7, progress_bar=False
+    )["lsst"]
+    pq_single = emulate_products(sn_path, survey, emulators={"lsst": emu}, rng=7, progress_bar=False)["lsst"]
+    assert len(pq_single) >= 1
+    assert_emulated_catalogs_equal(mem_single, pq_single)
+
+    mem_multi = emulate_products(
+        {
+            "SNIa": npd.read_parquet(sn_path),
+            "glSNIa": ClassRound(tuple(npd.read_parquet(p) for p in lens_paths)),
+        },
+        survey,
+        emulators={"lsst": emu},
+        group_cols={"glSNIa": "lens.system_id"},
+        rng=7,
+        progress_bar=False,
+    )["lsst"]
+    pq_multi = emulate_products(
+        {"SNIa": sn_path, "glSNIa": lens_paths},
+        survey,
+        emulators={"lsst": emu},
+        group_cols={"glSNIa": "lens.system_id"},
+        rng=7,
+        progress_bar=False,
+    )["lsst"]
+    assert len(pq_multi) >= 1
+    assert_emulated_catalogs_equal(mem_multi, pq_multi)
