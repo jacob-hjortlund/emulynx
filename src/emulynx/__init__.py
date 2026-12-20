@@ -105,3 +105,5 @@ __all__ = [
     "get_default_emulator",
     "register_default_emulator",
 ]
+
+from . import surveys as surveys  # noqa: E402, F401

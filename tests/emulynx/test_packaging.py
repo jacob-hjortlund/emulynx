@@ -106,7 +106,7 @@ def test_no_optional_extras_imported() -> None:
     """Core emulynx import does not pull in optional flow or image dependencies."""
     code = (
         "import sys, emulynx; "
-        "bad = [p for p in ('pzflow', 'torch', 'astrophot', 'caustics') if p in sys.modules]; "
+        "bad = [p for p in ('galsim', 'pzflow', 'torch', 'astrophot', 'caustics') if p in sys.modules]; "
         "assert not bad, f'Unexpected optional imports: {bad}'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
