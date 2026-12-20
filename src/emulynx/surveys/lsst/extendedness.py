@@ -91,7 +91,7 @@ class Extendedness(MeasurementStage):
         visit = work.visit
         if visit is None:
             raise CompatibilityError("Extendedness requires an active visit context (work.visit is None).")
-        pixel_scale = float(visit.pixel_scale)
+        pixel_scale = visit.pixel_scale
 
         detections = _require_optional_frame(work, "detections")
         if detections is None:
@@ -100,7 +100,7 @@ class Extendedness(MeasurementStage):
 
         n_det = len(detections)
         if n_det == 0:
-            out_empty = detections.copy(deep=True)
+            out_empty = detections.copy(deep=False)
             out_empty["extendedness"] = np.empty(0, dtype=np.float64)
             work["detections"] = out_empty
             return
@@ -110,18 +110,14 @@ class Extendedness(MeasurementStage):
         ixx_psf = coerce_float64_array(detections["ixx_psf"], name="detections.ixx_psf")
         iyy_psf = coerce_float64_array(detections["iyy_psf"], name="detections.iyy_psf")
 
-        finite = np.isfinite(ixx) & np.isfinite(iyy) & np.isfinite(ixx_psf) & np.isfinite(iyy_psf)
+        ok = np.flatnonzero(np.isfinite(ixx) & np.isfinite(iyy) & np.isfinite(ixx_psf) & np.isfinite(iyy_psf))
         ext = np.full(n_det, np.nan, dtype=np.float64)
-        if bool(finite.any()):
-            inv_ps2 = 1.0 / (pixel_scale * pixel_scale)
-            t_obj = (ixx[finite] + iyy[finite]) * inv_ps2
-            t_psf = (ixx_psf[finite] + iyy_psf[finite]) * inv_ps2
-            pos_psf = t_psf > 0.0
-            if bool(pos_psf.any()):
-                chi = (t_obj[pos_psf] - t_psf[pos_psf]) / np.power(t_psf[pos_psf], self._exponent)
-                vals = np.full(t_obj.shape[0], np.nan, dtype=np.float64)
-                vals[pos_psf] = -np.expm1(-0.5 * chi * chi)
-                ext[finite] = vals
+        inv_ps2 = 1.0 / (pixel_scale * pixel_scale)
+        t_obj = (ixx[ok] + iyy[ok]) * inv_ps2
+        t_psf = (ixx_psf[ok] + iyy_psf[ok]) * inv_ps2
+        pos = t_psf > 0.0
+        chi = (t_obj[pos] - t_psf[pos]) / np.power(t_psf[pos], self._exponent)
+        ext[ok[pos]] = -np.expm1(-0.5 * chi * chi)
 
         out_det = detections.copy(deep=True)
         out_det["extendedness"] = ext

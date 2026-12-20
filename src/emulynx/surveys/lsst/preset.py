@@ -30,7 +30,7 @@ __all__ = [
 
 _RELIABILITY_THRESHOLD_CUTOFF = datetime.date(2026, 2, 25)  # ap_pipe PR #255 (48bf19d / 1106b87, w.2026.09)
 _BIPARTITE_ASSOC_CUTOFF = datetime.date(2026, 6, 25)  # ap_association PR #358 (d691909, w.2026.26)
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 @dataclass(frozen=True)
@@ -43,25 +43,25 @@ class _LSSTVersionDefaults:
 
 def _resolve_lsst_version(version: str | datetime.date | None) -> _LSSTVersionDefaults:
     """Resolve historical LSST version key (``None``, ``'latest'``, ISO date, or ``date``)."""
-    if version is None or version == "latest":
+    if version is None:
         return _LSSTVersionDefaults(use_bipartite=True, min_score=0.5)
     if isinstance(version, datetime.datetime):
         raise TypeError(
             "version must be None, 'latest', a strict ISO 'YYYY-MM-DD' string, or datetime.date "
-            "(not datetime.datetime)."
+            "(not datetime.datetime; pass .date())."
         )
     if isinstance(version, datetime.date):
         v_date = version
     elif isinstance(version, str):
-        if not _ISO_DATE_RE.fullmatch(version):
-            raise ValueError(
-                f"version must be 'latest' or a strict ISO 'YYYY-MM-DD' date string, got {version!r}."
-            )
+        if version == "latest":
+            return _LSSTVersionDefaults(use_bipartite=True, min_score=0.5)
         try:
+            if not _ISO_DATE_RE.fullmatch(version):
+                raise ValueError
             v_date = datetime.date.fromisoformat(version)
         except ValueError as exc:
             raise ValueError(
-                f"version must be 'latest' or a valid ISO 'YYYY-MM-DD' calendar date, got {version!r}."
+                f"version must be 'latest' or a strict ISO 'YYYY-MM-DD' calendar date, got {version!r}."
             ) from exc
     else:
         raise TypeError(
@@ -83,12 +83,15 @@ def _build_lsst_association(
 ) -> BipartiteAssociation | NearestNeighbourAssociation:
     """Build the versioned LSST association stage and reject bipartite-only args on NN versions."""
     if defaults.use_bipartite:
-        return BipartiteAssociation(
-            radius=radius,
-            position_sigma_floor=0.05 if position_sigma_floor is None else position_sigma_floor,
-            position_sigma_fallback=0.2 if position_sigma_fallback is None else position_sigma_fallback,
-            new_object_min_score=new_object_min_score,
-        )
+        kwargs: dict[str, float] = {
+            "radius": radius,
+            "new_object_min_score": new_object_min_score,
+        }
+        if position_sigma_floor is not None:
+            kwargs["position_sigma_floor"] = position_sigma_floor
+        if position_sigma_fallback is not None:
+            kwargs["position_sigma_fallback"] = position_sigma_fallback
+        return BipartiteAssociation(**kwargs)
     if position_sigma_floor is not None or position_sigma_fallback is not None:
         raise ValueError(
             "position_sigma_floor and position_sigma_fallback only apply to bipartite association "
@@ -274,7 +277,8 @@ class LSSTAlertEmulator(PipelineEmulator):
       rather than an APDB sequence ID.
     - No ``diaSourceId`` column is emitted, and pixel/centroid quality-flag
       rejection (e.g. ``slot_Centroid_flag``) is not emulated.
-    - ``ra_dec_Cov`` and ``{band}_scienceFluxMean`` are not emulated.
+    - ``ra_dec_Cov``, ``{band}_scienceFluxMean/MeanErr``, and
+      ``{band}_fpFluxMean/MeanErr`` are not emulated.
     """
 
     def __init__(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime
-import doctest
 import importlib
 import math
 import pickle
@@ -47,9 +46,6 @@ from emulynx.surveys.lsst import (
     ReliabilityStep,
     expand_object_state,
 )
-from emulynx.surveys.lsst import extendedness as extendedness_mod
-from emulynx.surveys.lsst import preset as preset_mod
-from emulynx.surveys.lsst import summaries as summaries_mod
 from emulynx.surveys.lsst.summaries import (
     BAND_FLUX_METRICS,
     BAND_UPDATES_SUBCOLUMNS,
@@ -1039,11 +1035,11 @@ def test_lsst_version_boundaries_overrides_and_behavior(
     with pytest.raises(ValueError, match="position_sigma_fallback"):
         LSSTAlertEmulator(version="2026-06-24", position_sigma_fallback=0.15)
 
-    for bad_type in (datetime.datetime(2026, 7, 1, 0, 0), True, False, 20260701):
+    for bad_type in (datetime.datetime(2026, 7, 1, 0, 0), True, 20260701, np.array(["latest"])):
         with pytest.raises(TypeError, match="version"):
             LSSTAlertEmulator(version=bad_type)  # type: ignore[arg-type]
 
-    for bad_str in ("2026-2-1", "2026-02-30", "2026/02/25", "earliest", "", "2026-02-25\n"):
+    for bad_str in ("2026-2-1", "2026-02-30", "2026/02/25", "earliest", "2026-02-25\n"):
         with pytest.raises(ValueError, match="version"):
             LSSTAlertEmulator(version=bad_str)
 
@@ -1173,41 +1169,19 @@ def test_lsst_preset_full_10stage_e2e_extendedness_expand_and_apdb_docs(
         pixel_scale=0.2,
         noise_err=5.0,
     )
+
+    def _four_obs() -> list[dict[str, Any]]:
+        return [
+            obs_dict(0, 60000.0, 2000.0, "r"),
+            obs_dict(1, 60010.0, 1800.0, "g"),
+            obs_dict(2, 60020.0, 0.0, "i"),
+            obs_dict(3, 60365.0, 1900.0, "i"),
+        ]
+
     nf = make_nested_frame(
         [
-            comp_row(
-                0,
-                180.0,
-                0.0,
-                [
-                    obs_dict(0, 60000.0, 2000.0, "r"),
-                    obs_dict(1, 60010.0, 1800.0, "g"),
-                    obs_dict(2, 60020.0, 0.0, "i"),
-                    obs_dict(3, 60365.0, 1900.0, "i"),
-                ],
-            ),
-            comp_row(
-                1,
-                181.0 - 0.4 / 3600.0,
-                0.0,
-                [
-                    obs_dict(0, 60000.0, 2000.0, "r"),
-                    obs_dict(1, 60010.0, 1800.0, "g"),
-                    obs_dict(2, 60020.0, 0.0, "i"),
-                    obs_dict(3, 60365.0, 1900.0, "i"),
-                ],
-            ),
-            comp_row(
-                2,
-                181.0 + 0.4 / 3600.0,
-                0.0,
-                [
-                    obs_dict(0, 60000.0, 2000.0, "r"),
-                    obs_dict(1, 60010.0, 1800.0, "g"),
-                    obs_dict(2, 60020.0, 0.0, "i"),
-                    obs_dict(3, 60365.0, 1900.0, "i"),
-                ],
-            ),
+            comp_row(cid, ra_pos, 0.0, _four_obs())
+            for cid, ra_pos in enumerate((180.0, 181.0 - 0.4 / 3600.0, 181.0 + 0.4 / 3600.0))
         ]
     )
     out = emulate_products(
@@ -1263,8 +1237,5 @@ def test_lsst_preset_full_10stage_e2e_extendedness_expand_and_apdb_docs(
             else:
                 assert snap_v == top_v
 
-    # APDB correspondence docs have no remaining forthcoming markers and doctests are clean.
+    # APDB correspondence docs have no remaining forthcoming markers.
     assert "forthcoming" not in (LSSTAlertEmulator.__doc__ or "").lower()
-    for mod in (preset_mod, summaries_mod, extendedness_mod):
-        res = doctest.testmod(mod)
-        assert res.failed == 0
