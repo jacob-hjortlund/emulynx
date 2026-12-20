@@ -739,11 +739,11 @@ class RegionWriteResult:
     """
 
     region: tuple[int, int]
-    path: Path | None
-    n_rows: int
-    file_bytes: int
-    skymap_pixels: NDArray[np.int64] | None
-    skymap_counts: NDArray[np.int64] | None
+    path: Path | None = None
+    n_rows: int = 0
+    file_bytes: int = 0
+    skymap_pixels: NDArray[np.int64] | None = None
+    skymap_counts: NDArray[np.int64] | None = None
     skymap_order: int | None = None
 
 
@@ -866,30 +866,14 @@ def write_region_output(
     if output_format not in ("parquet", "hats"):
         raise ValueError(f"output_format must be 'parquet' or 'hats', got {output_format!r}.")
     if len(frame) == 0:
-        return RegionWriteResult(
-            region=region,
-            path=None,
-            n_rows=0,
-            file_bytes=0,
-            skymap_pixels=None,
-            skymap_counts=None,
-            skymap_order=None,
-        )
+        return RegionWriteResult(region=region)
 
     tmp_dir = survey_dir / _TMP_WRITE_DIRNAME
     if output_format == "parquet":
         target = survey_dir / f"region_{region[0]}_{region[1]}.parquet"
         table, _ = _nested_frame_to_arrow_table(frame, add_healpix_29=False)
         n_bytes = _write_arrow_table_atomic(table, target, tmp_dir=tmp_dir)
-        return RegionWriteResult(
-            region=region,
-            path=target,
-            n_rows=len(frame),
-            file_bytes=n_bytes,
-            skymap_pixels=None,
-            skymap_counts=None,
-            skymap_order=None,
-        )
+        return RegionWriteResult(region=region, path=target, n_rows=len(frame), file_bytes=n_bytes)
 
     eff_skymap_order = (
         DEFAULT_HATS_SKYMAP_ORDER

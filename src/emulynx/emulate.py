@@ -433,8 +433,7 @@ def _cancel_and_drain_futures(futures: Sequence[Any]) -> None:
     other_futs: list[Any] = []
     for fut in futures:
         if isinstance(fut, concurrent.futures.Future):
-            with contextlib.suppress(Exception):
-                fut.cancel()
+            fut.cancel()
             stdlib_futs.append(fut)
         else:
             other_futs.append(fut)
@@ -645,6 +644,11 @@ def _resolve_active_surveys(
     return active
 
 
+def _managed_survey_dirs(out_root: Path, survey_name: str) -> tuple[Path, Path]:
+    """Return ``(survey_dir, stage_dir)`` for one active survey under ``out_root``."""
+    return out_root / survey_name, out_root / f"{survey_name}_aux"
+
+
 def _validate_survey_dir_name(survey_name: str) -> str:
     """Validate that ``survey_name`` is a safe single directory segment for output paths."""
     name = require_nonempty_str(survey_name, name="survey_name", reject_outer_ws=True)
@@ -678,9 +682,10 @@ def _validate_output_settings(
     seen_resolved: dict[Path, str] = {}
     for _, info, _ in active_surveys:
         sname = _validate_survey_dir_name(info.survey_name)
+        s_dir, aux_dir = _managed_survey_dirs(out_root, sname)
         for label, candidate in (
-            (f"survey '{sname}' output", out_root / sname),
-            (f"survey '{sname}' auxiliary stage", out_root / f"{sname}_aux"),
+            (f"survey '{sname}' output", s_dir),
+            (f"survey '{sname}' auxiliary stage", aux_dir),
         ):
             resolved = candidate.resolve()
             if resolved in seen_resolved:
@@ -709,23 +714,19 @@ def _build_empty_survey_frame(emulator: PipelineEmulator, survey_info: SurveyInf
     return empty_frame
 
 
-def _cleanup_survey_output_dirs(survey_dir: Path, stage_dir: Path | None, *, had_exc: bool) -> None:
+def _cleanup_survey_output_dirs(survey_dir: Path, stage_dir: Path, *, had_exc: bool) -> None:
     """Clean ``.tmp_write/`` and empty ``stage_dir``, never masking an active exception."""
     first_err: OSError | None = None
-    try:
-        _remove_tmp_write_dir(survey_dir)
-    except OSError as exc:
-        if had_exc:
-            _LOGGER.warning("Failed to remove temporary staging dir under '%s': %s", survey_dir, exc)
-        else:
-            first_err = exc
-    if stage_dir is not None:
+    for kind, target in (("tmp", survey_dir), ("stage", stage_dir)):
         try:
-            if not any(stage_dir.iterdir()):
-                stage_dir.rmdir()
+            if kind == "tmp":
+                _remove_tmp_write_dir(target)
+            elif not any(target.iterdir()):
+                target.rmdir()
         except OSError as exc:
             if had_exc:
-                _LOGGER.warning("Failed to remove empty stage_dir '%s': %s", stage_dir, exc)
+                label = "temporary staging dir under" if kind == "tmp" else "empty stage_dir"
+                _LOGGER.warning("Failed to remove %s '%s': %s", label, target, exc)
             elif first_err is None:
                 first_err = exc
     if first_err is not None:
@@ -838,8 +839,10 @@ def _emulate_survey_regions(
     if len(comp_table) == 0:
         return _emulate_empty_survey(emulator, survey_info, out_root=out_root, output_format=output_format)
 
-    survey_dir = None if out_root is None else out_root / survey_info.survey_name
-    stage_dir = None if out_root is None else out_root / f"{survey_info.survey_name}_aux"
+    survey_dir: Path | None = None
+    stage_dir: Path | None = None
+    if out_root is not None:
+        survey_dir, stage_dir = _managed_survey_dirs(out_root, survey_info.survey_name)
     tasks = _build_region_tasks(
         comp_table,
         scene_groups,
@@ -887,7 +890,7 @@ def _emulate_survey_regions(
         had_exc = True
         raise
     finally:
-        if survey_dir is not None:
+        if survey_dir is not None and stage_dir is not None:
             _cleanup_survey_output_dirs(survey_dir, stage_dir, had_exc=had_exc)
 
 

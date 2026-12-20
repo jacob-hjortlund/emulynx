@@ -19,6 +19,7 @@ from emulynx._validation import (
     has_default_range_index,
     is_missing_scalar,
     is_path_sequence,
+    normalize_path_arg,
     normalize_str_mapping,
     normalize_str_tuple,
     require_float,
@@ -48,6 +49,14 @@ def test_scalar_validators_int_float_str_and_missing() -> None:
     assert not is_missing_scalar(0) and not is_missing_scalar("")
     assert is_path_sequence([Path("a.parquet"), "b.parquet"])
     assert not is_path_sequence("a.parquet") and not is_path_sequence([]) and not is_path_sequence([1])
+    assert normalize_path_arg(Path("out"), name="output_path") == Path("out")
+    assert normalize_path_arg("out", name="output_path") == Path("out")
+    for bad_path_type in (b"/tmp/out", 123, None):
+        with pytest.raises(TypeError, match="output_path"):
+            normalize_path_arg(bad_path_type, name="output_path")
+    for bad_path_str in ("", "   "):
+        with pytest.raises(ValueError, match="output_path"):
+            normalize_path_arg(bad_path_str, name="output_path")
 
     assert require_int(np.int64(5), name="k", min_val=0, max_val=10, check_int64=True) == 5
     assert require_int(1 << 80, name="seed", min_val=0) == 1 << 80

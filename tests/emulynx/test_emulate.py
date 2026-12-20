@@ -1792,14 +1792,15 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
         sibling_done.append(True)
         return idx
 
-    with ThreadPoolExecutor(max_workers=2) as tpool, pytest.raises(SystemExit):
-        emulate_mod._map_tasks(
-            _sys_exit_or_wait,
-            [0, 1],
-            executor=tpool,
-            num_jobs=None,
-            desc="test",
-            unit="task",
-            progress_bar=False,
-        )
-    assert sibling_done == [True]
+    with ThreadPoolExecutor(max_workers=2) as tpool:
+        with pytest.raises(SystemExit):
+            emulate_mod._map_tasks(
+                _sys_exit_or_wait,
+                [0, 1],
+                executor=tpool,
+                num_jobs=None,
+                desc="test",
+                unit="task",
+                progress_bar=False,
+            )
+        assert sibling_done == [True]

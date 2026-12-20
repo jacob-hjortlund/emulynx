@@ -28,7 +28,6 @@ from hats.pixel_tree.pixel_tree import PixelTree
 from nested_pandas import NestedFrame
 from numpy.typing import ArrayLike, NDArray
 
-from emulynx._validation import normalize_path_arg
 from emulynx.hats_io import (
     DEFAULT_HATS_SKYMAP_ORDER,
     DEFAULT_MAX_HATS_ORDER,
@@ -549,21 +548,12 @@ def _make_writer_test_frame(
     return nf.join_nested(lc, "lightcurve").join_nested(bu, "band_updates").join_nested(truth, "truth")
 
 
-def test_normalize_path_arg_and_write_region_parquet_roundtrip(
+def test_write_region_parquet_roundtrip_and_fixed_size_list_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     assert_parquet_matches_frame: Callable[..., None],
 ) -> None:
-    """normalize_path_arg validates paths; Parquet writer handles schema alignment & fixed_size_list nulls."""
-    assert normalize_path_arg(tmp_path / "out", name="output_path") == tmp_path / "out"
-    assert normalize_path_arg(str(tmp_path / "out"), name="output_path") == tmp_path / "out"
-    for bad_type in (b"/tmp/out", 123, None):
-        with pytest.raises(TypeError, match="output_path"):
-            normalize_path_arg(bad_type, name="output_path")
-    for bad_str in ("", "   "):
-        with pytest.raises(ValueError, match="output_path"):
-            normalize_path_arg(bad_str, name="output_path")
-
+    """Parquet writer handles schema alignment, atomic replace errors, and fixed_size_list nulls."""
     f_pop = _make_writer_test_frame("pop", object_ids=[1, 2], ras=[10.0, 11.0], decs=[0.0, 1.0])
     f_null = _make_writer_test_frame("all_null", object_ids=[3], ras=[20.0], decs=[-2.0])
     f_empty = _make_writer_test_frame("empty")
@@ -609,26 +599,22 @@ def test_normalize_path_arg_and_write_region_parquet_roundtrip(
 
     # Nullable fixed_size_list rejected (top-level, nested, and null parent struct) without leaving dirs.
     fsl_type = pa.list_(pa.float32(), 2)
-    nf_top_bad = NestedFrame(
+    base_fsl = NestedFrame(
         {
             "object_id": pd.Series([1, 2], dtype=np.int64),
             "ra": pd.Series([10.0, 20.0], dtype=np.float64),
             "dec": pd.Series([0.0, 0.0], dtype=np.float64),
-            "bad_fsl": pd.Series(pa.array([[1.0, 2.0], None], type=fsl_type), dtype=pd.ArrowDtype(fsl_type)),
         }
+    )
+    nf_top_bad = base_fsl.assign(
+        bad_fsl=pd.Series(pa.array([[1.0, 2.0], None], type=fsl_type), dtype=pd.ArrowDtype(fsl_type))
     )
     bad_hats_dir = tmp_path / "bad_top_hats"
     with pytest.raises(ValueError, match="fixed_size_list"):
         write_region_output(nf_top_bad, region=(0, 0), survey_dir=bad_hats_dir, output_format="hats")
     assert not bad_hats_dir.exists()
 
-    nf_nested_bad = NestedFrame(
-        {
-            "object_id": pd.Series([1, 2], dtype=np.int64),
-            "ra": pd.Series([10.0, 20.0], dtype=np.float64),
-            "dec": pd.Series([0.0, 0.0], dtype=np.float64),
-        }
-    ).join_nested(
+    nf_nested_bad = base_fsl.join_nested(
         pd.DataFrame(
             {
                 "mjd": pd.Series([60000.0, 60001.0], index=[0, 1]),
@@ -645,31 +631,19 @@ def test_normalize_path_arg_and_write_region_parquet_roundtrip(
         )
 
     struct_fsl_type = pa.struct([("vec", fsl_type)])
-    nf_null_struct_bad = NestedFrame(
-        {
-            "object_id": pd.Series([1, 2], dtype=np.int64),
-            "ra": pd.Series([10.0, 20.0], dtype=np.float64),
-            "dec": pd.Series([0.0, 0.0], dtype=np.float64),
-            "wrapped": pd.Series(
-                pa.array([{"vec": [1.0, 2.0]}, None], type=struct_fsl_type),
-                dtype=pd.ArrowDtype(struct_fsl_type),
-            ),
-        }
+    nf_null_struct_bad = base_fsl.assign(
+        wrapped=pd.Series(
+            pa.array([{"vec": [1.0, 2.0]}, None], type=struct_fsl_type),
+            dtype=pd.ArrowDtype(struct_fsl_type),
+        )
     )
     with pytest.raises(ValueError, match="fixed_size_list"):
         write_region_output(
             nf_null_struct_bad, region=(0, 0), survey_dir=tmp_path / "bad_struct", output_format="parquet"
         )
 
-    nf_fsl_ok = NestedFrame(
-        {
-            "object_id": pd.Series([1, 2], dtype=np.int64),
-            "ra": pd.Series([10.0, 20.0], dtype=np.float64),
-            "dec": pd.Series([0.0, 0.0], dtype=np.float64),
-            "ok_fsl": pd.Series(
-                pa.array([[1.0, 2.0], [3.0, 4.0]], type=fsl_type), dtype=pd.ArrowDtype(fsl_type)
-            ),
-        }
+    nf_fsl_ok = base_fsl.assign(
+        ok_fsl=pd.Series(pa.array([[1.0, 2.0], [3.0, 4.0]], type=fsl_type), dtype=pd.ArrowDtype(fsl_type))
     )
     res_fsl_ok = write_region_output(
         nf_fsl_ok, region=(0, 0), survey_dir=tmp_path / "ok_fsl", output_format="parquet"

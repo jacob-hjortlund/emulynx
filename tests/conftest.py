@@ -554,11 +554,13 @@ def _assert_parquet_matches_frame(
 
     mem_table, _ = _nested_frame_to_arrow_table(mem_frame, add_healpix_29=is_hats)
     paths_list = list(parquet_paths)
-    schemas = [pq.read_schema(p) for p in paths_list]
-    for schema in schemas[1:]:
-        assert schemas[0].equals(schema), f"Cross-file Arrow schema mismatch:\n{schemas[0]}\nvs\n{schema}"
+    tables = [pq.ParquetFile(p).read() for p in paths_list]
+    for tbl in tables[1:]:
+        assert tables[0].schema.equals(tbl.schema), (
+            f"Cross-file Arrow schema mismatch:\n{tables[0].schema}\nvs\n{tbl.schema}"
+        )
 
-    disk_table = pa.concat_tables([pq.ParquetFile(p).read() for p in paths_list])
+    disk_table = pa.concat_tables(tables)
     assert disk_table.schema.equals(mem_table.schema), (
         f"Disk vs memory Arrow schema mismatch:\n{disk_table.schema}\nvs\n{mem_table.schema}"
     )
