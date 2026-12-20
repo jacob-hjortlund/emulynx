@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -583,14 +581,6 @@ def _check_arrow_struct_non_null(arrow_arr: pa.Array | pa.ChunkedArray, pa_indic
         raise ValueError("Null entry in 'params' column.")
 
 
-def _arrow_series_to_pa(series: pd.Series) -> pa.Array | pa.ChunkedArray:
-    """Return the backing PyArrow array or ``ChunkedArray`` without forcing chunk combination."""
-    arr = series.array
-    if isinstance(arr, pd.arrays.ArrowExtensionArray):
-        return arr._pa_array
-    return pa.array(series)
-
-
 def _widen_narrow_dict_col(col: pa.Array | pa.ChunkedArray) -> pa.Array | pa.ChunkedArray:
     """Widen ``dictionary<int8|int16, V>`` columns to ``int32`` before multi-chunk ``take``."""
     dtype = col.type
@@ -657,7 +647,7 @@ def extract_params_columns(
             raise ValueError(f"row_indices must lie in [0, {len(frame)}).")
 
     if _is_arrow_struct_series(params_col):
-        arrow_arr = _arrow_series_to_pa(params_col)
+        arrow_arr: pa.Array | pa.ChunkedArray = pa.array(params_col.array)
         available = {field.name for field in arrow_arr.type}
         missing = [name for name in names if name not in available]
         if missing:
@@ -759,38 +749,6 @@ def _param_values_equal(a: Any, b: Any) -> bool:
         b_py: int | float = int(b) if isinstance(b, int | np.integer) else float(b)
         return bool(a_py == b_py)
     return type(a) is type(b) and bool(a == b)
-
-
-def _canonical_param_digest(value: Any) -> bytes:
-    """Return a 32-byte SHA-256 digest matching ``_param_values_equal`` semantics."""
-    if isinstance(value, np.ndarray):
-        value = value.tolist()
-    if is_missing_scalar(value):
-        return hashlib.sha256(b"NA").digest()
-    if isinstance(value, bool | np.bool_):
-        return hashlib.sha256(b"B1" if bool(value) else b"B0").digest()
-    if isinstance(value, int | np.integer):
-        ival = int(value)
-        return hashlib.sha256(b"NUM:0" if ival == 0 else f"NUM:{ival}/1".encode("ascii")).digest()
-    if isinstance(value, float | np.floating):
-        fval = float(value)
-        if math.isinf(fval):
-            return hashlib.sha256(b"INF+" if fval > 0.0 else b"INF-").digest()
-        if fval == 0.0:
-            return hashlib.sha256(b"NUM:0").digest()
-        num, den = fval.as_integer_ratio()
-        return hashlib.sha256(f"NUM:{num}/{den}".encode("ascii")).digest()
-    if isinstance(value, str):
-        return hashlib.sha256(b"STR:" + value.encode("utf-8")).digest()
-    if isinstance(value, bytes):
-        return hashlib.sha256(b"BYT:" + value).digest()
-    if isinstance(value, list | tuple):
-        h = hashlib.sha256(b"SEQ:")
-        h.update(len(value).to_bytes(8, "big"))
-        for item in value:
-            h.update(_canonical_param_digest(item))
-        return h.digest()
-    raise TypeError(f"Unsupported non-canonical parameter value of type {type(value).__name__}.")
 
 
 def _find_first_group_mismatch(
@@ -984,7 +942,7 @@ def _concat_param_series(
         )
 
     if all(arrow_flags):
-        arrays = [_arrow_series_to_pa(s) for s in parts_series]
+        arrays: list[pa.Array | pa.ChunkedArray] = [pa.array(s.array) for s in parts_series]
         target_type = _resolve_arrow_concat_type(
             [arr.type for arr in arrays], class_label=class_label, field_name=field_name
         )

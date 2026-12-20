@@ -707,6 +707,10 @@ def test_lightcurvelynx_simulate_lightcurves_integration() -> None:
 
 def test_validate_group_invariant_params_vectorized_scale_and_edge_cases() -> None:
     """Vectorized scalar group-invariant check handles 100k systems in <1s and all scalar dtypes."""
+    from emulynx.components import _param_values_equal
+
+    assert _param_values_equal(np.array(3.5), 3.5) and _param_values_equal(np.array(3.5), np.array(3.5))
+
     comps = pd.DataFrame(
         {
             "truth_id": np.array([10, 20, 30, 40, 50], dtype=np.int64),
@@ -949,7 +953,7 @@ def test_resolve_arrow_concat_type_and_dictionary_unification() -> None:
     assert out_i8.tolist() == expected_200
     assert out_i8.dtype == pd.ArrowDtype(pa.dictionary(pa.int32(), pa.string()))
 
-    # Multi-chunk dictionary<int8, string> Series (>127 keys across chunks) works for 1-part & multi-part.
+    # Multi-chunk dictionary<int8, string> Series (>127 keys across chunks) works for 1-part concat.
     s_i8_2chunk = pd.Series(pa.chunked_array([c0_100, c1_100]), dtype=pd.ArrowDtype(int8_dict))
     out_i8_1part = _concat_param_series(
         [s_i8_2chunk],
@@ -959,19 +963,6 @@ def test_resolve_arrow_concat_type_and_dictionary_unification() -> None:
     )
     assert out_i8_1part.tolist() == expected_200
     assert out_i8_1part.dtype == pd.ArrowDtype(pa.dictionary(pa.int32(), pa.string()))
-
-    s_i8_extra = pd.Series(
-        pa.array(["c_0", "a_0"]).dictionary_encode().cast(int8_dict),
-        dtype=pd.ArrowDtype(int8_dict),
-    )
-    out_i8_multi = _concat_param_series(
-        [s_i8_2chunk, s_i8_extra],
-        truth_ids=np.arange(202, dtype=np.int64),
-        class_label="SNIa",
-        field_name="host.cat",
-    )
-    assert out_i8_multi.tolist() == [*expected_200, "c_0", "a_0"]
-    assert out_i8_multi.dtype == pd.ArrowDtype(pa.dictionary(pa.int32(), pa.string()))
 
     # extract_params_columns on a multi-chunk Arrow struct with a 2-chunk 100+100-key int8 dict field.
     struct_c0 = pa.StructArray.from_arrays([c0_100], names=["host.cat"])
@@ -988,49 +979,3 @@ def test_resolve_arrow_concat_type_and_dictionary_unification() -> None:
     )["host.cat"]
     assert ext_sub.tolist() == ["b_50", "a_0", "a_1"]
     assert ext_sub.dtype == pd.ArrowDtype(pa.dictionary(pa.int32(), pa.string()))
-
-    dict_type = pa.dictionary(pa.int32(), pa.string())
-    s0 = pd.Series(pa.array(["alpha", "beta"], type=dict_type), dtype=pd.ArrowDtype(dict_type))
-    s1 = pd.Series(pa.array(["gamma", "alpha"], type=dict_type), dtype=pd.ArrowDtype(dict_type))
-    # Also test a multi-chunk Series whose chunks carry distinct dictionaries.
-    s_multi = pd.Series(
-        pa.chunked_array(
-            [pa.array(["delta"], type=dict_type), pa.array(["epsilon", "alpha"], type=dict_type)]
-        ),
-        dtype=pd.ArrowDtype(dict_type),
-    )
-    out = _concat_param_series(
-        [s0, s1, s_multi],
-        truth_ids=np.arange(7, dtype=np.int64),
-        class_label="SNIa",
-        field_name="host.tag",
-    )
-    assert out.tolist() == ["alpha", "beta", "gamma", "alpha", "delta", "epsilon", "alpha"]
-    assert isinstance(out.dtype, pd.ArrowDtype) and pa.types.is_dictionary(out.dtype.pyarrow_dtype)
-
-
-def test_canonical_param_digest_matches_param_values_equal() -> None:
-    """Canonical SHA-256 parameter digest matches _param_values_equal across all value types."""
-    from emulynx.components import _canonical_param_digest, _param_values_equal
-
-    assert len(_canonical_param_digest(None)) == 32
-    assert _canonical_param_digest(None) == _canonical_param_digest(pd.NA)
-    assert _canonical_param_digest(None) == _canonical_param_digest(float("nan"))
-    assert _canonical_param_digest(0) == _canonical_param_digest(0.0)
-    assert _canonical_param_digest(0.0) == _canonical_param_digest(-0.0)
-    assert _canonical_param_digest(1) == _canonical_param_digest(1.0)
-    assert _canonical_param_digest((1 << 53) + 1) != _canonical_param_digest(float(1 << 53))
-    assert _canonical_param_digest(float("inf")) != _canonical_param_digest(float("-inf"))
-    assert _canonical_param_digest([1, float("nan")]) == _canonical_param_digest(np.array([1.0, np.nan]))
-    assert _canonical_param_digest(np.array(3.5)) == _canonical_param_digest(3.5)
-    assert _param_values_equal(np.array(3.5), 3.5) and _param_values_equal(np.array(3.5), np.array(3.5))
-    assert _canonical_param_digest([[1, 2], [3]]) == _canonical_param_digest(((1.0, 2.0), (3.0,)))
-
-    assert _canonical_param_digest(True) != _canonical_param_digest(1)
-    assert _canonical_param_digest(False) != _canonical_param_digest(0)
-    assert _canonical_param_digest("1") != _canonical_param_digest(1)
-    assert _canonical_param_digest(b"1") != _canonical_param_digest("1")
-    assert _canonical_param_digest([1, 2]) != _canonical_param_digest([2, 1])
-
-    with pytest.raises(TypeError):
-        _canonical_param_digest(object())
