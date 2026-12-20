@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import numpy as np
@@ -11,7 +11,7 @@ import pytest
 from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx.surveys.lsst import BipartiteAssociation, NearestNeighbourAssociation, ObjectUpdate
-from emulynx.workspace import VisitContext, Workspace
+from emulynx.workspace import VisitContext, Workspace, _safe_concat_frames
 
 
 def _make_lsst_visit(
@@ -89,6 +89,8 @@ def _make_lsst_detections(
     obs_idx: int = 0,
     ra_err: Any = None,
     dec_err: Any = None,
+    flux: Any = None,
+    fluxerr: Any = None,
     snr: list[float] | None = None,
     score: Any = None,
     mjd: list[float] | None = None,
@@ -123,6 +125,10 @@ def _make_lsst_detections(
         data["ra_err"] = _as_float_col(ra_err)
     if dec_err is not None:
         data["dec_err"] = _as_float_col(dec_err)
+    if flux is not None:
+        data["flux"] = _as_float_col(flux)
+    if fluxerr is not None:
+        data["fluxerr"] = _as_float_col(fluxerr)
     if snr is not None:
         data["snr"] = np.asarray(snr, dtype=np.float64)
     if score is not None:
@@ -203,5 +209,48 @@ def run_update_sequence(
         work._products["detections"] = last_df
         run_stage_in_workspace(work, stage, 1)
         return work._get_internal("objects"), work
+
+    return _run
+
+
+@pytest.fixture
+def run_update_visits(
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    simple_survey_info: SurveyInfo,
+) -> Callable[..., tuple[pd.DataFrame | None, Workspace, list[pd.DataFrame | None]]]:
+    """Run ``ObjectUpdate`` on every visit in sequence, archiving history and capturing snapshots."""
+
+    def _run(
+        stage: ObjectUpdate,
+        visits: list[tuple[int, float, str, pd.DataFrame | None]],
+        initial_objects: pd.DataFrame | None = None,
+        *,
+        spawn_by_obs: Mapping[int, pd.DataFrame] | None = None,
+        assoc: NearestNeighbourAssociation | BipartiteAssociation | None = None,
+    ) -> tuple[pd.DataFrame | None, Workspace, list[pd.DataFrame | None]]:
+        work = make_workspace(survey_info=simple_survey_info, seed=29)
+        history = work._get_internal("history")
+        if initial_objects is not None:
+            work._products["objects"] = initial_objects.copy(deep=True)
+        snapshots: list[pd.DataFrame | None] = []
+        for obs_idx, mjd, band, det_df in visits:
+            visit = _make_lsst_visit(obs_idx=obs_idx, mjd=mjd, band=band)
+            work._clear_visit_products()
+            work._set_visit(visit)
+            if spawn_by_obs is not None and obs_idx in spawn_by_obs:
+                spawned = spawn_by_obs[obs_idx].copy(deep=True)
+                cur_objs = work._get_internal("objects")
+                work._products["objects"] = (
+                    spawned if cur_objs is None else _safe_concat_frames([cur_objs, spawned])
+                )
+            work._products["detections"] = None if det_df is None else det_df.copy(deep=True)
+            if assoc is not None:
+                run_stage_in_workspace(work, assoc, 1)
+            run_stage_in_workspace(work, stage, 2)
+            cur_out = work._get_internal("objects")
+            snapshots.append(None if cur_out is None else cur_out.copy(deep=True))
+            history._append_visit(visit, work._get_internal("detections"), None, cur_out, scene_id=0)
+        return work._get_internal("objects"), work, snapshots
 
     return _run

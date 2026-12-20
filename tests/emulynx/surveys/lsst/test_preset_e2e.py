@@ -41,6 +41,12 @@ from emulynx.surveys.lsst import (
     ObjectUpdate,
     ReliabilityStep,
 )
+from emulynx.surveys.lsst.summaries import (
+    BAND_FLUX_METRICS,
+    BAND_UPDATES_SUBCOLUMNS,
+    LSST_BANDS,
+    OBJECT_DELTA_DET_COLUMNS,
+)
 from emulynx.tabular import (
     GaussianCandidates,
     GaussianDetection,
@@ -597,11 +603,25 @@ def test_e2e_isolated_and_lensed_scenes_alerts_forced_truth_and_blinding(
     assert len(out_merged) == 2
     assert len(out_split) == 3
 
+    expected_top_band_cols = tuple(f"{b}_{m}" for b in LSST_BANDS for m in BAND_FLUX_METRICS)
+    expected_det_delta_cols = tuple(name for name, _ in OBJECT_DELTA_DET_COLUMNS)
+    expected_bu_cols = tuple(name for name, _ in BAND_UPDATES_SUBCOLUMNS)
     for cat in (out_merged, out_split):
         assert_catalog_blinded(cat)
-        assert tuple(cat.columns[: len(OBJECT_CORE_COLUMNS)]) == OBJECT_CORE_COLUMNS
-        assert tuple(cat["lightcurve"].nest.columns) == (*LIGHTCURVE_CORE_COLUMNS, "score")
+        assert tuple(cat.columns) == (
+            *OBJECT_CORE_COLUMNS,
+            *expected_top_band_cols,
+            "lightcurve",
+            "truth",
+            "band_updates",
+        )
+        assert tuple(cat["lightcurve"].nest.columns) == (
+            *LIGHTCURVE_CORE_COLUMNS,
+            "score",
+            *expected_det_delta_cols,
+        )
         assert tuple(cat["truth"].nest.columns) == TRUTH_CORE_COLUMNS
+        assert tuple(cat["band_updates"].nest.columns) == expected_bu_cols
 
         for i in range(len(cat)):
             assert int(cat["n_detections"].iloc[i]) == 2
@@ -917,7 +937,10 @@ def test_e2e_missing_score_unvetted_pipeline_fallback(
 
     assert len(out_unvetted) == 1
     assert "score" not in out_unvetted["lightcurve"].nest.columns
-    assert tuple(out_unvetted["lightcurve"].nest.columns) == LIGHTCURVE_CORE_COLUMNS
+    assert tuple(out_unvetted["lightcurve"].nest.columns) == (
+        *LIGHTCURVE_CORE_COLUMNS,
+        *(name for name, _ in OBJECT_DELTA_DET_COLUMNS),
+    )
 
     lc_unv = out_unvetted["lightcurve"].iloc[0]
     lc_pre = out_preset["lightcurve"].iloc[0]

@@ -11,13 +11,21 @@ import pandas as pd
 import pytest
 from lightcurvelynx.survey_info import SurveyInfo
 
-from emulynx.exceptions import PipelineOrderError
+from emulynx.exceptions import CompatibilityError, PipelineOrderError
 from emulynx.hats_io import _canonicalize_validated_arrays, _sky_to_unit_vectors_canon
 from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.sampler import _sky_to_tangent_validated, _tangent_to_sky_validated
 from emulynx.stages import CandidatesStage, DetectionStage, SceneStage
 from emulynx.surveys.lsst import BipartiteAssociation, ObjectUpdate
 from emulynx.surveys.lsst._common import _validate_history_window
+from emulynx.surveys.lsst.summaries import (
+    BAND_FLUX_FLOAT_METRICS,
+    BAND_FLUX_METRICS,
+    BAND_UPDATES_SUBCOLUMNS,
+    LSST_BANDS,
+    OBJECT_DELTA_DET_COLUMNS,
+    _compute_band_summary,
+)
 from emulynx.workspace import VisitContext, Workspace
 
 
@@ -453,8 +461,13 @@ def test_object_update_sliding_window_first_last_mjd_and_untouched_objects(
     assert float(out_360.loc[0, "ra"]) == pytest.approx(exp_360[0], rel=1e-12, abs=1e-12)
     assert float(out_360.loc[0, "ra_err"]) == pytest.approx(exp_360[2], rel=1e-12, abs=1e-12)
 
-    # Object 1 (undetected at MJD 400) remains completely unchanged
-    pd.testing.assert_series_equal(out_360.iloc[1], objs_snapshot.iloc[1], check_exact=True)
+    # Object 1 (undetected at MJD 400) preserves all original columns and leaves new band columns uncorrupted
+    orig_cols = list(objs_snapshot.columns)
+    pd.testing.assert_series_equal(out_360[orig_cols].iloc[1], objs_snapshot.iloc[1], check_exact=True)
+    for b in LSST_BANDS:
+        assert pd.isna(out_360.loc[1, f"{b}_flux_ndata"])
+        for m in BAND_FLUX_FLOAT_METRICS:
+            assert math.isnan(float(out_360.loc[1, f"{b}_{m}"]))
     # Input objects DataFrame (including retained custom column) is isolated even under CoW=0
     out_360.loc[0, "ra"] = -999.0
     out_360.loc[0, "custom_tag"] = -777
@@ -805,3 +818,528 @@ def test_object_update_multi_object_scene_and_edge_cases(
     assert float(out_unsorted.loc[0, "ra_err"]) == pytest.approx(0.08)
     assert float(out_unsorted.loc[1, "ra"]) == pytest.approx(10.0001)
     assert math.isnan(float(out_unsorted.loc[1, "ra_err"]))
+
+
+def _concat_band_updates(work: Workspace) -> pd.DataFrame:
+    """Concatenate nested ``band_updates`` chunks buffered on ``work``."""
+    chunks = work._nested_rows_snapshot().get("band_updates", [])
+    if not chunks:
+        cols = ["local_object_id", *(c for c, _ in BAND_UPDATES_SUBCOLUMNS)]
+        return pd.DataFrame({c: pd.Series([], dtype=object) for c in cols})
+    return pd.concat(chunks, ignore_index=True)
+
+
+def test_object_update_bands_validation_compatibility_and_columns(
+    make_survey_info: Callable[..., SurveyInfo],
+    make_lsst_objects: Callable[..., pd.DataFrame],
+    make_lsst_detections: Callable[..., pd.DataFrame],
+    run_update_visits: Callable[..., tuple[pd.DataFrame | None, Workspace, list[pd.DataFrame | None]]],
+) -> None:
+    """ObjectUpdate validates bands, declares full columns, checks compatibility, and pickles cleanly."""
+    default = ObjectUpdate()
+    assert default.bands == LSST_BANDS
+    assert len(default.columns) == 8 * 6 + 11 + 1
+    with pytest.raises(AttributeError):
+        default.bands = ("g", "r")  # type: ignore[misc]
+
+    custom = ObjectUpdate(history_window=120.0, bands=("g", "r"))
+    assert custom.bands == ("g", "r")
+    assert len(custom.columns) == 8 * 2 + 11 + 1
+    obj_specs = [c for c in custom.columns if c.row_kind == "object"]
+    det_specs = [c for c in custom.columns if c.row_kind == "detection"]
+    nest_specs = [c for c in custom.columns if c.row_kind == "nested"]
+    assert [c.name for c in obj_specs] == [f"{b}_{m}" for b in ("g", "r") for m in BAND_FLUX_METRICS]
+    assert [c.name for c in det_specs] == [name for name, _ in OBJECT_DELTA_DET_COLUMNS]
+    assert len(nest_specs) == 1 and nest_specs[0].name == "band_updates"
+    assert nest_specs[0].subcolumns == BAND_UPDATES_SUBCOLUMNS
+
+    rt = pickle.loads(pickle.dumps(custom))
+    assert rt.history_window == 120.0 and rt.bands == ("g", "r") and rt.columns == custom.columns
+
+    for bad_bands in ((), [], ("r", "r"), "gr", [1, "r"]):
+        with pytest.raises(ValueError):
+            ObjectUpdate(bands=bad_bands)  # type: ignore[arg-type]
+
+    # check_compatibility accepts subset filters and empty ObsTable, rejects unsupported filter
+    ok_survey = make_survey_info("lsst", times=(60000.0, 60010.0), filters=("g", "r"))
+    empty_survey = make_survey_info("lsst", n_visits=0)
+    custom.check_compatibility(ok_survey)
+    custom.check_compatibility(empty_survey)
+
+    bad_survey = make_survey_info("lsst", times=(60000.0, 60010.0), filters=("g", "z"))
+    with pytest.raises(CompatibilityError, match=r"z.*g.*r"):
+        custom.check_compatibility(bad_survey)
+
+    # Runtime visit filter outside configured bands raises ValueError
+    det = make_lsst_detections([10.0], [0.0], oids=[0], obs_idx=0, flux=[100.0], fluxerr=[10.0])
+    objs = make_lsst_objects([0], [10.0], [0.0], default_err=0.05)
+    with pytest.raises(ValueError, match="z"):
+        run_update_visits(custom, [(0, 60000.0, "z", det)], objs)
+
+
+def test_object_update_multi_band_lifecycle_and_aging(
+    make_lsst_objects: Callable[..., pd.DataFrame],
+    make_lsst_detections: Callable[..., pd.DataFrame],
+    run_update_visits: Callable[..., tuple[pd.DataFrame | None, Workspace, list[pd.DataFrame | None]]],
+) -> None:
+    """Full 6-band >720d lifecycle verifies 48 object cols, 11 deltas, band_updates order, and windows."""
+    # Visit timeline for object 0:
+    # v0: day 0, u (100 +/- 10)
+    # v1: day 10, g (200 +/- 20)
+    # v2: day 20, r (300 +/- 15)
+    # v3: day 100, g (260 +/- 10)  -> partial aging target later
+    # v4: day 380, r (340 +/- 10)  -> window [20, 380]: u(0) & g(10) age out simultaneously!
+    #                                 u blanks completely; g ages partially (keeps day 100 only);
+    #                                 r keeps day 20 & 380.
+    # v5: day 420, r (380 +/- 12)  -> window [60, 420]: r(20) ages out (OWN band -> NO band_updates row!)
+    # v6: day 750, i (500 +/- 25)  -> window [390, 750]: g(100) & r(380) age out (g blanks, r keeps 420)
+    raw = [
+        (0, 0.0, "u", 100.0, 10.0),
+        (1, 10.0, "g", 200.0, 20.0),
+        (2, 20.0, "r", 300.0, 15.0),
+        (3, 100.0, "g", 260.0, 10.0),
+        (4, 380.0, "r", 340.0, 10.0),
+        (5, 420.0, "r", 380.0, 12.0),
+        (6, 750.0, "i", 500.0, 25.0),
+    ]
+    visits = [
+        (
+            obs,
+            mjd,
+            band,
+            make_lsst_detections(
+                [10.0], [0.0], oids=[0], obs_idx=obs, ra_err=[0.05], dec_err=[0.05], flux=[f], fluxerr=[e]
+            ),
+        )
+        for obs, mjd, band, f, e in raw
+    ]
+    objs_init = make_lsst_objects([0], [10.0], [0.0], default_err=0.05)
+    out_objs, work, snaps = run_update_visits(ObjectUpdate(history_window=360.0), visits, objs_init)
+    assert out_objs is not None
+
+    # All 48 top-level {band}_flux_* columns present with exact dtypes
+    for b in LSST_BANDS:
+        assert out_objs[f"{b}_flux_ndata"].dtype == pd.Int64Dtype()
+        for m in BAND_FLUX_FLOAT_METRICS:
+            assert out_objs[f"{b}_{m}"].dtype == np.float64
+
+    # All 11 stage-added detection delta columns + framework obj_ra/obj_dec archived in history
+    h_det = work._get_internal("history").detections
+    for col_name, col_dt in OBJECT_DELTA_DET_COLUMNS:
+        assert col_name in h_det.columns
+        assert h_det[col_name].dtype == col_dt
+    assert "obj_ra" in h_det.columns and "obj_dec" in h_det.columns
+
+    # Check band_updates emissions:
+    # - obs 4: u and g simultaneously aged out -> emitted in LSST_BANDS order ("u", then "g")
+    # - obs 5: own band "r" aged out -> ZERO band_updates rows for obs 5!
+    # - obs 6: g and r aged out -> emitted in LSST_BANDS order ("g", then "r")
+    bu = _concat_band_updates(work)
+    assert list(zip(bu["obs_idx"].tolist(), bu["filter"].tolist(), strict=True)) == [
+        (4, "u"),
+        (4, "g"),
+        (6, "g"),
+        (6, "r"),
+    ]
+    # Verify exact values at obs 4 (u blanked, g partially aged to day 100 only)
+    assert int(bu.loc[0, "flux_ndata"]) == 0 and math.isnan(float(bu.loc[0, "flux_mean"]))
+    assert int(bu.loc[1, "flux_ndata"]) == 1 and float(bu.loc[1, "flux_mean"]) == pytest.approx(260.0)
+    assert math.isnan(float(bu.loc[1, "flux_sigma"]))
+    # Verify obs 5 own-band aging reflected in detection deltas (r keeps only day 380 & 420)
+    exp_r5 = _compute_band_summary(np.array([340.0, 380.0]), np.array([10.0, 12.0]), np.array([380.0, 420.0]))
+    assert int(h_det.loc[5, "band_flux_ndata"]) == exp_r5[2]
+    assert float(h_det.loc[5, "band_flux_mean"]) == pytest.approx(exp_r5[0], rel=1e-12)
+    assert float(h_det.loc[5, "band_flux_max_slope"]) == pytest.approx((380.0 - 340.0) / 40.0, rel=1e-12)
+    # Final object state at obs 6: r keeps only day 420, i has day 750, u/g/z/y are blank
+    assert int(out_objs.loc[0, "r_flux_ndata"]) == 1 and float(out_objs.loc[0, "r_flux_mean"]) == 380.0
+    assert int(out_objs.loc[0, "i_flux_ndata"]) == 1 and float(out_objs.loc[0, "i_flux_mean"]) == 500.0
+    for blank_b in ("u", "g", "z", "y"):
+        assert int(out_objs.loc[0, f"{blank_b}_flux_ndata"]) == 0
+        assert math.isnan(float(out_objs.loc[0, f"{blank_b}_flux_mean"]))
+    assert snaps[4] is not None and int(snaps[4].loc[0, "g_flux_ndata"]) == 1
+
+    # Custom reversed band order emits simultaneous band_updates strictly in self.bands order
+    rev_visits = [
+        (
+            obs,
+            mjd,
+            band,
+            make_lsst_detections(
+                [10.0],
+                [0.0],
+                oids=[0],
+                obs_idx=obs,
+                ra_err=[0.05],
+                dec_err=[0.05],
+                flux=[100.0],
+                fluxerr=[10.0],
+            ),
+        )
+        for obs, mjd, band in ((0, 0.0, "g"), (1, 10.0, "z"), (2, 400.0, "r"))
+    ]
+    _, work_rev, _ = run_update_visits(
+        ObjectUpdate(history_window=360.0, bands=("z", "g", "r")), rev_visits, objs_init
+    )
+    bu_rev = _concat_band_updates(work_rev)
+    assert bu_rev["filter"].tolist() == ["z", "g"]
+
+    # history_window=0.0 ages out previous band at every advancing epoch; +inf never emits band_updates
+    _, work_w0, _ = run_update_visits(ObjectUpdate(history_window=0.0), rev_visits, objs_init)
+    bu_w0 = _concat_band_updates(work_w0)
+    assert list(zip(bu_w0["obs_idx"].tolist(), bu_w0["filter"].tolist(), strict=True)) == [(1, "g"), (2, "z")]
+
+    out_inf, work_inf, _ = run_update_visits(ObjectUpdate(history_window=math.inf), visits, objs_init)
+    assert len(_concat_band_updates(work_inf)) == 0
+    assert out_inf is not None and int(out_inf.loc[0, "n_detections"]) == 7
+    assert int(out_inf.loc[0, "u_flux_ndata"]) == 1 and int(out_inf.loc[0, "g_flux_ndata"]) == 2
+    assert int(out_inf.loc[0, "r_flux_ndata"]) == 3 and int(out_inf.loc[0, "i_flux_ndata"]) == 1
+
+
+def test_object_update_band_blanking_no_duplicate_updates(
+    make_lsst_objects: Callable[..., pd.DataFrame],
+    make_lsst_detections: Callable[..., pd.DataFrame],
+    run_update_visits: Callable[..., tuple[pd.DataFrame | None, Workspace, list[pd.DataFrame | None]]],
+) -> None:
+    """Aged-out bands blank to ndata=0 + 7 NaNs once with zero duplicate band_updates on later visits."""
+    visits = [
+        (
+            0,
+            0.0,
+            "g",
+            make_lsst_detections(
+                [10.0],
+                [0.0],
+                oids=[0],
+                obs_idx=0,
+                ra_err=[0.05],
+                dec_err=[0.05],
+                flux=[150.0],
+                fluxerr=[10.0],
+            ),
+        ),
+        (
+            1,
+            100.0,
+            "r",
+            make_lsst_detections(
+                [10.0],
+                [0.0],
+                oids=[0],
+                obs_idx=1,
+                ra_err=[0.05],
+                dec_err=[0.05],
+                flux=[200.0],
+                fluxerr=[10.0],
+            ),
+        ),
+        (
+            2,
+            400.0,
+            "r",
+            make_lsst_detections(
+                [10.0],
+                [0.0],
+                oids=[0],
+                obs_idx=2,
+                ra_err=[0.05],
+                dec_err=[0.05],
+                flux=[220.0],
+                fluxerr=[10.0],
+            ),
+        ),
+        (
+            3,
+            410.0,
+            "i",
+            make_lsst_detections(
+                [10.0],
+                [0.0],
+                oids=[0],
+                obs_idx=3,
+                ra_err=[0.05],
+                dec_err=[0.05],
+                flux=[180.0],
+                fluxerr=[10.0],
+            ),
+        ),
+        (
+            4,
+            420.0,
+            "z",
+            make_lsst_detections(
+                [10.0],
+                [0.0],
+                oids=[0],
+                obs_idx=4,
+                ra_err=[0.05],
+                dec_err=[0.05],
+                flux=[190.0],
+                fluxerr=[10.0],
+            ),
+        ),
+    ]
+    objs_init = make_lsst_objects([0], [10.0], [0.0], default_err=0.05)
+    out_objs, work, _ = run_update_visits(ObjectUpdate(history_window=360.0), visits, objs_init)
+    assert out_objs is not None
+    assert int(out_objs.loc[0, "g_flux_ndata"]) == 0
+    for m in BAND_FLUX_FLOAT_METRICS:
+        assert math.isnan(float(out_objs.loc[0, f"g_{m}"]))
+    bu = _concat_band_updates(work)
+    assert len(bu) == 1
+    assert int(bu.loc[0, "obs_idx"]) == 2 and bu.loc[0, "filter"] == "g" and int(bu.loc[0, "flux_ndata"]) == 0
+    for m in BAND_FLUX_FLOAT_METRICS:
+        assert math.isnan(float(bu.loc[0, m]))
+
+    # Mixed-validity band (ndata=0 with finite flux_min/max=100.0) still emits band_updates when aged out
+    mixed_visits = [
+        (
+            0,
+            0.0,
+            "g",
+            make_lsst_detections(
+                [10.0],
+                [0.0],
+                oids=[0],
+                obs_idx=0,
+                ra_err=[0.05],
+                dec_err=[0.05],
+                flux=[100.0],
+                fluxerr=[np.nan],
+            ),
+        ),
+        (
+            1,
+            400.0,
+            "r",
+            make_lsst_detections(
+                [10.0],
+                [0.0],
+                oids=[0],
+                obs_idx=1,
+                ra_err=[0.05],
+                dec_err=[0.05],
+                flux=[200.0],
+                fluxerr=[10.0],
+            ),
+        ),
+    ]
+    out_mix, work_mix, _ = run_update_visits(ObjectUpdate(history_window=360.0), mixed_visits, objs_init)
+    assert out_mix is not None and math.isnan(float(out_mix.loc[0, "g_flux_min"]))
+    bu_mix = _concat_band_updates(work_mix)
+    assert (
+        len(bu_mix) == 1 and bu_mix.loc[0, "filter"] == "g" and math.isnan(float(bu_mix.loc[0, "flux_min"]))
+    )
+
+
+def test_object_update_multi_object_spawn_and_multiyear_aging(
+    make_lsst_objects: Callable[..., pd.DataFrame],
+    make_lsst_detections: Callable[..., pd.DataFrame],
+    run_update_visits: Callable[..., tuple[pd.DataFrame | None, Workspace, list[pd.DataFrame | None]]],
+) -> None:
+    """Multi-object spawns with pd.NA ndata and multi-year no-aging/expiry-strip transitions stay exact."""
+
+    # Visit 0 (day 0, r): Object 0 created
+    # Visit 1 (day 50, g): Object 1 & Object 2 spawned via _safe_concat_frames (pd.NA in {b}_flux_ndata);
+    #                      only Object 1 detected -> Object 0 untouched, Object 2 keeps pd.NA!
+    # Visit 2 (day 365, u): Object 0 ages out day 0 r -> (0, 2, "r"); Object 2 initializes with 0 band_updates
+    # Visit 3 (day 450, r): Object 0 no aging (Case B shortcut: h_cnt == prev_n_det == 1) -> 0 band_updates
+    # Visit 4 (day 500, g): Object 0 no aging (Case B shortcut: h_cnt == prev_n_det == 2) -> 0 band_updates
+    # Visit 5 (day 520, g): Object 0 no aging (Case B shortcut: h_cnt == prev_n_det == 3) -> 0 band_updates
+    # Visit 6 (day 730, r): Object 0 window [370, 730] -> day 365 u ages out via Case C narrow expiry strip!
+    # Visit 7 (day 1000, i): Object 0 window [640, 1000] -> day 450 r, 500 g, 520 g expire (g blanks, r=730)
+    def _det(obs: int, oids: list[int], fluxes: list[float]) -> pd.DataFrame:
+        n = len(oids)
+        return make_lsst_detections(
+            [10.0 + i for i in range(n)],
+            [0.0] * n,
+            oids=oids,
+            obs_idx=obs,
+            ra_err=[0.05] * n,
+            dec_err=[0.05] * n,
+            flux=fluxes,
+            fluxerr=[10.0] * n,
+        )
+
+    visits = [
+        (0, 0.0, "r", _det(0, [0], [100.0])),
+        (1, 50.0, "g", _det(1, [1], [200.0])),
+        (2, 365.0, "u", _det(2, [0, 2], [110.0, 300.0])),
+        (3, 450.0, "r", _det(3, [0], [150.0])),
+        (4, 500.0, "g", _det(4, [0], [210.0])),
+        (5, 520.0, "g", _det(5, [0], [250.0])),
+        (6, 730.0, "r", _det(6, [0], [180.0])),
+        (7, 1000.0, "i", _det(7, [0], [400.0])),
+    ]
+    spawn_by_obs = {
+        0: make_lsst_objects([0], [10.0], [0.0], default_err=0.05, mjd=0.0),
+        1: make_lsst_objects([1, 2], [11.0, 12.0], [0.0, 0.0], default_err=0.05, mjd=50.0),
+    }
+    out_objs, work, snaps = run_update_visits(
+        ObjectUpdate(history_window=360.0), visits, spawn_by_obs=spawn_by_obs
+    )
+    assert out_objs is not None
+
+    # After Visit 1: Object 0 keeps r_flux_ndata==1, Object 1 has g_flux_ndata==1, Object 2 is pd.NA
+    snap1 = snaps[1]
+    assert snap1 is not None
+    assert int(snap1.loc[0, "r_flux_ndata"]) == 1 and int(snap1.loc[0, "g_flux_ndata"]) == 0
+    assert int(snap1.loc[1, "g_flux_ndata"]) == 1 and int(snap1.loc[1, "r_flux_ndata"]) == 0
+    assert pd.isna(snap1.loc[2, "g_flux_ndata"]) and pd.isna(snap1.loc[2, "r_flux_ndata"])
+
+    # After Visit 2: Object 2 initialized cleanly with u_flux_ndata==1 and others 0
+    snap2 = snaps[2]
+    assert snap2 is not None
+    assert int(snap2.loc[2, "u_flux_ndata"]) == 1 and int(snap2.loc[2, "g_flux_ndata"]) == 0
+
+    # Check exact band_updates sequence for Object 0 across the 1000-day baseline:
+    # - obs 2 (day 365): day 0 r expired (365 - 360 = 5 > 0) -> (0, 2, "r")
+    # - obs 3..5: ZERO band_updates (Case B no-aging shortcut across days 450, 500, 520)
+    # - obs 6 (day 730): u (day 365) expired via narrow strip
+    # - obs 7 (day 1000): g (days 500 & 520) blanked and r (day 450 expired, day 730 remains) updated
+    bu = _concat_band_updates(work)
+    assert list(
+        zip(bu["local_object_id"].tolist(), bu["obs_idx"].tolist(), bu["filter"].tolist(), strict=True)
+    ) == [
+        (0, 2, "r"),
+        (0, 6, "u"),
+        (0, 7, "g"),
+        (0, 7, "r"),
+    ]
+    assert int(bu.loc[0, "flux_ndata"]) == 0
+    assert int(bu.loc[1, "flux_ndata"]) == 0
+    assert int(bu.loc[2, "flux_ndata"]) == 0
+    assert int(bu.loc[3, "flux_ndata"]) == 1 and float(bu.loc[3, "flux_mean"]) == pytest.approx(180.0)
+    assert int(out_objs.loc[0, "n_detections"]) == 2
+    assert float(out_objs.loc[0, "first_mjd"]) == 0.0 and float(out_objs.loc[0, "last_mjd"]) == 1000.0
+    assert int(out_objs.loc[1, "g_flux_ndata"]) == 1 and int(out_objs.loc[2, "u_flux_ndata"]) == 1
+
+
+def test_object_update_preserves_history_homogeneity(
+    simple_survey_info: SurveyInfo,
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_lsst_visit: Callable[..., VisitContext],
+    make_lsst_objects: Callable[..., pd.DataFrame],
+    make_lsst_detections: Callable[..., pd.DataFrame],
+) -> None:
+    """Mixed empty/null-oid/unmatched/no-objects/matched visits keep SceneHistory homogeneous and isolated."""
+    stage = ObjectUpdate(history_window=360.0)
+    work = make_workspace(survey_info=simple_survey_info, seed=41)
+    history = work._get_internal("history")
+    objs = make_lsst_objects([0], [10.0], [0.0], default_err=0.05)
+
+    # Visit 0: objects is None, non-empty detection
+    v0 = make_lsst_visit(obs_idx=0, mjd=60000.0, band="r")
+    det0 = make_lsst_detections(
+        [10.0], [0.0], oids=[0], obs_idx=0, ra_err=[0.05], dec_err=[0.05], flux=[100.0], fluxerr=[10.0]
+    )
+    det0_snap = det0.copy(deep=True)
+    work._set_visit(v0)
+    work._products["objects"] = None
+    work._products["detections"] = det0
+    run_stage_in_workspace(work, stage, 1)
+    out_det0 = work._get_internal("detections")
+    assert out_det0 is not None and pd.isna(out_det0.loc[0, "obj_n_detections"])
+    history._append_visit(
+        v0, work._get_internal("detections"), None, work._get_internal("objects"), scene_id=0
+    )
+    out_det0.loc[0, "flux"] = -999.0
+    pd.testing.assert_frame_equal(det0, det0_snap, check_exact=True)
+    assert history._det_homogeneous is True
+
+    # Visit 1: empty detections (len == 0)
+    v1 = make_lsst_visit(obs_idx=1, mjd=60001.0, band="g")
+    work._clear_visit_products()
+    work._set_visit(v1)
+    work._products["objects"] = objs
+    work._products["detections"] = det0.iloc[:0].copy()
+    run_stage_in_workspace(work, stage, 1)
+    history._append_visit(
+        v1, work._get_internal("detections"), None, work._get_internal("objects"), scene_id=0
+    )
+    assert history._det_homogeneous is True
+
+    # Visit 2: all-null local_object_id detections
+    v2 = make_lsst_visit(obs_idx=2, mjd=60002.0, band="r")
+    det2 = make_lsst_detections(
+        [10.0], [0.0], oids=[pd.NA], obs_idx=2, ra_err=[0.05], dec_err=[0.05], flux=[100.0], fluxerr=[10.0]
+    )
+    work._clear_visit_products()
+    work._set_visit(v2)
+    work._products["detections"] = det2
+    run_stage_in_workspace(work, stage, 1)
+    history._append_visit(
+        v2, work._get_internal("detections"), None, work._get_internal("objects"), scene_id=0
+    )
+    assert history._det_homogeneous is True
+
+    # Visit 3: unmatched local_object_id=999
+    v3 = make_lsst_visit(obs_idx=3, mjd=60003.0, band="i")
+    det3 = make_lsst_detections(
+        [10.0], [0.0], oids=[999], obs_idx=3, ra_err=[0.05], dec_err=[0.05], flux=[100.0], fluxerr=[10.0]
+    )
+    work._clear_visit_products()
+    work._set_visit(v3)
+    work._products["detections"] = det3
+    run_stage_in_workspace(work, stage, 1)
+    history._append_visit(
+        v3, work._get_internal("detections"), None, work._get_internal("objects"), scene_id=0
+    )
+    assert history._det_homogeneous is True
+
+    # Visit 4: matched detection with non-default detections.index=[11, 27]
+    v4 = make_lsst_visit(obs_idx=4, mjd=60004.0, band="r")
+    det4 = make_lsst_detections(
+        [99.0, 10.0],
+        [0.0, 0.0],
+        oids=[pd.NA, 0],
+        obs_idx=4,
+        ra_err=[0.05, 0.05],
+        dec_err=[0.05, 0.05],
+        flux=[50.0, 250.0],
+        fluxerr=[5.0, 12.0],
+        index=[11, 27],
+    )
+    det4_snap = det4.copy(deep=True)
+    work._clear_visit_products()
+    work._set_visit(v4)
+    work._products["detections"] = det4
+    run_stage_in_workspace(work, stage, 1)
+    out_det4 = work._get_internal("detections")
+    assert out_det4 is not None and list(out_det4.index) == [11, 27]
+    assert pd.isna(out_det4.loc[11, "obj_n_detections"])
+    # Visit 0 archived oid=0 (flux=100 +/- 10) + Visit 4 (flux=250 +/- 12) -> 2 in-window detections
+    assert int(out_det4.loc[27, "obj_n_detections"]) == 2
+    exp_r = _compute_band_summary(
+        np.array([100.0, 250.0]), np.array([10.0, 12.0]), np.array([60000.0, 60004.0])
+    )
+    assert float(out_det4.loc[27, "band_flux_mean"]) == pytest.approx(exp_r[0], rel=1e-12)
+    out_det4.loc[27, "flux"] = -123.0
+    pd.testing.assert_frame_equal(det4, det4_snap, check_exact=True)
+    history._append_visit(
+        v4, work._get_internal("detections"), None, work._get_internal("objects"), scene_id=0
+    )
+    assert history._det_homogeneous is True
+
+
+def test_object_update_minimal_pipeline_without_flux_columns(
+    make_lsst_objects: Callable[..., pd.DataFrame],
+    make_lsst_detections: Callable[..., pd.DataFrame],
+    run_update_visits: Callable[..., tuple[pd.DataFrame | None, Workspace, list[pd.DataFrame | None]]],
+) -> None:
+    """ObjectUpdate handles minimal pipelines lacking flux/fluxerr columns cleanly (ndata=0, NaN floats)."""
+    visits = [
+        (0, 60000.0, "r", make_lsst_detections([10.0], [0.0], oids=[0], obs_idx=0)),
+        (1, 60010.0, "g", make_lsst_detections([10.0001], [0.0], oids=[0], obs_idx=1)),
+    ]
+    objs_init = make_lsst_objects([0], [10.0], [0.0], default_err=np.nan)
+    out_objs, work, _ = run_update_visits(ObjectUpdate(), visits, objs_init)
+    assert out_objs is not None
+    assert int(out_objs.loc[0, "n_detections"]) == 2
+    for b in LSST_BANDS:
+        assert int(out_objs.loc[0, f"{b}_flux_ndata"]) == 0
+        for m in BAND_FLUX_FLOAT_METRICS:
+            assert math.isnan(float(out_objs.loc[0, f"{b}_{m}"]))
+    h_det = work._get_internal("history").detections
+    assert h_det["band_flux_ndata"].tolist() == [0, 0]
+    assert bool(h_det["band_flux_mean"].isna().all())

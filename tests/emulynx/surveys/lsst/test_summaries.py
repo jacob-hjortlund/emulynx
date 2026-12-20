@@ -4,16 +4,24 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
+from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedDtype, NestedFrame
 
-from emulynx.schema import _make_nested_series
-from emulynx.surveys.lsst import expand_object_state
+from emulynx.components import build_component_table
+from emulynx.emulate import emulate_products
+from emulynx.hats_io import _canonicalize_validated_arrays, _sky_to_unit_vectors_canon
+from emulynx.pipeline_emulator import SceneExecutionResult
+from emulynx.sampler import _sky_to_tangent_validated, _tangent_to_sky_validated
+from emulynx.schema import _make_nested_series, assemble_region_output
+from emulynx.surveys.lsst import BipartiteAssociation, LSSTAlertEmulator, ObjectUpdate, expand_object_state
 from emulynx.surveys.lsst.summaries import (
     _EMPTY_BAND_SUMMARY,
     BAND_FLUX_FLOAT_METRICS,
@@ -25,6 +33,7 @@ from emulynx.surveys.lsst.summaries import (
     _compute_band_summary,
     _normalize_bands,
 )
+from emulynx.workspace import VisitContext, Workspace
 
 
 def _make_synthetic_lsst_frame(
@@ -682,3 +691,374 @@ def test_expand_object_state_degenerate_partitions_and_arrow_parity() -> None:
     out_explicit = expand_object_state(f_no_top, bands=LSST_BANDS)
     arr3 = _to_pa(out_explicit["object_state"])
     assert arr1.equals(arr3)
+
+
+def _independent_oracle_position(
+    ra: list[float], dec: list[float], re: list[float], de: list[float]
+) -> tuple[float, float, float, float]:
+    """Independent reference calculation of LSST MeanDiaPosition."""
+    ra_c, dec_c = _canonicalize_validated_arrays(
+        np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
+    )
+    rev, dev = np.asarray(re, dtype=np.float64), np.asarray(de, dtype=np.float64)
+    good = np.isfinite(rev) & (rev > 0.0) & np.isfinite(dev) & (dev > 0.0)
+    n_good = int(np.count_nonzero(good))
+    if n_good == 1:
+        idx = int(np.flatnonzero(good)[0])
+        return float(ra_c[idx]), float(dec_c[idx]), float(rev[idx]), float(dev[idx])
+    ra_v, dec_v, rev_v, dev_v = ra_c[good], dec_c[good], rev[good], dev[good]
+    s = _sky_to_unit_vectors_canon(ra_v, dec_v).sum(axis=0)
+    r0a, d0a = _canonicalize_validated_arrays(
+        np.array([math.degrees(math.atan2(s[1], s[0]))]),
+        np.array([math.degrees(math.atan2(s[2], math.hypot(s[0], s[1])))]),
+    )
+    ra0, dec0 = float(r0a[0]), float(d0a[0])
+    dx, dy = _sky_to_tangent_validated(ra_v, dec_v, np.full(n_good, ra0), np.full(n_good, dec0))
+    w_ra, w_dec = 1.0 / (rev_v**2), 1.0 / (dev_v**2)
+    mu_x = float(np.sum(w_ra * dx) / np.sum(w_ra))
+    mu_y = float(np.sum(w_dec * dy) / np.sum(w_dec))
+    ro, do = _canonicalize_validated_arrays(
+        *_tangent_to_sky_validated(np.array([mu_x]), np.array([mu_y]), np.array([ra0]), np.array([dec0]))
+    )
+    chi2 = float(np.sum(((dx - mu_x) / rev_v) ** 2 + ((dy - mu_y) / dev_v) ** 2))
+    scale = math.sqrt(max(1.0, chi2 / (2 * (n_good - 1))))
+    return (
+        float(ro[0]),
+        float(do[0]),
+        scale / math.sqrt(float(np.sum(w_ra))),
+        scale / math.sqrt(float(np.sum(w_dec))),
+    )
+
+
+def _independent_oracle_band(
+    fluxes: list[float], errs: list[float], mjds: list[float]
+) -> dict[str, float | int]:
+    """Independent pure-Python/NumPy reference oracle for the 8 per-band LSST metrics."""
+    f_arr = np.asarray(fluxes, dtype=np.float64)
+    e_arr = np.asarray(errs, dtype=np.float64)
+    t_arr = np.asarray(mjds, dtype=np.float64)
+    w_ok = np.isfinite(f_arr) & np.isfinite(e_arr) & (e_arr > 0.0)
+    ndata = int(np.count_nonzero(w_ok))
+    if ndata > 0:
+        w = 1.0 / (e_arr[w_ok] ** 2)
+        f_mean = float(np.sum(f_arr[w_ok] * w) / np.sum(w))
+        f_mean_err = float(1.0 / math.sqrt(float(np.sum(w))))
+    else:
+        f_mean = f_mean_err = math.nan
+    f_fin = f_arr[np.isfinite(f_arr)]
+    e_fin = e_arr[np.isfinite(e_arr)]
+    t_ok = np.isfinite(f_arr) & np.isfinite(t_arr)
+    slopes: list[float] = []
+    if int(np.count_nonzero(t_ok)) >= 2:
+        pts = sorted(zip(t_arr[t_ok].tolist(), f_arr[t_ok].tolist(), strict=True), key=lambda p: p[0])
+        for (t0, f0), (t1, f1) in zip(pts[:-1], pts[1:], strict=True):
+            if t1 > t0:
+                slopes.append((f1 - f0) / (t1 - t0))
+    return {
+        "flux_mean": f_mean,
+        "flux_mean_err": f_mean_err,
+        "flux_ndata": ndata,
+        "flux_sigma": float(np.std(f_fin, ddof=1)) if f_fin.size >= 2 else math.nan,
+        "flux_min": float(np.min(f_fin)) if f_fin.size >= 1 else math.nan,
+        "flux_max": float(np.max(f_fin)) if f_fin.size >= 1 else math.nan,
+        "flux_max_slope": max(slopes) if slopes else math.nan,
+        "flux_err_mean": float(np.mean(e_fin)) if e_fin.size >= 1 else math.nan,
+    }
+
+
+def _assert_val_close_or_both_na(got: Any, exp: Any, *, rtol: float = 1e-12) -> None:
+    """Assert two scalar metric values match within ``rtol`` or are both missing/NaN."""
+    if pd.isna(exp):
+        assert pd.isna(got), f"Expected NaN/NA, got {got!r}"
+    else:
+        assert not pd.isna(got), f"Expected {exp!r}, got NA"
+        assert float(got) == pytest.approx(float(exp), rel=rtol, abs=1e-12)
+
+
+def test_expand_object_state_scientific_and_snapshot_oracles(
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_lsst_visit: Callable[..., VisitContext],
+    make_lsst_detections: Callable[..., pd.DataFrame],
+) -> None:
+    """expand_object_state matches scientific oracle, bit-exact visit snapshots, and top-level columns."""
+    # Multi-object, multi-band >720d timeline including equal-MJD visits, partial aging, and full blanking
+    timeline = [
+        # (obs_idx, mjd, band, [(ra, dec, re, de, flux, fluxerr), ...])
+        (0, 60000.0, "u", [(180.0, 0.0, 0.05, 0.06, 120.0, 10.0), (180.004, 0.0, 0.04, 0.05, 220.0, 12.0)]),
+        (1, 60000.0, "g", [(180.0 + 0.05 / 3600.0, 0.0, 0.06, 0.04, 180.0, 15.0)]),  # equal MJD!
+        (2, 60015.0, "r", [(180.0 - 0.04 / 3600.0, 0.02 / 3600.0, 0.05, 0.05, 310.0, 20.0)]),
+        (
+            3,
+            60080.0,
+            "g",
+            [
+                (180.0 + 0.02 / 3600.0, -0.01 / 3600.0, 0.04, 0.07, 250.0, 12.0),
+                (180.004 + 0.03 / 3600.0, 0.0, 0.05, 0.05, 190.0, 10.0),
+            ],
+        ),
+        (4, 60370.0, "r", [(180.0 + 0.01 / 3600.0, 0.0, 0.03, 0.04, 290.0, 14.0)]),  # u(0) & g(0) age out!
+        (5, 60450.0, "i", [(180.0, 0.01 / 3600.0, 0.05, 0.05, 410.0, 18.0)]),  # g(80) ages out -> g blanks!
+        (
+            6,
+            60750.0,
+            "z",
+            [
+                (180.0 - 0.02 / 3600.0, 0.0, 0.04, 0.04, 330.0, 16.0),
+                (180.004, 0.01 / 3600.0, 0.06, 0.05, 260.0, 15.0),
+            ],
+        ),  # r(370) ages out for obj 0; u(0) & g(80) blank for obj 1!
+    ]
+    survey = make_survey_info(
+        "lsst",
+        times=[t[1] for t in timeline],
+        filters=[t[2] for t in timeline],
+        ra_center=180.0,
+        dec_center=0.0,
+    )
+    nf_in = make_nested_frame(
+        [
+            comp_row(0, 180.0, 0.0, [obs_dict(0, 60000.0, 120.0, "u")]),
+            comp_row(1, 180.004, 0.0, [obs_dict(0, 60000.0, 220.0, "u")]),
+        ]
+    )
+    ct = build_component_table({"SNIa": nf_in}, survey_idx=0)
+    work = make_workspace(survey_info=survey, components=ct, seed=71)
+    assoc = BipartiteAssociation(radius=1.0)
+    updater = ObjectUpdate(history_window=360.0)
+    history = work._get_internal("history")
+
+    # Capture per-(local_object_id) snapshot rows on every visit where that object had an alert
+    snapshots_by_oid: dict[int, list[tuple[int, float, str, pd.Series]]] = {}
+    for obs_idx, mjd, band, dets in timeline:
+        visit = make_lsst_visit(obs_idx=obs_idx, mjd=mjd, band=band)
+        work._clear_visit_products()
+        work._set_visit(visit)
+        work._products["detections"] = make_lsst_detections(
+            [d[0] for d in dets],
+            [d[1] for d in dets],
+            obs_idx=obs_idx,
+            ra_err=[d[2] for d in dets],
+            dec_err=[d[3] for d in dets],
+            flux=[d[4] for d in dets],
+            fluxerr=[d[5] for d in dets],
+            score=[0.95] * len(dets),
+        )
+        run_stage_in_workspace(work, assoc, 1)
+        run_stage_in_workspace(work, updater, 2)
+        det_out = work._get_internal("detections")
+        obj_out = work._get_internal("objects")
+        assert det_out is not None and obj_out is not None
+        obj_by_oid = {int(r["local_object_id"]): r.copy() for _, r in obj_out.iterrows()}
+        for oid in det_out["local_object_id"].tolist():
+            snapshots_by_oid.setdefault(int(oid), []).append((obs_idx, mjd, band, obj_by_oid[int(oid)]))
+        history._append_visit(visit, det_out, None, obj_out, scene_id=0)
+
+    scene_res = SceneExecutionResult(
+        scene_id=0,
+        components=ct,
+        objects=work._get_internal("objects"),
+        history=history,
+        detection_links=None,
+        nested_rows=work._nested_rows_snapshot(),
+        deferred_payloads=[],
+    )
+    frame, _ = assemble_region_output(
+        [scene_res],
+        declared_columns=updater.columns,
+        obstable=survey.obstable,
+        stamp_size=51,
+        region=(0, 0),
+        n_stages=2,
+    )
+    expanded = expand_object_state(frame)
+    assert len(expanded) == 2
+
+    dia_cols = [
+        "ra",
+        "dec",
+        "ra_err",
+        "dec_err",
+        "n_detections",
+        "first_mjd",
+        "last_mjd",
+        *[f"{b}_{m}" for b in LSST_BANDS for m in BAND_FLUX_METRICS],
+    ]
+    all_hist = history.detections
+
+    # Build expected bit-exact Arrow array from captured snapshots and verify all 3 oracles
+    ref_offsets = np.zeros(len(frame) + 1, dtype=np.int64)
+    ref_rows: list[tuple[int, float, str, pd.Series]] = []
+    for row_i in range(len(frame)):
+        oid = row_i  # objects created in order 0, 1 and sorted ascending
+        st = expanded["object_state"].iloc[row_i]
+        snaps = snapshots_by_oid[oid]
+        assert len(st) == len(snaps)
+        ref_rows.extend(snaps)
+        ref_offsets[row_i + 1] = ref_offsets[row_i] + len(snaps)
+
+        # (a) Independent scientific oracle for every alert k
+        oid_hist = all_hist.loc[all_hist["local_object_id"] == oid].reset_index(drop=True)
+        for k in range(len(st)):
+            prefix = oid_hist.iloc[: k + 1]
+            cur_mjd = float(prefix["mjd"].iloc[-1])
+            in_win = prefix.loc[prefix["mjd"] >= cur_mjd - 360.0]
+            ora, odec, ore, ode = _independent_oracle_position(
+                in_win["ra"].tolist(),
+                in_win["dec"].tolist(),
+                in_win["ra_err"].tolist(),
+                in_win["dec_err"].tolist(),
+            )
+            assert int(st["n_detections"].iloc[k]) == len(in_win)
+            assert float(st["first_mjd"].iloc[k]) == float(prefix["mjd"].min())
+            assert float(st["last_mjd"].iloc[k]) == cur_mjd
+            _assert_val_close_or_both_na(st["ra"].iloc[k], ora)
+            _assert_val_close_or_both_na(st["dec"].iloc[k], odec)
+            _assert_val_close_or_both_na(st["ra_err"].iloc[k], ore)
+            _assert_val_close_or_both_na(st["dec_err"].iloc[k], ode)
+            for b in LSST_BANDS:
+                b_win = in_win.loc[in_win["filter"] == b]
+                b_ora = _independent_oracle_band(
+                    b_win["flux"].tolist(), b_win["fluxerr"].tolist(), b_win["mjd"].tolist()
+                )
+                assert int(st[f"{b}_flux_ndata"].iloc[k]) == int(b_ora["flux_ndata"])
+                for m in BAND_FLUX_FLOAT_METRICS:
+                    _assert_val_close_or_both_na(st[f"{b}_{m}"].iloc[k], b_ora[m])
+
+        # (c) Final alert row equals top-level 55 DIAObject columns on frame
+        for col in dia_cols:
+            _assert_val_close_or_both_na(st[col].iloc[-1], frame[col].iloc[row_i], rtol=0.0)
+
+    # (b) Bit-exact PyArrow Array.equals parity with captured per-visit work["objects"] snapshots
+    ref_names = ["obs_idx", "mjd", "filter", *dia_cols]
+    ref_arrays: list[pa.Array] = [
+        pa.array([r[0] for r in ref_rows], type=pa.int64()),
+        pa.array([r[1] for r in ref_rows], type=pa.float64(), from_pandas=True),
+        pa.array([r[2] for r in ref_rows], type=pa.string()),
+    ]
+    for col in dia_cols:
+        if col == "n_detections" or col.endswith("_flux_ndata"):
+            ref_arrays.append(pa.array([int(r[3][col]) for r in ref_rows], type=pa.int64()))
+        else:
+            ref_arrays.append(
+                pa.array([float(r[3][col]) for r in ref_rows], type=pa.float64(), from_pandas=True)
+            )
+    ref_series = _make_nested_series(
+        ref_offsets, ref_arrays, ref_names, index=frame.index, name="object_state"
+    )
+    ref_pa = pa.array(ref_series.array)
+    got_pa = pa.array(expanded["object_state"].array)
+    if isinstance(ref_pa, pa.ChunkedArray):
+        ref_pa = ref_pa.combine_chunks()
+    if isinstance(got_pa, pa.ChunkedArray):
+        got_pa = got_pa.combine_chunks()
+    assert got_pa.equals(ref_pa)
+
+
+def test_expand_object_state_e2e_blinded_borders_partitions_and_spawn_pool(
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+    spawn_pool: ProcessPoolExecutor,
+    assert_emulated_catalogs_equal: Callable[..., None],
+) -> None:
+    """E2E LSSTAlertEmulator + expand_object_state matches across blinding, partitions, and spawn_pool."""
+    # Visits span 420 days so r(0) and g(10) age out on visit 3 (day 400, z), exercising real band_updates
+    survey = make_survey_info(
+        "lsst",
+        times=(60000.0, 60010.0, 60050.0, 60400.0),
+        filters=("r", "g", "i", "z"),
+        rotation=(0.0, 15.0, 30.0, 45.0),
+    )
+    rng = np.random.default_rng(20261220)
+    rows: list[dict[str, Any]] = []
+    cid = 0
+    # Border-straddling pair at (180 deg, 0 deg) + interior pairs + isolated sources
+    for ra0, dec0 in ((180.0, -0.5 / 3600.0), (180.0 - 0.5 / 3600.0, 1.0)):
+        for k, scale in enumerate((1.0, 0.5)):
+            rows.append(
+                comp_row(
+                    cid,
+                    ra0 + (k * 2.5) / 3600.0,
+                    dec0,
+                    [
+                        obs_dict(0, 60000.0, 420.0 * scale, "r"),
+                        obs_dict(1, 60010.0, 380.0 * scale, "g"),
+                        obs_dict(2, 60050.0, 0.0, "i"),
+                        obs_dict(3, 60400.0, 360.0 * scale, "z"),
+                    ],
+                )
+            )
+            cid += 1
+    for _ in range(10):
+        ra0, dec0 = float(rng.uniform(172.0, 188.0)), float(rng.uniform(-8.0, 8.0))
+        rows.append(
+            comp_row(
+                cid,
+                ra0,
+                dec0,
+                [
+                    obs_dict(0, 60000.0, 350.0 + 3.0 * cid, "r"),
+                    obs_dict(1, 60010.0, 310.0 + 3.0 * cid, "g"),
+                    obs_dict(2, 60050.0, 0.0, "i"),
+                    obs_dict(3, 60400.0, 330.0 + 3.0 * cid, "z"),
+                ],
+            )
+        )
+        cid += 1
+    nf = make_nested_frame(rows)
+
+    emu_coarse = LSSTAlertEmulator(max_rows_per_region=100_000, max_order=6)
+    emu_fine = LSSTAlertEmulator(max_rows_per_region=4, max_order=6)
+
+    out_coarse = emulate_products(
+        {"SNIa": nf}, survey, emulators={"lsst": emu_coarse}, rng=91, progress_bar=False
+    )["lsst"]
+    out_fine = emulate_products(
+        {"SNIa": nf}, survey, emulators={"lsst": emu_fine}, rng=91, progress_bar=False
+    )["lsst"]
+    out_pool = emulate_products(
+        {"SNIa": nf},
+        survey,
+        emulators={"lsst": emu_fine},
+        rng=91,
+        executor=spawn_pool,
+        progress_bar=False,
+    )["lsst"]
+
+    assert len(out_fine) == 12
+    # Confirm real band_updates rows were emitted at visit 3 (r & g aged out)
+    assert int(out_fine["band_updates"].array.list_lengths.sum()) == 2 * len(out_fine)
+
+    exp_coarse = expand_object_state(out_coarse)
+    exp_fine = expand_object_state(out_fine)
+    exp_pool = expand_object_state(out_pool)
+    exp_blinded = expand_object_state(out_fine.drop(columns=["truth"]))
+
+    # Coarse vs fine partition parity and serial vs spawn_pool bit-identity
+    assert_emulated_catalogs_equal(exp_coarse, exp_fine, ignore_object_id_and_order=True)
+    assert_emulated_catalogs_equal(exp_fine, exp_pool)
+    # Blinded frame produces bit-identical object_state
+    assert_emulated_catalogs_equal(exp_fine.drop(columns=["truth"]), exp_blinded)
+
+    # Final alert row of object_state matches top-level 55 DIAObject columns for every object
+    dia_cols = [
+        "ra",
+        "dec",
+        "ra_err",
+        "dec_err",
+        "n_detections",
+        "first_mjd",
+        "last_mjd",
+        *[f"{b}_{m}" for b in LSST_BANDS for m in BAND_FLUX_METRICS],
+    ]
+    for i in range(len(exp_fine)):
+        st = exp_fine["object_state"].iloc[i]
+        assert len(st) == 3  # alerts at obs 0 (r), 1 (g), 3 (z); obs 2 (i) was forced-only
+        for col in dia_cols:
+            _assert_val_close_or_both_na(st[col].iloc[-1], exp_fine[col].iloc[i], rtol=0.0)
