@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import datetime
+import doctest
 import importlib
 import math
 import pickle
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedFrame
@@ -36,11 +39,17 @@ from emulynx.schema import (
 )
 from emulynx.surveys.lsst import (
     BipartiteAssociation,
+    Extendedness,
     ForcedSelection,
     LSSTAlertEmulator,
+    NearestNeighbourAssociation,
     ObjectUpdate,
     ReliabilityStep,
+    expand_object_state,
 )
+from emulynx.surveys.lsst import extendedness as extendedness_mod
+from emulynx.surveys.lsst import preset as preset_mod
+from emulynx.surveys.lsst import summaries as summaries_mod
 from emulynx.surveys.lsst.summaries import (
     BAND_FLUX_METRICS,
     BAND_UPDATES_SUBCOLUMNS,
@@ -107,7 +116,7 @@ class _StringOutputModel(VettingModel):
 
 
 def _pairwise_distinct_preset_kwargs(vetting_model: VettingModel) -> dict[str, Any]:
-    """Return non-default kwargs across all 20 preset params (``deblend`` also checked behaviorally)."""
+    """Return non-default kwargs across all 22 forwarded preset params."""
     return {
         "deblend": True,
         "vetting_model": vetting_model,
@@ -120,6 +129,7 @@ def _pairwise_distinct_preset_kwargs(vetting_model: VettingModel) -> dict[str, A
         "footprint_grow_nsigma": 2.15,
         "max_centroid_shift": 4.25,
         "aperture_radius": 9.5,
+        "extendedness_exponent": 0.75,
         "min_score": 0.42,
         "stamp_size": 41,
         "association_radius": 0.85,
@@ -127,6 +137,7 @@ def _pairwise_distinct_preset_kwargs(vetting_model: VettingModel) -> dict[str, A
         "position_sigma_fallback": 0.23,
         "new_object_min_score": 0.17,
         "history_window": 185.0,
+        "bands": ("r", "g", "i"),
         "forced_history_threshold": 1,
         "forced_min_score": 0.33,
     }
@@ -145,6 +156,7 @@ def _build_hand_assembled_lsst(
     footprint_grow_nsigma: float = 2.4,
     max_centroid_shift: float = 5.0,
     aperture_radius: float = 12.0,
+    extendedness_exponent: float = 0.5,
     min_score: float = 0.5,
     stamp_size: int = 51,
     association_radius: float = 1.0,
@@ -152,10 +164,11 @@ def _build_hand_assembled_lsst(
     position_sigma_fallback: float = 0.2,
     new_object_min_score: float = 0.1,
     history_window: float = 360.0,
+    bands: Sequence[str] = LSST_BANDS,
     forced_history_threshold: int = 2,
     forced_min_score: float = 0.5,
 ) -> PipelineEmulator:
-    """Explicitly assemble the 9-stage tabular LSST ``PipelineEmulator`` for parity testing."""
+    """Explicitly assemble the 10-stage tabular LSST ``PipelineEmulator`` for parity testing."""
     return PipelineEmulator(
         [
             FriendsOfFriendsScenes(
@@ -175,6 +188,7 @@ def _build_hand_assembled_lsst(
                 aperture_radius=aperture_radius,
                 max_centroid_shift=max_centroid_shift,
             ),
+            Extendedness(exponent=extendedness_exponent),
             VettingStage(
                 [
                     ReliabilityStep(
@@ -190,7 +204,7 @@ def _build_hand_assembled_lsst(
                 position_sigma_fallback=position_sigma_fallback,
                 new_object_min_score=new_object_min_score,
             ),
-            ObjectUpdate(history_window=history_window),
+            ObjectUpdate(history_window=history_window, bands=bands),
             ForcedSelection(
                 history_threshold=forced_history_threshold,
                 min_score=forced_min_score,
@@ -331,7 +345,7 @@ def test_reliability_step_defaults_and_validation() -> None:
 def test_lsst_alert_emulator_structure_forwarding_and_validation(
     make_survey_info: Callable[..., SurveyInfo],
 ) -> None:
-    """LSSTAlertEmulator is a thin subclass forwarding all 20 args cleanly and enforcing validation."""
+    """LSSTAlertEmulator is a thin 10-stage subclass forwarding all args cleanly and enforcing validation."""
     preset = LSSTAlertEmulator()
     hand = _build_hand_assembled_lsst()
     assert isinstance(preset, PipelineEmulator)
@@ -352,13 +366,14 @@ def test_lsst_alert_emulator_structure_forwarding_and_validation(
         GaussianCandidates,
         GaussianDetection,
         GaussianMeasurement,
+        Extendedness,
         VettingStage,
         BipartiteAssociation,
         ObjectUpdate,
         ForcedSelection,
         GaussianForced,
     ]
-    s_fof, _, s_det, s_meas, s_vet, s_assoc, s_upd, s_fsel, _ = preset_custom.stages
+    s_fof, _, s_det, s_meas, s_ext, s_vet, s_assoc, s_upd, s_fsel, _ = preset_custom.stages
     assert isinstance(s_fof, FriendsOfFriendsScenes)
     assert s_fof.interaction_radius == 14.5
     assert s_fof.max_rows_per_region == 42_000
@@ -375,6 +390,9 @@ def test_lsst_alert_emulator_structure_forwarding_and_validation(
     assert s_meas.aperture_radius == 9.5
     assert s_meas.max_centroid_shift == 4.25
 
+    assert isinstance(s_ext, Extendedness)
+    assert s_ext.exponent == 0.75
+
     assert isinstance(s_vet, VettingStage) and len(s_vet.steps) == 1
     rel_step = s_vet.steps[0]
     assert isinstance(rel_step, ReliabilityStep)
@@ -390,6 +408,7 @@ def test_lsst_alert_emulator_structure_forwarding_and_validation(
 
     assert isinstance(s_upd, ObjectUpdate)
     assert s_upd.history_window == 185.0
+    assert s_upd.bands == ("r", "g", "i")
 
     assert isinstance(s_fsel, ForcedSelection)
     assert s_fsel.history_threshold == 1
@@ -400,7 +419,7 @@ def test_lsst_alert_emulator_structure_forwarding_and_validation(
     falsy = _FalsyScoreModel(0.75)
     assert not falsy
     emu_falsy = LSSTAlertEmulator(vetting_model=falsy)
-    falsy_vet = emu_falsy.stages[4]
+    falsy_vet = emu_falsy.stages[5]
     assert isinstance(falsy_vet, VettingStage)
     assert falsy_vet.steps[0].model is falsy
 
@@ -617,6 +636,7 @@ def test_e2e_isolated_and_lensed_scenes_alerts_forced_truth_and_blinding(
         )
         assert tuple(cat["lightcurve"].nest.columns) == (
             *LIGHTCURVE_CORE_COLUMNS,
+            "extendedness",
             "score",
             *expected_det_delta_cols,
         )
@@ -920,6 +940,7 @@ def test_e2e_missing_score_unvetted_pipeline_fallback(
             GaussianCandidates(),
             GaussianDetection(),
             GaussianMeasurement(),
+            Extendedness(),
             BipartiteAssociation(),
             ObjectUpdate(),
             ForcedSelection(),
@@ -939,6 +960,7 @@ def test_e2e_missing_score_unvetted_pipeline_fallback(
     assert "score" not in out_unvetted["lightcurve"].nest.columns
     assert tuple(out_unvetted["lightcurve"].nest.columns) == (
         *LIGHTCURVE_CORE_COLUMNS,
+        "extendedness",
         *(name for name, _ in OBJECT_DELTA_DET_COLUMNS),
     )
 
@@ -954,3 +976,295 @@ def test_e2e_missing_score_unvetted_pipeline_fallback(
         check_exact=True,
         check_dtype=True,
     )
+
+
+def test_lsst_version_boundaries_overrides_and_behavior(
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+) -> None:
+    """Historical LSST version= enforces exact milestone cutoffs, overrides, errors, and E2E behavior."""
+    # (a) Exact milestone boundaries across str and datetime.date keys.
+    expected_cases: list[tuple[Any, type[BipartiteAssociation | NearestNeighbourAssociation], float]] = [
+        ("2026-02-24", NearestNeighbourAssociation, 0.1),
+        (datetime.date(2026, 2, 24), NearestNeighbourAssociation, 0.1),
+        ("2026-02-25", NearestNeighbourAssociation, 0.5),
+        (datetime.date(2026, 2, 25), NearestNeighbourAssociation, 0.5),
+        ("2026-06-24", NearestNeighbourAssociation, 0.5),
+        ("2026-06-25", BipartiteAssociation, 0.5),
+        ("latest", BipartiteAssociation, 0.5),
+        (None, BipartiteAssociation, 0.5),
+        (datetime.date(2026, 7, 1), BipartiteAssociation, 0.5),
+    ]
+    hand_attrs = set(_build_hand_assembled_lsst().__dict__)
+    for ver, exp_assoc_cls, exp_min_score in expected_cases:
+        emu = LSSTAlertEmulator(version=ver)
+        assert set(emu.__dict__) == hand_attrs
+        vet_stage = emu.stages[5]
+        assoc_stage = emu.stages[6]
+        assert isinstance(vet_stage, VettingStage)
+        assert isinstance(vet_stage.steps[0], ReliabilityStep)
+        assert vet_stage.steps[0].min_score == exp_min_score
+        assert type(assoc_stage) is exp_assoc_cls
+        if isinstance(assoc_stage, BipartiteAssociation):
+            assert assoc_stage.position_sigma_floor == 0.05
+            assert assoc_stage.position_sigma_fallback == 0.2
+
+    # (b) Explicit keyword overrides take precedence over version defaults.
+    emu_pre_ovr = LSSTAlertEmulator(version="2026-02-01", min_score=0.3)
+    assert type(emu_pre_ovr.stages[6]) is NearestNeighbourAssociation
+    assert isinstance(emu_pre_ovr.stages[5], VettingStage)
+    assert emu_pre_ovr.stages[5].steps[0].min_score == 0.3
+    emu_pre_rt = pickle.loads(pickle.dumps(emu_pre_ovr))
+    assert type(emu_pre_rt.stages[6]) is NearestNeighbourAssociation
+    assert isinstance(emu_pre_rt.stages[5], VettingStage)
+    assert emu_pre_rt.stages[5].steps[0].min_score == 0.3
+
+    emu_post_ovr = LSSTAlertEmulator(
+        version="2026-07-01",
+        min_score=0.2,
+        position_sigma_floor=0.03,
+        position_sigma_fallback=0.15,
+    )
+    assert isinstance(emu_post_ovr.stages[6], BipartiteAssociation)
+    assert emu_post_ovr.stages[6].position_sigma_floor == 0.03
+    assert emu_post_ovr.stages[6].position_sigma_fallback == 0.15
+    assert isinstance(emu_post_ovr.stages[5], VettingStage)
+    assert emu_post_ovr.stages[5].steps[0].min_score == 0.2
+
+    # (c) Error handling: bipartite-only kwargs on pre-2026-06-25, datetime.datetime/non-str, malformed dates.
+    with pytest.raises(ValueError, match="position_sigma_floor"):
+        LSSTAlertEmulator(version="2026-06-24", position_sigma_floor=0.04)
+    with pytest.raises(ValueError, match="position_sigma_fallback"):
+        LSSTAlertEmulator(version="2026-06-24", position_sigma_fallback=0.15)
+
+    for bad_type in (datetime.datetime(2026, 7, 1, 0, 0), True, False, 20260701):
+        with pytest.raises(TypeError, match="version"):
+            LSSTAlertEmulator(version=bad_type)  # type: ignore[arg-type]
+
+    for bad_str in ("2026-2-1", "2026-02-30", "2026/02/25", "earliest", "", "2026-02-25\n"):
+        with pytest.raises(ValueError, match="version"):
+            LSSTAlertEmulator(version=bad_str)
+
+    # (d) Behavioral E2E reliability threshold + forced_min_score=0.5 interaction.
+    survey_rel = make_survey_info("lsst", times=(60000.0, 60010.0, 60020.0), filters=("r", "g", "i"))
+    nf_rel = make_nested_frame(
+        [
+            comp_row(
+                0,
+                180.0,
+                0.0,
+                [
+                    obs_dict(0, 60000.0, 500.0, "r"),
+                    obs_dict(1, 60010.0, 450.0, "g"),
+                    obs_dict(2, 60020.0, 0.0, "i"),
+                ],
+            )
+        ]
+    )
+    score_03 = ConstantVettingModel(score=0.3)
+    out_pre_default_forced = emulate_products(
+        {"SNIa": nf_rel},
+        survey_rel,
+        emulators={"lsst": LSSTAlertEmulator(version="2026-02-24", vetting_model=score_03)},
+        rng=41,
+        progress_bar=False,
+    )["lsst"]
+    assert len(out_pre_default_forced) == 1
+    assert int(out_pre_default_forced["n_detections"].iloc[0]) == 2
+    lc_pre_def = out_pre_default_forced["lightcurve"].iloc[0]
+    assert list(lc_pre_def["obs_idx"]) == [0, 1]
+    assert bool(lc_pre_def["forced_flux"].isna().all())
+
+    out_pre_low_forced = emulate_products(
+        {"SNIa": nf_rel},
+        survey_rel,
+        emulators={
+            "lsst": LSSTAlertEmulator(version="2026-02-24", vetting_model=score_03, forced_min_score=0.2)
+        },
+        rng=41,
+        progress_bar=False,
+    )["lsst"]
+    assert len(out_pre_low_forced) == 1
+    lc_pre_low = out_pre_low_forced["lightcurve"].iloc[0]
+    assert list(lc_pre_low["obs_idx"]) == [0, 1, 2]
+    assert list(lc_pre_low["detected"]) == [True, True, False]
+    assert np.isfinite(lc_pre_low["forced_flux"].iloc[1]) and np.isfinite(lc_pre_low["forced_flux"].iloc[2])
+
+    out_post_rel = emulate_products(
+        {"SNIa": nf_rel},
+        survey_rel,
+        emulators={"lsst": LSSTAlertEmulator(version="2026-02-25", vetting_model=score_03)},
+        rng=41,
+        progress_bar=False,
+    )["lsst"]
+    assert len(out_post_rel) == 0
+
+    # (e) Behavioral E2E NN vs. bipartite association switch on competing-pair geometry:
+    # Visit 0 spawns o0 at 0.0" and o1 at +0.7"; Visit 1 yields d0 at -0.1" and d1 at +0.2".
+    # NN greedily matches d0->o0 leaving d1 unmatched (3 objects); Bipartite matches d0->o0 & d1->o1 (2).
+    survey_assoc = make_survey_info(
+        "lsst",
+        times=(60000.0, 60010.0),
+        filters=("r", "g"),
+        seeing=0.20,
+        pixel_scale=0.05,
+        noise_err=5.0,
+    )
+    nf_assoc = make_nested_frame(
+        [
+            comp_row(0, 180.0, 0.0, [obs_dict(0, 60000.0, 2000.0, "r"), obs_dict(1, 60010.0, 0.0, "g")]),
+            comp_row(
+                1,
+                180.0 + 0.7 / 3600.0,
+                0.0,
+                [obs_dict(0, 60000.0, 2000.0, "r"), obs_dict(1, 60010.0, 0.0, "g")],
+            ),
+            comp_row(
+                2,
+                180.0 - 0.1 / 3600.0,
+                0.0,
+                [obs_dict(0, 60000.0, 0.0, "r"), obs_dict(1, 60010.0, 2000.0, "g")],
+            ),
+            comp_row(
+                3,
+                180.0 + 0.2 / 3600.0,
+                0.0,
+                [obs_dict(0, 60000.0, 0.0, "r"), obs_dict(1, 60010.0, 2000.0, "g")],
+            ),
+        ]
+    )
+    out_nn = emulate_products(
+        {"SNIa": nf_assoc},
+        survey_assoc,
+        emulators={"lsst": LSSTAlertEmulator(deblend=True, version="2026-06-24")},
+        rng=17,
+        progress_bar=False,
+    )["lsst"]
+    out_bp = emulate_products(
+        {"SNIa": nf_assoc},
+        survey_assoc,
+        emulators={"lsst": LSSTAlertEmulator(deblend=True, version="2026-06-25")},
+        rng=17,
+        progress_bar=False,
+    )["lsst"]
+    assert len(out_nn) == 3
+    assert sorted(out_nn["n_detections"].tolist()) == [1, 1, 2]
+    assert len(out_bp) == 2
+    assert sorted(out_bp["n_detections"].tolist()) == [2, 2]
+
+
+def test_lsst_preset_full_10stage_e2e_extendedness_expand_and_apdb_docs(
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+    assert_catalog_blinded: Callable[[NestedFrame], None],
+) -> None:
+    """Full 10-stage LSSTAlertEmulator emits extendedness, expands identically blinded, and finishes docs."""
+    # 1" seeing at 0.2"/px: isolated source near 0 extendedness vs 0.8" equal-flux blend elevated (~0.815),
+    # plus a forced-only visit (obs 2) and a >360d aging visit (obs 3) triggering band_updates.
+    survey = make_survey_info(
+        "lsst",
+        times=(60000.0, 60010.0, 60020.0, 60365.0),
+        filters=("r", "g", "i", "i"),
+        seeing=1.0,
+        pixel_scale=0.2,
+        noise_err=5.0,
+    )
+    nf = make_nested_frame(
+        [
+            comp_row(
+                0,
+                180.0,
+                0.0,
+                [
+                    obs_dict(0, 60000.0, 2000.0, "r"),
+                    obs_dict(1, 60010.0, 1800.0, "g"),
+                    obs_dict(2, 60020.0, 0.0, "i"),
+                    obs_dict(3, 60365.0, 1900.0, "i"),
+                ],
+            ),
+            comp_row(
+                1,
+                181.0 - 0.4 / 3600.0,
+                0.0,
+                [
+                    obs_dict(0, 60000.0, 2000.0, "r"),
+                    obs_dict(1, 60010.0, 1800.0, "g"),
+                    obs_dict(2, 60020.0, 0.0, "i"),
+                    obs_dict(3, 60365.0, 1900.0, "i"),
+                ],
+            ),
+            comp_row(
+                2,
+                181.0 + 0.4 / 3600.0,
+                0.0,
+                [
+                    obs_dict(0, 60000.0, 2000.0, "r"),
+                    obs_dict(1, 60010.0, 1800.0, "g"),
+                    obs_dict(2, 60020.0, 0.0, "i"),
+                    obs_dict(3, 60365.0, 1900.0, "i"),
+                ],
+            ),
+        ]
+    )
+    out = emulate_products(
+        {"SNIa": nf}, survey, emulators={"lsst": LSSTAlertEmulator()}, rng=73, progress_bar=False
+    )["lsst"]
+    assert len(out) == 2
+    assert_catalog_blinded(out)
+
+    # Identify isolated (near ra=180) vs blended pair (near ra=181).
+    iso_idx = int(np.argmin(np.abs(out["ra"].to_numpy(dtype=np.float64) - 180.0)))
+    blend_idx = 1 - iso_idx
+    lc_iso = out["lightcurve"].iloc[iso_idx]
+    lc_blend = out["lightcurve"].iloc[blend_idx]
+
+    for lc in (lc_iso, lc_blend):
+        det_ext = lc.loc[lc["detected"], "extendedness"].to_numpy(dtype=np.float64)
+        forced_ext = lc.loc[~lc["detected"], "extendedness"]
+        assert det_ext.size == 3
+        assert bool(np.all(np.isfinite(det_ext) & (det_ext >= 0.0) & (det_ext <= 1.0)))
+        assert len(forced_ext) == 1 and bool(forced_ext.isna().all())
+
+    assert float(lc_iso.loc[lc_iso["detected"], "extendedness"].mean()) < 0.05
+    assert float(lc_blend.loc[lc_blend["detected"], "extendedness"].mean()) > 0.7
+
+    # expand_object_state matches blinded output bit-for-bit and matches top-level 55 cols on final alert.
+    exp_full = expand_object_state(out)
+    exp_blinded = expand_object_state(out.drop(columns=["truth"]))
+    arr_full = pa.array(exp_full["object_state"].array)
+    arr_blind = pa.array(exp_blinded["object_state"].array)
+    assert arr_full.equals(arr_blind)
+
+    dia_cols = [
+        "ra",
+        "dec",
+        "ra_err",
+        "dec_err",
+        "n_detections",
+        "first_mjd",
+        "last_mjd",
+        *(f"{b}_{m}" for b in LSST_BANDS for m in BAND_FLUX_METRICS),
+    ]
+    assert len(dia_cols) == 55
+    for i in range(len(out)):
+        assert len(out["band_updates"].iloc[i]) == 1
+        st_df = exp_full["object_state"].iloc[i]
+        assert len(st_df) == 3
+        last_row = st_df.iloc[-1]
+        for col in dia_cols:
+            top_v = out[col].iloc[i]
+            snap_v = last_row[col]
+            if pd.isna(top_v):
+                assert pd.isna(snap_v)
+            else:
+                assert snap_v == top_v
+
+    # APDB correspondence docs have no remaining forthcoming markers and doctests are clean.
+    assert "forthcoming" not in (LSSTAlertEmulator.__doc__ or "").lower()
+    for mod in (preset_mod, summaries_mod, extendedness_mod):
+        res = doctest.testmod(mod)
+        assert res.failed == 0
