@@ -12,9 +12,7 @@ import pytest
 from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx.exceptions import CompatibilityError, PipelineOrderError
-from emulynx.hats_io import _canonicalize_validated_arrays, _sky_to_unit_vectors_canon
 from emulynx.pipeline_emulator import PipelineEmulator
-from emulynx.sampler import _sky_to_tangent_validated, _tangent_to_sky_validated
 from emulynx.stages import CandidatesStage, DetectionStage, SceneStage
 from emulynx.surveys.lsst import BipartiteAssociation, ObjectUpdate
 from emulynx.surveys.lsst._common import _validate_history_window
@@ -28,46 +26,7 @@ from emulynx.surveys.lsst.summaries import (
 )
 from emulynx.workspace import VisitContext, Workspace
 
-
-def _oracle_mean_position(
-    ra: list[float],
-    dec: list[float],
-    ra_err: list[float] | None,
-    dec_err: list[float] | None,
-) -> tuple[float, float, float, float]:
-    """Independent reference implementation of LSST MeanDiaPosition for multi-detection oracles."""
-    ra_c, dec_c = _canonicalize_validated_arrays(
-        np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
-    )
-    s = _sky_to_unit_vectors_canon(ra_c, dec_c).sum(axis=0)
-    r0a, d0a = _canonicalize_validated_arrays(
-        np.array([math.degrees(math.atan2(s[1], s[0]))]),
-        np.array([math.degrees(math.atan2(s[2], math.hypot(s[0], s[1])))]),
-    )
-    ra0, dec0 = float(r0a[0]), float(d0a[0])
-    dx, dy = _sky_to_tangent_validated(ra_c, dec_c, np.full(len(ra_c), ra0), np.full(len(ra_c), dec0))
-    if ra_err is None or dec_err is None:
-        return (
-            ra0,
-            dec0,
-            float(np.std(dx, ddof=1)) / math.sqrt(len(ra_c)),
-            float(np.std(dy, ddof=1)) / math.sqrt(len(ra_c)),
-        )
-    rev, dev = np.asarray(ra_err, dtype=np.float64), np.asarray(dec_err, dtype=np.float64)
-    w_ra, w_dec = 1.0 / (rev**2), 1.0 / (dev**2)
-    mu_x = float(np.sum(w_ra * dx) / np.sum(w_ra))
-    mu_y = float(np.sum(w_dec * dy) / np.sum(w_dec))
-    ro, do = _canonicalize_validated_arrays(
-        *_tangent_to_sky_validated(np.array([mu_x]), np.array([mu_y]), np.array([ra0]), np.array([dec0]))
-    )
-    chi2 = float(np.sum(((dx - mu_x) / rev) ** 2 + ((dy - mu_y) / dev) ** 2))
-    scale = math.sqrt(max(1.0, chi2 / (2 * (len(ra_c) - 1))))
-    return (
-        float(ro[0]),
-        float(do[0]),
-        scale / math.sqrt(float(np.sum(w_ra))),
-        scale / math.sqrt(float(np.sum(w_dec))),
-    )
+from .conftest import _oracle_mean_position
 
 
 def test_object_update_constructor_validation() -> None:
@@ -856,9 +815,9 @@ def test_object_update_bands_validation_compatibility_and_columns(
     rt = pickle.loads(pickle.dumps(custom))
     assert rt.history_window == 120.0 and rt.bands == ("g", "r") and rt.columns == custom.columns
 
-    for bad_bands in ((), [], ("r", "r"), "gr", [1, "r"]):
-        with pytest.raises(ValueError):
-            ObjectUpdate(bands=bad_bands)  # type: ignore[arg-type]
+    # Forwarding check to shared _normalize_bands
+    with pytest.raises(ValueError):
+        ObjectUpdate(bands=("r", "r"))
 
     # check_compatibility accepts subset filters and empty ObsTable, rejects unsupported filter
     ok_survey = make_survey_info("lsst", times=(60000.0, 60010.0), filters=("g", "r"))
@@ -1212,6 +1171,27 @@ def test_object_update_multi_object_spawn_and_multiyear_aging(
     assert int(out_objs.loc[0, "n_detections"]) == 2
     assert float(out_objs.loc[0, "first_mjd"]) == 0.0 and float(out_objs.loc[0, "last_mjd"]) == 1000.0
     assert int(out_objs.loc[1, "g_flux_ndata"]) == 1 and int(out_objs.loc[2, "u_flux_ndata"]) == 1
+
+    # Non-monotonic visit sequence (60400 g -> 60000 r -> 60401 i) disables aging shortcut cleanly
+    nm_visits = [
+        (0, 60400.0, "g", _det(0, [0], [200.0])),
+        (1, 60000.0, "r", _det(1, [0], [100.0])),
+        (2, 60401.0, "i", _det(2, [0], [300.0])),
+    ]
+    nm_objs, _, _ = run_update_visits(
+        ObjectUpdate(history_window=360.0),
+        nm_visits,
+        make_lsst_objects([0], [10.0], [0.0], default_err=0.05, mjd=60400.0),
+    )
+    assert nm_objs is not None
+    assert int(nm_objs.loc[0, "n_detections"]) == 2
+    assert int(nm_objs.loc[0, "g_flux_ndata"]) == 1 and float(nm_objs.loc[0, "g_flux_mean"]) == pytest.approx(
+        200.0
+    )
+    assert int(nm_objs.loc[0, "r_flux_ndata"]) == 0 and math.isnan(float(nm_objs.loc[0, "r_flux_mean"]))
+    assert int(nm_objs.loc[0, "i_flux_ndata"]) == 1 and float(nm_objs.loc[0, "i_flux_mean"]) == pytest.approx(
+        300.0
+    )
 
 
 def test_object_update_preserves_history_homogeneity(

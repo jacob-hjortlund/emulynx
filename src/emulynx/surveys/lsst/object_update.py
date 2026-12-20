@@ -12,7 +12,7 @@ import pandas as pd
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 
-from ..._validation import coerce_float64_array, series_to_int64
+from ..._validation import coerce_float64_array
 from ...exceptions import CompatibilityError
 from ...hats_io import (
     _canonicalize_1d_sky_coords,
@@ -32,6 +32,8 @@ from ._common import (
     _validate_history_window,
 )
 from .summaries import (
+    _BAND_FLOAT_INDICES,
+    _BAND_NDATA_INDEX,
     _EMPTY_BAND_SUMMARY,
     BAND_FLUX_FLOAT_METRICS,
     BAND_FLUX_METRICS,
@@ -60,6 +62,10 @@ _HISTORY_COLS: tuple[str, ...] = (
     "flux",
     "fluxerr",
 )
+_BAND_UPDATE_KEYS: tuple[str, ...] = ("local_object_id", *(name for name, _ in BAND_UPDATES_SUBCOLUMNS))
+
+_EMPTY_F64: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+_EMPTY_OBJ: NDArray[Any] = np.empty(0, dtype=object)
 
 
 class _CurrentDetections(NamedTuple):
@@ -94,14 +100,19 @@ class _GroupedHistory(NamedTuple):
     """Archived in-window detections stably grouped by updated-object index."""
 
     slices: dict[int, tuple[int, int]]
-    mjd: NDArray[np.float64] | None
-    filt: NDArray[Any] | None
-    ra: NDArray[np.float64] | None
-    dec: NDArray[np.float64] | None
-    ra_err: NDArray[np.float64] | None
-    dec_err: NDArray[np.float64] | None
-    flux: NDArray[np.float64] | None
-    fluxerr: NDArray[np.float64] | None
+    mjd: NDArray[np.float64]
+    filt: NDArray[Any]
+    ra: NDArray[np.float64]
+    dec: NDArray[np.float64]
+    ra_err: NDArray[np.float64]
+    dec_err: NDArray[np.float64]
+    flux: NDArray[np.float64]
+    fluxerr: NDArray[np.float64]
+
+
+_EMPTY_GROUPED = _GroupedHistory(
+    {}, _EMPTY_F64, _EMPTY_OBJ, _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, _EMPTY_F64, _EMPTY_F64
+)
 
 
 class _DetDeltaBuffers:
@@ -122,7 +133,7 @@ class _DetDeltaBuffers:
         self.obj_dec_err = np.full(n_det, np.nan, dtype=np.float64)
         self.obj_n_det = np.zeros(n_det, dtype=np.int64)
         self.obj_n_det_na = np.ones(n_det, dtype=np.bool_)
-        self.band_floats = tuple(np.full(n_det, np.nan, dtype=np.float64) for _ in range(7))
+        self.band_floats = tuple(np.full(n_det, np.nan, dtype=np.float64) for _ in _BAND_FLOAT_INDICES)
         self.band_ndata = np.zeros(n_det, dtype=np.int64)
         self.band_ndata_na = np.ones(n_det, dtype=np.bool_)
 
@@ -139,52 +150,41 @@ class _DetDeltaBuffers:
         self.obj_dec_err[det_rows] = dec_err
         self.obj_n_det[det_rows] = n_det
         self.obj_n_det_na[det_rows] = False
-        self.band_floats[0][det_rows] = summary[0]
-        self.band_floats[1][det_rows] = summary[1]
-        self.band_ndata[det_rows] = summary[2]
+        self.band_ndata[det_rows] = summary[_BAND_NDATA_INDEX]
         self.band_ndata_na[det_rows] = False
-        self.band_floats[2][det_rows] = summary[3]
-        self.band_floats[3][det_rows] = summary[4]
-        self.band_floats[4][det_rows] = summary[5]
-        self.band_floats[5][det_rows] = summary[6]
-        self.band_floats[6][det_rows] = summary[7]
+        for f_i, s_i in enumerate(_BAND_FLOAT_INDICES):
+            self.band_floats[f_i][det_rows] = summary[s_i]
 
     def apply_to_dict(self, data: dict[str, Any]) -> None:
         """Insert all 11 typed detection delta arrays into ``data``."""
         data["obj_ra_err"] = self.obj_ra_err
         data["obj_dec_err"] = self.obj_dec_err
         data["obj_n_detections"] = pd.arrays.IntegerArray(self.obj_n_det, self.obj_n_det_na, copy=False)
-        data["band_flux_mean"] = self.band_floats[0]
-        data["band_flux_mean_err"] = self.band_floats[1]
-        data["band_flux_ndata"] = pd.arrays.IntegerArray(self.band_ndata, self.band_ndata_na, copy=False)
-        data["band_flux_sigma"] = self.band_floats[2]
-        data["band_flux_min"] = self.band_floats[3]
-        data["band_flux_max"] = self.band_floats[4]
-        data["band_flux_max_slope"] = self.band_floats[5]
-        data["band_flux_err_mean"] = self.band_floats[6]
+        f_i = 0
+        for m in BAND_FLUX_METRICS:
+            if m == "flux_ndata":
+                data["band_flux_ndata"] = pd.arrays.IntegerArray(
+                    self.band_ndata, self.band_ndata_na, copy=False
+                )
+            else:
+                data[f"band_{m}"] = self.band_floats[f_i]
+                f_i += 1
 
 
 class _BandColumnsState:
     """Lazy per-band writable buffer manager for top-level ``{band}_flux_*`` object columns."""
 
-    __slots__ = ("_obj_df", "_bands", "_n_obj", "_has_prev_cols", "_row_has_na", "_floats", "_ndata")
+    __slots__ = ("_obj_df", "_bands", "_n_obj", "_row_has_na", "_floats", "_ndata")
 
     def __init__(self, obj_df: pd.DataFrame, bands: tuple[str, ...], obj_band_cols: tuple[str, ...]) -> None:
         self._obj_df = obj_df
         self._bands = bands
         self._n_obj = len(obj_df)
-        cols = set(obj_df.columns)
-        self._has_prev_cols = all(c in cols for c in obj_band_cols)
         self._row_has_na: NDArray[np.bool_] | None = None
-        if self._has_prev_cols:
+        if all(c in obj_df.columns for c in obj_band_cols):
             any_na = np.zeros(self._n_obj, dtype=np.bool_)
             for b in bands:
-                ser = obj_df[f"{b}_flux_ndata"]
-                if ser.dtype == pd.Int64Dtype():
-                    na = np.asarray(ser.array.isna(), dtype=np.bool_)
-                else:
-                    na = ser.isna().to_numpy(dtype=np.bool_)
-                any_na |= na
+                any_na |= obj_df[f"{b}_flux_ndata"].isna().to_numpy(dtype=np.bool_)
             self._row_has_na = any_na
         self._floats: dict[str, tuple[NDArray[np.float64], ...]] = {}
         self._ndata: dict[str, tuple[NDArray[np.int64], NDArray[np.bool_]]] = {}
@@ -194,28 +194,18 @@ class _BandColumnsState:
         return self._row_has_na is not None and not bool(self._row_has_na[pos])
 
     def read_band(self, band: str, pos: int) -> _BandSummary:
-        """Read the existing 8-tuple band summary at row ``pos`` without copying unmodified columns."""
+        """Read the initialized 8-tuple band summary at row ``pos`` without copying unmodified columns."""
         if band in self._floats:
             fl = self._floats[band]
-            nd_data, nd_na = self._ndata[band]
-            ndata = 0 if nd_na[pos] else int(nd_data[pos])
-            return (
-                float(fl[0][pos]),
-                float(fl[1][pos]),
-                ndata,
-                float(fl[2][pos]),
-                float(fl[3][pos]),
-                float(fl[4][pos]),
-                float(fl[5][pos]),
-                float(fl[6][pos]),
-            )
-        obj_df = self._obj_df
-        nd_val = obj_df[f"{band}_flux_ndata"].iat[pos]
-        ndata = 0 if pd.isna(nd_val) else int(nd_val)
-        vals = [
-            math.nan if pd.isna(v := obj_df[f"{band}_{m}"].iat[pos]) else float(v)
-            for m in BAND_FLUX_FLOAT_METRICS
-        ]
+            ndata = int(self._ndata[band][0][pos])
+            vals = [float(arr[pos]) for arr in fl]
+        else:
+            obj_df = self._obj_df
+            ndata = int(obj_df[f"{band}_flux_ndata"].iat[pos])
+            vals = [
+                math.nan if pd.isna(v := obj_df[f"{band}_{m}"].iat[pos]) else float(v)
+                for m in BAND_FLUX_FLOAT_METRICS
+            ]
         return (vals[0], vals[1], ndata, vals[2], vals[3], vals[4], vals[5], vals[6])
 
     def _ensure_writable(self, band: str) -> None:
@@ -224,34 +214,28 @@ class _BandColumnsState:
             return
         obj_df = self._obj_df
         n_obj = self._n_obj
-        fl_list: list[NDArray[np.float64]] = []
-        for m in BAND_FLUX_FLOAT_METRICS:
-            col = f"{band}_{m}"
-            if col in obj_df.columns:
-                fl_list.append(np.array(coerce_float64_array(obj_df[col], name=f"objects.{col}"), copy=True))
-            else:
-                fl_list.append(np.full(n_obj, np.nan, dtype=np.float64))
-        self._floats[band] = tuple(fl_list)
-
+        self._floats[band] = tuple(
+            np.array(coerce_float64_array(obj_df[col], name=f"objects.{col}"), copy=True)
+            if (col := f"{band}_{m}") in obj_df.columns
+            else np.full(n_obj, np.nan, dtype=np.float64)
+            for m in BAND_FLUX_FLOAT_METRICS
+        )
         nd_col = f"{band}_flux_ndata"
         if nd_col in obj_df.columns:
             ser = obj_df[nd_col]
             if ser.dtype == pd.Int64Dtype():
                 ea = ser.array
                 na_mask = np.array(ea.isna(), dtype=np.bool_, copy=True)
-                data = np.array(
-                    ea.to_numpy(dtype=np.int64, na_value=0, copy=False), dtype=np.int64, copy=True
-                )
+                data = np.array(ea.to_numpy(dtype=np.int64, na_value=0, copy=False), copy=True)
             else:
-                if pd.api.types.is_bool_dtype(ser.dtype):
-                    raise ValueError(f"objects.{nd_col} must be integer-valued, not bool.")
-                na_mask = ser.isna().to_numpy(dtype=np.bool_, copy=True)
-                data = np.zeros(n_obj, dtype=np.int64)
-                valid = ~na_mask
-                if bool(valid.any()):
-                    data[valid] = series_to_int64(
-                        ser if bool(valid.all()) else ser.loc[valid], name=f"objects.{nd_col}"
-                    )
+                nonnull, valid_mask = _extract_nonnull_int64(ser, name=f"objects.{nd_col}")
+                if valid_mask is None:
+                    data = np.array(nonnull, copy=True)
+                    na_mask = np.zeros(n_obj, dtype=np.bool_)
+                else:
+                    data = np.zeros(n_obj, dtype=np.int64)
+                    data[valid_mask] = nonnull
+                    na_mask = ~valid_mask
         else:
             data = np.zeros(n_obj, dtype=np.int64)
             na_mask = np.ones(n_obj, dtype=np.bool_)
@@ -262,41 +246,28 @@ class _BandColumnsState:
         self._ensure_writable(band)
         fl = self._floats[band]
         nd_data, nd_na = self._ndata[band]
-        fl[0][pos] = summary[0]
-        fl[1][pos] = summary[1]
-        nd_data[pos] = summary[2]
+        nd_data[pos] = summary[_BAND_NDATA_INDEX]
         nd_na[pos] = False
-        fl[2][pos] = summary[3]
-        fl[3][pos] = summary[4]
-        fl[4][pos] = summary[5]
-        fl[5][pos] = summary[6]
-        fl[6][pos] = summary[7]
+        for f_i, s_i in enumerate(_BAND_FLOAT_INDICES):
+            fl[f_i][pos] = summary[s_i]
 
-    def apply_to_dict(self, col_dict: dict[str, Any]) -> None:
-        """Write modified or newly initialized band columns into ``col_dict`` in canonical band order."""
-        n_obj = self._n_obj
+    def modified_columns(self) -> dict[str, Any]:
+        """Return modified band column arrays in canonical band/metric order."""
+        out: dict[str, Any] = {}
         for b in self._bands:
-            if b in self._floats:
-                fl = self._floats[b]
-                nd_data, nd_na = self._ndata[b]
-                f_i = 0
-                for m in BAND_FLUX_METRICS:
-                    col = f"{b}_{m}"
-                    if m == "flux_ndata":
-                        col_dict[col] = pd.arrays.IntegerArray(nd_data, nd_na, copy=False)
-                    else:
-                        col_dict[col] = fl[f_i]
-                        f_i += 1
-            elif not self._has_prev_cols:
-                for m in BAND_FLUX_METRICS:
-                    col = f"{b}_{m}"
-                    if col not in col_dict:
-                        if m == "flux_ndata":
-                            col_dict[col] = pd.arrays.IntegerArray(
-                                np.zeros(n_obj, dtype=np.int64), np.ones(n_obj, dtype=np.bool_), copy=False
-                            )
-                        else:
-                            col_dict[col] = np.full(n_obj, np.nan, dtype=np.float64)
+            if b not in self._floats:
+                continue
+            fl = self._floats[b]
+            nd_data, nd_na = self._ndata[b]
+            f_i = 0
+            for m in BAND_FLUX_METRICS:
+                col = f"{b}_{m}"
+                if m == "flux_ndata":
+                    out[col] = pd.arrays.IntegerArray(nd_data, nd_na, copy=False)
+                else:
+                    out[col] = fl[f_i]
+                    f_i += 1
+        return out
 
 
 def _extract_col_value(ser: pd.Series) -> Any:
@@ -424,18 +395,13 @@ def _fetch_history_window(
     if "ra" not in hist_cols or "dec" not in hist_cols:
         raise ValueError("ObjectUpdate requires 'ra' and 'dec' columns in archived history detections.")
     n_h = h_oids.shape[0]
-    filt_entry = hist_cols.get("filter")
-    if filt_entry is None:
-        h_filt: NDArray[Any] = np.full(n_h, None, dtype=object)
-    else:
-        f_vals, _ = filt_entry
-        h_filt = f_vals if oid_valid is None else f_vals[oid_valid]
+    f_vals = hist_cols["filter"][0]
     return _HistoryWindow(
         oids=h_oids,
         mjd=_coerce_hist_float_array(
-            hist_cols.get("mjd"), n_rows=n_h, keep_mask=oid_valid, name="history.detections.mjd"
+            hist_cols["mjd"], n_rows=n_h, keep_mask=oid_valid, name="history.detections.mjd"
         ),
-        filt=h_filt,
+        filt=f_vals if oid_valid is None else f_vals[oid_valid],
         ra=_coerce_hist_float_array(
             hist_cols["ra"], n_rows=n_h, keep_mask=oid_valid, name="history.detections.ra"
         ),
@@ -524,11 +490,11 @@ def _group_history_by_updated_oids(
 ) -> _GroupedHistory:
     """Filter archived in-window detections to sorted ``u_oids`` and group stably per updated object."""
     if hist_win is None:
-        return _GroupedHistory({}, None, None, None, None, None, None, None, None)
+        return _EMPTY_GROUPED
     h_u_idx = _map_oids_to_positions(hist_win.oids, u_oids)
     h_keep = np.flatnonzero(h_u_idx >= 0)
     if h_keep.size == 0:
-        return _GroupedHistory({}, None, None, None, None, None, None, None, None)
+        return _EMPTY_GROUPED
     hk_u = h_u_idx[h_keep]
     h_ord = np.argsort(hk_u, kind="mergesort")
     h_sel = h_keep[h_ord]
@@ -560,37 +526,27 @@ def _find_expired_bands_by_u(
     visit_band: str,
     band_set: frozenset[str],
 ) -> dict[int, set[str]]:
-    """Query the narrow expiry strip once to find aged-out other bands per Case C object."""
+    """Query the narrow expiry strip once to find aged-out other bands per chronological Case C object."""
     expired: dict[int, set[str]] = {u_i: set() for u_i in strip_u_indices}
-    if not strip_u_indices or history.n_detections == 0:
+    if not strip_u_indices:
         return expired
-    min_prev_cutoff = min(strip_prev_cutoffs)
     strip_cols = history.detection_column_arrays(
-        ("local_object_id", "mjd", "filter"), min_mjd=min_prev_cutoff, max_mjd=min_mjd
+        ("local_object_id", "mjd", "filter"), min_mjd=min(strip_prev_cutoffs), max_mjd=min_mjd
     )
-    oid_entry = strip_cols.get("local_object_id")
-    if oid_entry is None:
-        return expired
-    raw_oids, oid_valid = oid_entry
+    raw_oids, oid_valid = strip_cols["local_object_id"]
     s_oids = _extract_history_oids(raw_oids, oid_valid)
     if s_oids is None:
         return expired
-    n_s = s_oids.shape[0]
     s_mjd = _coerce_hist_float_array(
-        strip_cols.get("mjd"), n_rows=n_s, keep_mask=oid_valid, name="history.detections.mjd"
+        strip_cols["mjd"], n_rows=s_oids.shape[0], keep_mask=oid_valid, name="history.detections.mjd"
     )
-    filt_entry = strip_cols.get("filter")
-    if filt_entry is None:
-        return expired
-    s_filt = filt_entry[0] if oid_valid is None else filt_entry[0][oid_valid]
+    s_filt = strip_cols["filter"][0]
+    if oid_valid is not None:
+        s_filt = s_filt[oid_valid]
 
-    # strip_u_indices is sorted ascending so strip_oids is strictly ascending
     strip_oids = u_oids[np.asarray(strip_u_indices, dtype=np.int64)]
     pos_arr = _map_oids_to_positions(s_oids, strip_oids)
-    strict_mask = (pos_arr >= 0) & (s_mjd < min_mjd)
-    if not bool(strict_mask.any()):
-        return expired
-    for idx in np.flatnonzero(strict_mask).tolist():
+    for idx in np.flatnonzero((pos_arr >= 0) & (s_mjd < min_mjd)).tolist():
         sp = int(pos_arr[idx])
         if float(s_mjd[idx]) < strip_prev_cutoffs[sp]:
             continue
@@ -598,6 +554,61 @@ def _find_expired_bands_by_u(
         if band_val != visit_band and band_val in band_set:
             expired[strip_u_indices[sp]].add(str(band_val))
     return expired
+
+
+def _plan_other_band_updates(
+    history: SceneHistory,
+    u_oids: NDArray[np.int64],
+    u_pos: NDArray[np.int64],
+    n_det_arr: NDArray[np.int64],
+    band_state: _BandColumnsState,
+    hist_summary: Mapping[int, tuple[int, float, float]],
+    grouped: _GroupedHistory,
+    *,
+    history_window: float,
+    visit_mjd: float,
+    min_mjd: float,
+    visit_band: str,
+    band_set: frozenset[str],
+) -> list[tuple[bool, set[str] | None]]:
+    """Classify each updated object once into skip, narrow-strip, or full-band update mode."""
+    # Each entry is (row_has_prev, candidate_bands):
+    #   candidate_bands == empty set -> skip other bands (Case B or empty strip)
+    #   candidate_bands == non-empty set -> Case C over those bands only
+    #   candidate_bands is None -> Case A (if prev is None) or full Case C over all other bands
+    hist_monotonic = history._det_mjd_sorted
+    strip_u: list[int] = []
+    strip_cutoffs: list[float] = []
+    row_has_prev_list: list[bool] = []
+    skip_flags: list[bool] = []
+    for u_i in range(u_oids.size):
+        m_pos, oid_val = int(u_pos[u_i]), int(u_oids[u_i])
+        prev = hist_summary.get(oid_val)
+        row_has_prev = band_state.row_has_prev_bands(m_pos)
+        row_has_prev_list.append(row_has_prev)
+        if prev is not None and row_has_prev and hist_monotonic and prev[2] <= visit_mjd:
+            hb = grouped.slices.get(u_i)
+            h_cnt = 0 if hb is None else (hb[1] - hb[0])
+            if h_cnt == int(n_det_arr[m_pos]):
+                skip_flags.append(True)
+                continue
+            strip_u.append(u_i)
+            strip_cutoffs.append(prev[2] - history_window)
+        skip_flags.append(False)
+
+    expired_by_u = _find_expired_bands_by_u(
+        history,
+        u_oids,
+        strip_u,
+        strip_cutoffs,
+        min_mjd=min_mjd,
+        visit_band=visit_band,
+        band_set=band_set,
+    )
+    return [
+        (True, set()) if skip_flags[u_i] else (row_has_prev_list[u_i], expired_by_u.get(u_i))
+        for u_i in range(u_oids.size)
+    ]
 
 
 def _compute_visit_band_summary(
@@ -610,11 +621,10 @@ def _compute_visit_band_summary(
     c_mjd: NDArray[np.float64],
 ) -> _BandSummary:
     """Compute the 8-metric summary for ``visit_band`` over archived in-window + current detections."""
-    if h_bounds is not None and grouped.filt is not None:
+    if h_bounds is not None:
         h0, h1 = h_bounds
         b_mask = grouped.filt[h0:h1] == visit_band
         if bool(b_mask.any()):
-            assert grouped.flux is not None and grouped.fluxerr is not None and grouped.mjd is not None
             return _compute_band_summary(
                 np.concatenate((grouped.flux[h0:h1][b_mask], c_flux)),
                 np.concatenate((grouped.fluxerr[h0:h1][b_mask], c_fluxerr)),
@@ -624,107 +634,49 @@ def _compute_visit_band_summary(
 
 
 def _update_other_bands_case_c(
-    band_state: _BandColumnsState,
-    grouped: _GroupedHistory,
+    ctx: _UpdateContext,
     h_bounds: tuple[int, int] | None,
     *,
     oid_val: int,
     m_pos: int,
-    visit_obs_idx: int,
-    visit_mjd: float,
-    visit_band: str,
-    bands: tuple[str, ...],
     candidate_bands: set[str] | None,
     row_has_prev: bool,
-    band_update_rows: list[tuple[Any, ...]],
 ) -> None:
-    """Recompute Case C other bands in ``bands`` order and emit ``band_updates`` on changes."""
-    h_filt = None if (h_bounds is None or grouped.filt is None) else grouped.filt[h_bounds[0] : h_bounds[1]]
-    for b in bands:
-        if b == visit_band or (candidate_bands is not None and b not in candidate_bands):
+    """Recompute Case C other bands in ``ctx.bands`` order and emit ``band_updates`` on changes."""
+    if candidate_bands is not None and not candidate_bands:
+        return
+    h_filt = None if h_bounds is None else ctx.grouped.filt[h_bounds[0] : h_bounds[1]]
+    for b in ctx.bands:
+        if b == ctx.visit_band or (candidate_bands is not None and b not in candidate_bands):
             continue
         if h_filt is not None and h_bounds is not None:
             b_mask = h_filt == b
             if bool(b_mask.any()):
                 h0, h1 = h_bounds
-                assert grouped.flux is not None and grouped.fluxerr is not None and grouped.mjd is not None
                 new_sum = _compute_band_summary(
-                    grouped.flux[h0:h1][b_mask],
-                    grouped.fluxerr[h0:h1][b_mask],
-                    grouped.mjd[h0:h1][b_mask],
+                    ctx.grouped.flux[h0:h1][b_mask],
+                    ctx.grouped.fluxerr[h0:h1][b_mask],
+                    ctx.grouped.mjd[h0:h1][b_mask],
                 )
             else:
                 new_sum = _EMPTY_BAND_SUMMARY
         else:
             new_sum = _EMPTY_BAND_SUMMARY
         if row_has_prev:
-            old_sum = band_state.read_band(b, m_pos)
+            old_sum = ctx.band_state.read_band(b, m_pos)
             if _band_summary_changed(old_sum, new_sum):
-                band_state.write_band(b, m_pos, new_sum)
-                band_update_rows.append((oid_val, visit_obs_idx, visit_mjd, b, *new_sum))
+                ctx.band_state.write_band(b, m_pos, new_sum)
+                ctx.band_update_rows.append(
+                    dict(
+                        zip(
+                            _BAND_UPDATE_KEYS,
+                            (oid_val, ctx.visit_obs_idx, ctx.visit_mjd, b, *new_sum),
+                            strict=True,
+                        )
+                    )
+                )
         else:
-            band_state.write_band(b, m_pos, new_sum)
-
-
-def _build_band_updates_frame(rows: list[tuple[Any, ...]]) -> pd.DataFrame:
-    """Construct a typed ``band_updates`` DataFrame from accumulated per-band aging tuples."""
-    cols = list(zip(*rows, strict=True))
-    return pd.DataFrame(
-        {
-            "local_object_id": np.asarray(cols[0], dtype=np.int64),
-            "obs_idx": pd.array(cols[1], dtype=pd.Int64Dtype()),
-            "mjd": np.asarray(cols[2], dtype=np.float64),
-            "filter": pd.array(cols[3], dtype=pd.StringDtype()),
-            "flux_mean": np.asarray(cols[4], dtype=np.float64),
-            "flux_mean_err": np.asarray(cols[5], dtype=np.float64),
-            "flux_ndata": pd.array(cols[6], dtype=pd.Int64Dtype()),
-            "flux_sigma": np.asarray(cols[7], dtype=np.float64),
-            "flux_min": np.asarray(cols[8], dtype=np.float64),
-            "flux_max": np.asarray(cols[9], dtype=np.float64),
-            "flux_max_slope": np.asarray(cols[10], dtype=np.float64),
-            "flux_err_mean": np.asarray(cols[11], dtype=np.float64),
-        }
-    )
-
-
-def _collect_expired_bands(
-    history: SceneHistory,
-    u_oids: NDArray[np.int64],
-    u_pos: NDArray[np.int64],
-    prev_n_det_all: NDArray[np.int64],
-    band_state: _BandColumnsState,
-    hist_summary: Mapping[int, tuple[int, float, float]],
-    grouped: _GroupedHistory,
-    *,
-    history_window: float,
-    visit_mjd: float,
-    min_mjd: float,
-    visit_band: str,
-    band_set: frozenset[str],
-) -> dict[int, set[str]]:
-    """Collect Case C strip candidates and query expired other bands once for the visit."""
-    strip_u: list[int] = []
-    strip_cutoffs: list[float] = []
-    for u_i in range(u_oids.size):
-        m_pos, oid_val = int(u_pos[u_i]), int(u_oids[u_i])
-        prev = hist_summary.get(oid_val)
-        if prev is None or not band_state.row_has_prev_bands(m_pos):
-            continue
-        if math.isfinite(prev[2]) and prev[2] <= visit_mjd:
-            hb = grouped.slices.get(u_i)
-            h_cnt = 0 if hb is None else (hb[1] - hb[0])
-            if h_cnt < int(prev_n_det_all[m_pos]):
-                strip_u.append(u_i)
-                strip_cutoffs.append(prev[2] - history_window)
-    return _find_expired_bands_by_u(
-        history,
-        u_oids,
-        strip_u,
-        strip_cutoffs,
-        min_mjd=min_mjd,
-        visit_band=visit_band,
-        band_set=band_set,
-    )
+            ctx.band_state.write_band(b, m_pos, new_sum)
 
 
 class _UpdateContext(NamedTuple):
@@ -741,7 +693,7 @@ class _UpdateContext(NamedTuple):
     last_mjd: NDArray[np.float64]
     band_state: _BandColumnsState
     deltas: _DetDeltaBuffers
-    band_update_rows: list[tuple[Any, ...]]
+    band_update_rows: list[dict[str, Any]]
     visit_obs_idx: int
     visit_mjd: float
     visit_band: str
@@ -759,16 +711,14 @@ def _update_single_object(
     c_last: float,
     h_bounds: tuple[int, int] | None,
     prev: tuple[int, float, float] | None,
-    prev_n_det: int,
+    row_has_prev: bool,
     candidate_bands: set[str] | None,
 ) -> None:
     """Update position, MJD bounds, band summaries, and deltas for one detected object."""
     cur, grouped = ctx.cur, ctx.grouped
     c_ra, c_dec, c_re, c_de = cur.ra[c0:c1], cur.dec[c0:c1], cur.ra_err[c0:c1], cur.dec_err[c0:c1]
-    h_cnt = 0 if h_bounds is None else (h_bounds[1] - h_bounds[0])
-    if h_bounds is not None and grouped.ra is not None:
+    if h_bounds is not None:
         h0, h1 = h_bounds
-        assert grouped.dec is not None and grouped.ra_err is not None and grouped.dec_err is not None
         ra_all = np.concatenate((grouped.ra[h0:h1], c_ra))
         dec_all = np.concatenate((grouped.dec[h0:h1], c_dec))
         re_all = np.concatenate((grouped.ra_err[h0:h1], c_re))
@@ -802,52 +752,35 @@ def _update_single_object(
                 ctx.band_state.write_band(b, m_pos, _EMPTY_BAND_SUMMARY)
         return
 
-    row_has_prev = ctx.band_state.row_has_prev_bands(m_pos)
-    if row_has_prev and h_cnt == prev_n_det and math.isfinite(prev[2]) and prev[2] <= ctx.visit_mjd:
-        return
-
     _update_other_bands_case_c(
-        ctx.band_state,
-        grouped,
+        ctx,
         h_bounds,
         oid_val=oid_val,
         m_pos=m_pos,
-        visit_obs_idx=ctx.visit_obs_idx,
-        visit_mjd=ctx.visit_mjd,
-        visit_band=ctx.visit_band,
-        bands=ctx.bands,
         candidate_bands=candidate_bands,
         row_has_prev=row_has_prev,
-        band_update_rows=ctx.band_update_rows,
-    )
-
-
-def _sort_current_detections(cur_data: _CurrentDetections, order: NDArray[np.intp]) -> _CurrentDetections:
-    """Reorder all current-visit detection arrays by ``order``."""
-    return _CurrentDetections(
-        cur_data.oids[order],
-        cur_data.mjd[order],
-        cur_data.ra[order],
-        cur_data.dec[order],
-        cur_data.ra_err[order],
-        cur_data.dec_err[order],
-        cur_data.flux[order],
-        cur_data.fluxerr[order],
-        cur_data.orig_pos[order],
     )
 
 
 def _build_updated_objects_frame(obj_df: pd.DataFrame, ctx: _UpdateContext) -> pd.DataFrame:
     """Assemble the updated ``objects`` DataFrame in one shot with ``CoW=0``/``1`` isolation."""
-    col_dict: dict[str, Any] = {col: _extract_col_value(obj_df[col]) for col in obj_df.columns}
-    col_dict["ra"] = ctx.ra
-    col_dict["dec"] = ctx.dec
-    col_dict["ra_err"] = ctx.ra_err
-    col_dict["dec_err"] = ctx.dec_err
-    col_dict["n_detections"] = ctx.n_det
-    col_dict["first_mjd"] = ctx.first_mjd
-    col_dict["last_mjd"] = ctx.last_mjd
-    ctx.band_state.apply_to_dict(col_dict)
+    replacements: dict[str, Any] = {
+        "ra": ctx.ra,
+        "dec": ctx.dec,
+        "ra_err": ctx.ra_err,
+        "dec_err": ctx.dec_err,
+        "n_detections": ctx.n_det,
+        "first_mjd": ctx.first_mjd,
+        "last_mjd": ctx.last_mjd,
+        **ctx.band_state.modified_columns(),
+    }
+    col_dict: dict[str, Any] = {
+        col: (replacements[col] if col in replacements else _extract_col_value(obj_df[col]))
+        for col in obj_df.columns
+    }
+    for col, val in replacements.items():
+        if col not in col_dict:
+            col_dict[col] = val
     return pd.DataFrame(col_dict, index=obj_df.index, copy=True)
 
 
@@ -869,7 +802,7 @@ def _update_objects_and_deltas(
     n_det_arr: NDArray[np.int64],
     first_arr: NDArray[np.float64],
     last_arr: NDArray[np.float64],
-) -> tuple[pd.DataFrame, _DetDeltaBuffers, list[tuple[Any, ...]]] | None:
+) -> tuple[pd.DataFrame, _DetDeltaBuffers, list[dict[str, Any]]] | None:
     """Update detected catalog objects, detection deltas, and sparse ``band_updates`` rows."""
     c_order = np.argsort(cur_data.oids, kind="mergesort")
     uniq_oids, c_starts, c_counts = np.unique(cur_data.oids[c_order], return_index=True, return_counts=True)
@@ -878,9 +811,8 @@ def _update_objects_and_deltas(
     if matched_u.size == 0:
         return None
 
-    sorted_cur = _sort_current_detections(cur_data, c_order)
+    sorted_cur = _CurrentDetections._make(arr[c_order] for arr in cur_data)
     ra_arr, dec_arr, ra_err_arr, dec_err_arr = _copy_object_coord_arrays(obj_df)
-    prev_n_det_all = n_det_arr.copy()
     band_state = _BandColumnsState(obj_df, bands, obj_band_cols)
     deltas = _DetDeltaBuffers(n_det_rows)
 
@@ -894,11 +826,11 @@ def _update_objects_and_deltas(
     hist_summary = history.detection_object_summary() if history.n_detections > 0 else {}
     hist_win = _fetch_history_window(history, min_mjd=min_mjd, visit_mjd=visit_mjd)
     grouped = _group_history_by_updated_oids(hist_win, u_oids)
-    expired_by_u = _collect_expired_bands(
+    plans = _plan_other_band_updates(
         history,
         u_oids,
         u_pos,
-        prev_n_det_all,
+        n_det_arr,
         band_state,
         hist_summary,
         grouped,
@@ -909,7 +841,7 @@ def _update_objects_and_deltas(
         band_set=band_set,
     )
 
-    band_update_rows: list[tuple[Any, ...]] = []
+    band_update_rows: list[dict[str, Any]] = []
     ctx = _UpdateContext(
         sorted_cur,
         grouped,
@@ -930,6 +862,7 @@ def _update_objects_and_deltas(
     )
     for u_i in range(u_oids.size):
         m_pos, oid_val, c0 = int(u_pos[u_i]), int(u_oids[u_i]), int(u_c_starts[u_i])
+        row_has_prev, candidate_bands = plans[u_i]
         _update_single_object(
             ctx,
             m_pos,
@@ -940,8 +873,8 @@ def _update_objects_and_deltas(
             c_last=float(cur_last_all[u_i]),
             h_bounds=grouped.slices.get(u_i),
             prev=hist_summary.get(oid_val),
-            prev_n_det=int(prev_n_det_all[m_pos]),
-            candidate_bands=expired_by_u.get(u_i),
+            row_has_prev=row_has_prev,
+            candidate_bands=candidate_bands,
         )
 
     return _build_updated_objects_frame(obj_df, ctx), deltas, band_update_rows
@@ -980,13 +913,31 @@ class ObjectUpdate(ObjectUpdateStage):
 
     Notes
     -----
-    Position aggregation mirrors LSST ``MeanDiaPosition`` missing-error semantics; per-band
-    flux summaries mirror LSST's five enabled difference-PSF-flux ``diaCalculationPlugins``
-    (``WeightedMeanDiaPsfFlux``, ``SigmaDiaPsfFlux``, ``MinMaxDiaPsfFlux``,
-    ``MaxSlopeDiaPsfFlux``, and ``ErrMeanDiaPsfFlux``). Bands with zero remaining
+    **Position aggregation (LSST ``MeanDiaPosition``):** Rows with finite, strictly
+    positive ``ra_err`` and ``dec_err`` (``finite_diag``) are selected first. When
+    ``n_diag == 1``, that detection's canonical ``(ra, dec, ra_err, dec_err)`` passes
+    through directly. When ``n_diag > 1``, an unweighted spherical tangent reference and
+    inverse-variance weighted tangent-plane mean are computed strictly over
+    ``finite_diag`` rows, inflating formal uncertainties isotropically by
+    ``sqrt(max(1.0, chi2 / (2 * (n_diag - 1))))`` and canonicalizing poles
+    (``|dec| == 90`` -> ``ra == 0.0``). When ``n_diag == 0``, single detections keep
+    ``(NaN, NaN)`` errors and multi-detection objects use the unweighted spherical mean
+    with empirical tangent-plane SEM ``std(..., ddof=1) / sqrt(n)``.
+
+    **Per-band flux summaries (LSST ``diaCalculationPlugins``):** Mirrors LSST's five
+    enabled difference-PSF-flux plugins (``WeightedMeanDiaPsfFlux``, ``SigmaDiaPsfFlux``,
+    ``MinMaxDiaPsfFlux``, ``MaxSlopeDiaPsfFlux``, ``ErrMeanDiaPsfFlux``). Each metric
+    masks invalid entries independently on mixed-validity bands; bands with zero remaining
     in-window detections are deterministically blanked to ``flux_ndata = 0`` and ``NaN``
-    for the 7 floating-point summaries. Full per-alert ``DIAObject`` snapshots can be
-    reconstructed post-hoc via :func:`~emulynx.surveys.lsst.expand_object_state`.
+    for the 7 float summaries. Full per-alert ``DIAObject`` snapshots can be reconstructed
+    post-hoc via :func:`~emulynx.surveys.lsst.expand_object_state`.
+
+    **Intentional simplifications vs. LSST Science Pipelines:** ``ra_err``, ``dec_err``,
+    ``flux``, and ``fluxerr`` default to ``NaN`` (and ``mjd`` to ``visit.mjd``) when
+    absent; ``flux_mean``/``flux_mean_err``/``flux_ndata`` require finite ``fluxerr > 0``;
+    ``flux_max_slope`` skips consecutive pairs with ``dt == 0`` instead of dividing by
+    zero; all float summaries stay ``float64``; ``ra_dec_Cov`` and ``scienceFluxMean`` are
+    omitted; and no per-visit warning is emitted when ``n_diag == 0``.
     """
 
     reads: tuple[str, ...] = ("detections", "objects", "history")
@@ -1139,6 +1090,6 @@ class ObjectUpdate(ObjectUpdateStage):
 
         out_objects, deltas, band_update_rows = result
         if band_update_rows:
-            work.add_nested_rows("band_updates", _build_band_updates_frame(band_update_rows))
+            work.add_nested_rows("band_updates", band_update_rows)
         work["detections"] = _attach_detection_deltas(detections, deltas)
         work["objects"] = out_objects

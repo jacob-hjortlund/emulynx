@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -10,6 +11,8 @@ import pandas as pd
 import pytest
 from lightcurvelynx.survey_info import SurveyInfo
 
+from emulynx.hats_io import _canonicalize_validated_arrays, _sky_to_unit_vectors_canon
+from emulynx.sampler import _sky_to_tangent_validated, _tangent_to_sky_validated
 from emulynx.surveys.lsst import BipartiteAssociation, NearestNeighbourAssociation, ObjectUpdate
 from emulynx.workspace import VisitContext, Workspace, _safe_concat_frames
 
@@ -213,6 +216,66 @@ def run_update_sequence(
     return _run
 
 
+def _oracle_mean_position(
+    ra: list[float],
+    dec: list[float],
+    ra_err: list[float] | None,
+    dec_err: list[float] | None,
+) -> tuple[float, float, float, float]:
+    """Independent reference implementation of LSST MeanDiaPosition for test oracles."""
+    ra_c, dec_c = _canonicalize_validated_arrays(
+        np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
+    )
+    if ra_err is None or dec_err is None:
+        s = _sky_to_unit_vectors_canon(ra_c, dec_c).sum(axis=0)
+        r0a, d0a = _canonicalize_validated_arrays(
+            np.array([math.degrees(math.atan2(s[1], s[0]))]),
+            np.array([math.degrees(math.atan2(s[2], math.hypot(s[0], s[1])))]),
+        )
+        ra0, dec0 = float(r0a[0]), float(d0a[0])
+        dx, dy = _sky_to_tangent_validated(ra_c, dec_c, np.full(len(ra_c), ra0), np.full(len(ra_c), dec0))
+        return (
+            ra0,
+            dec0,
+            float(np.std(dx, ddof=1)) / math.sqrt(len(ra_c)),
+            float(np.std(dy, ddof=1)) / math.sqrt(len(ra_c)),
+        )
+    rev, dev = np.asarray(ra_err, dtype=np.float64), np.asarray(dec_err, dtype=np.float64)
+    good = np.isfinite(rev) & (rev > 0.0) & np.isfinite(dev) & (dev > 0.0)
+    n_good = int(np.count_nonzero(good))
+    if n_good == 1:
+        idx = int(np.flatnonzero(good)[0])
+        return float(ra_c[idx]), float(dec_c[idx]), float(rev[idx]), float(dev[idx])
+    ra_v, dec_v, rev_v, dev_v = ra_c[good], dec_c[good], rev[good], dev[good]
+    s = _sky_to_unit_vectors_canon(ra_v, dec_v).sum(axis=0)
+    r0a, d0a = _canonicalize_validated_arrays(
+        np.array([math.degrees(math.atan2(s[1], s[0]))]),
+        np.array([math.degrees(math.atan2(s[2], math.hypot(s[0], s[1])))]),
+    )
+    ra0, dec0 = float(r0a[0]), float(d0a[0])
+    dx, dy = _sky_to_tangent_validated(ra_v, dec_v, np.full(n_good, ra0), np.full(n_good, dec0))
+    w_ra, w_dec = 1.0 / (rev_v**2), 1.0 / (dev_v**2)
+    mu_x = float(np.sum(w_ra * dx) / np.sum(w_ra))
+    mu_y = float(np.sum(w_dec * dy) / np.sum(w_dec))
+    ro, do = _canonicalize_validated_arrays(
+        *_tangent_to_sky_validated(np.array([mu_x]), np.array([mu_y]), np.array([ra0]), np.array([dec0]))
+    )
+    chi2 = float(np.sum(((dx - mu_x) / rev_v) ** 2 + ((dy - mu_y) / dev_v) ** 2))
+    scale = math.sqrt(max(1.0, chi2 / (2 * (n_good - 1))))
+    return (
+        float(ro[0]),
+        float(do[0]),
+        scale / math.sqrt(float(np.sum(w_ra))),
+        scale / math.sqrt(float(np.sum(w_dec))),
+    )
+
+
+@pytest.fixture
+def oracle_mean_position() -> Callable[..., tuple[float, float, float, float]]:
+    """Return the independent reference MeanDiaPosition oracle for LSST tests."""
+    return _oracle_mean_position
+
+
 @pytest.fixture
 def run_update_visits(
     make_workspace: Callable[..., Workspace],
@@ -227,7 +290,6 @@ def run_update_visits(
         initial_objects: pd.DataFrame | None = None,
         *,
         spawn_by_obs: Mapping[int, pd.DataFrame] | None = None,
-        assoc: NearestNeighbourAssociation | BipartiteAssociation | None = None,
     ) -> tuple[pd.DataFrame | None, Workspace, list[pd.DataFrame | None]]:
         work = make_workspace(survey_info=simple_survey_info, seed=29)
         history = work._get_internal("history")
@@ -245,9 +307,7 @@ def run_update_visits(
                     spawned if cur_objs is None else _safe_concat_frames([cur_objs, spawned])
                 )
             work._products["detections"] = None if det_df is None else det_df.copy(deep=True)
-            if assoc is not None:
-                run_stage_in_workspace(work, assoc, 1)
-            run_stage_in_workspace(work, stage, 2)
+            run_stage_in_workspace(work, stage, 1)
             cur_out = work._get_internal("objects")
             snapshots.append(None if cur_out is None else cur_out.copy(deep=True))
             history._append_visit(visit, work._get_internal("detections"), None, cur_out, scene_id=0)

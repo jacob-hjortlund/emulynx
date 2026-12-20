@@ -27,45 +27,7 @@ __all__ = [
 
 LSST_BANDS: tuple[str, ...] = ("u", "g", "r", "i", "z", "y")
 
-BAND_FLUX_METRICS: tuple[str, ...] = (
-    "flux_mean",
-    "flux_mean_err",
-    "flux_ndata",
-    "flux_sigma",
-    "flux_min",
-    "flux_max",
-    "flux_max_slope",
-    "flux_err_mean",
-)
-
-BAND_FLUX_FLOAT_METRICS: tuple[str, ...] = (
-    "flux_mean",
-    "flux_mean_err",
-    "flux_sigma",
-    "flux_min",
-    "flux_max",
-    "flux_max_slope",
-    "flux_err_mean",
-)
-
-OBJECT_DELTA_DET_COLUMNS: tuple[tuple[str, Any], ...] = (
-    ("obj_ra_err", np.float64),
-    ("obj_dec_err", np.float64),
-    ("obj_n_detections", pd.Int64Dtype()),
-    ("band_flux_mean", np.float64),
-    ("band_flux_mean_err", np.float64),
-    ("band_flux_ndata", pd.Int64Dtype()),
-    ("band_flux_sigma", np.float64),
-    ("band_flux_min", np.float64),
-    ("band_flux_max", np.float64),
-    ("band_flux_max_slope", np.float64),
-    ("band_flux_err_mean", np.float64),
-)
-
-BAND_UPDATES_SUBCOLUMNS: tuple[tuple[str, Any], ...] = (
-    ("obs_idx", pd.Int64Dtype()),
-    ("mjd", np.float64),
-    ("filter", pd.StringDtype()),
+_BAND_FLUX_SPECS: tuple[tuple[str, Any], ...] = (
     ("flux_mean", np.float64),
     ("flux_mean_err", np.float64),
     ("flux_ndata", pd.Int64Dtype()),
@@ -74,6 +36,40 @@ BAND_UPDATES_SUBCOLUMNS: tuple[tuple[str, Any], ...] = (
     ("flux_max", np.float64),
     ("flux_max_slope", np.float64),
     ("flux_err_mean", np.float64),
+)
+
+BAND_FLUX_METRICS: tuple[str, ...] = tuple(name for name, _ in _BAND_FLUX_SPECS)
+BAND_FLUX_FLOAT_METRICS: tuple[str, ...] = tuple(name for name, dt in _BAND_FLUX_SPECS if dt == np.float64)
+_BAND_FLOAT_INDICES: tuple[int, ...] = tuple(
+    i for i, (_, dt) in enumerate(_BAND_FLUX_SPECS) if dt == np.float64
+)
+_BAND_NDATA_INDEX: int = BAND_FLUX_METRICS.index("flux_ndata")
+
+OBJECT_DELTA_DET_COLUMNS: tuple[tuple[str, Any], ...] = (
+    ("obj_ra_err", np.float64),
+    ("obj_dec_err", np.float64),
+    ("obj_n_detections", pd.Int64Dtype()),
+    *((f"band_{name}", dt) for name, dt in _BAND_FLUX_SPECS),
+)
+
+BAND_UPDATES_SUBCOLUMNS: tuple[tuple[str, Any], ...] = (
+    ("obs_idx", pd.Int64Dtype()),
+    ("mjd", np.float64),
+    ("filter", pd.StringDtype()),
+    *_BAND_FLUX_SPECS,
+)
+
+_OBJECT_STATE_CORE_NAMES: tuple[str, ...] = (
+    "obs_idx",
+    "mjd",
+    "filter",
+    "ra",
+    "dec",
+    "ra_err",
+    "dec_err",
+    "n_detections",
+    "first_mjd",
+    "last_mjd",
 )
 
 _BandSummary = tuple[float, float, int, float, float, float, float, float]
@@ -108,7 +104,6 @@ class _FlatAlerts(NamedTuple):
     """Contiguous flat arrays extracted from alert rows of ``lightcurve``."""
 
     obs: NDArray[np.int64]
-    obs_na: NDArray[np.bool_]
     mjd: NDArray[np.float64]
     filt: NDArray[Any]
     band_idx: NDArray[np.int64]
@@ -145,16 +140,17 @@ def _normalize_bands(bands: Sequence[str]) -> tuple[str, ...]:
 
 def _band_object_col_specs(bands: tuple[str, ...]) -> tuple[ColumnSpec, ...]:
     """Return ``ColumnSpec`` declarations for top-level ``{band}_flux_*`` object columns."""
-    return tuple(
-        ColumnSpec(f"{b}_{m}", "object", pd.Int64Dtype() if m == "flux_ndata" else np.float64)
-        for b in bands
-        for m in BAND_FLUX_METRICS
-    )
+    return tuple(ColumnSpec(f"{b}_{name}", "object", dt) for b in bands for name, dt in _BAND_FLUX_SPECS)
 
 
 def _detection_delta_col_specs() -> tuple[ColumnSpec, ...]:
     """Return ``ColumnSpec`` declarations for the 11 stage-added detection delta columns."""
     return tuple(ColumnSpec(name, "detection", dtype) for name, dtype in OBJECT_DELTA_DET_COLUMNS)
+
+
+def _object_state_names(bands: tuple[str, ...]) -> list[str]:
+    """Return the canonical ordered subcolumn names for the nested ``object_state`` table."""
+    return [*_OBJECT_STATE_CORE_NAMES, *(f"{b}_{m}" for b in bands for m in BAND_FLUX_METRICS)]
 
 
 def _compute_band_summary(
@@ -235,9 +231,9 @@ def _compute_band_summary(
 
 def _band_summary_changed(old: _BandSummary, new: _BandSummary) -> bool:
     """Return True if two 8-tuple band summaries differ (treating ``NaN == NaN``)."""
-    if old[2] != new[2]:
+    if old[_BAND_NDATA_INDEX] != new[_BAND_NDATA_INDEX]:
         return True
-    for idx in (0, 1, 3, 4, 5, 6, 7):
+    for idx in _BAND_FLOAT_INDICES:
         a, b = old[idx], new[idx]
         if not (a == b or (math.isnan(a) and math.isnan(b))):
             return True
@@ -280,6 +276,20 @@ def _validate_expand_inputs(frame: Any, bands: Sequence[str] | None) -> tuple[st
     return resolved
 
 
+def _flatten_nonnull_nested(ser: NestedSeries, cols: tuple[str, ...]) -> pd.DataFrame:
+    """Flatten selected subcolumns of non-null parent cells in ``ser``."""
+    na = ser.isna().to_numpy(dtype=np.bool_)
+    target = ser.iloc[~na] if bool(na.any()) else ser
+    return target.nest.to_flat(columns=list(cols))
+
+
+def _extract_nonnull_obs_idx(ser: pd.Series, *, table: str) -> NDArray[np.int64]:
+    """Extract non-null ``obs_idx`` values as ``int64``, raising ``ValueError`` if any are missing."""
+    if bool(ser.isna().any()):
+        raise ValueError(f"{table} contains missing obs_idx values.")
+    return ser.to_numpy(dtype=np.int64)
+
+
 def _map_filters_to_band_idx(
     ser: pd.Series,
     band_to_idx: Mapping[str, int],
@@ -290,11 +300,10 @@ def _map_filters_to_band_idx(
     if bool(ser.isna().any()):
         raise ValueError(f"{table} contains missing filter values outside configured bands.")
     raw = ser.to_numpy(dtype=object)
-    vals = raw.tolist()
     try:
-        idx_list = [band_to_idx[v] for v in vals]
+        idx_list = [band_to_idx[v] for v in raw]
     except KeyError:
-        unknown = sorted({repr(v) for v in vals if v not in band_to_idx})
+        unknown = sorted({str(v) for v in raw if v not in band_to_idx})
         raise ValueError(
             f"{table} contains filter(s) {unknown} outside configured bands {tuple(band_to_idx)}."
         ) from None
@@ -310,24 +319,11 @@ def _build_empty_object_state_series(
     ei = pa.array([], type=pa.int64())
     ef = pa.array([], type=pa.float64())
     es = pa.array([], type=pa.string())
-    names: list[str] = [
-        "obs_idx",
-        "mjd",
-        "filter",
-        "ra",
-        "dec",
-        "ra_err",
-        "dec_err",
-        "n_detections",
-        "first_mjd",
-        "last_mjd",
-    ]
     arrays: list[pa.Array] = [ei, ef, es, ef, ef, ef, ef, ei, ef, ef]
-    for b in bands:
-        for m in BAND_FLUX_METRICS:
-            names.append(f"{b}_{m}")
-            arrays.append(ei if m == "flux_ndata" else ef)
-    return _make_nested_series(offsets, arrays, names, index=index, name="object_state")
+    for _ in bands:
+        for _, dt in _BAND_FLUX_SPECS:
+            arrays.append(ei if dt == pd.Int64Dtype() else ef)
+    return _make_nested_series(offsets, arrays, _object_state_names(bands), index=index, name="object_state")
 
 
 def _extract_flat_alerts(lc_alerts: pd.DataFrame, band_to_idx: Mapping[str, int]) -> _FlatAlerts:
@@ -337,8 +333,7 @@ def _extract_flat_alerts(lc_alerts: pd.DataFrame, band_to_idx: Mapping[str, int]
         [lc_alerts[c].to_numpy(dtype=np.float64, na_value=np.nan) for c in _LC_BAND_FLOAT_COLS]
     )
     return _FlatAlerts(
-        obs=lc_alerts["obs_idx"].to_numpy(dtype=np.int64, na_value=0),
-        obs_na=lc_alerts["obs_idx"].isna().to_numpy(dtype=np.bool_),
+        obs=_extract_nonnull_obs_idx(lc_alerts["obs_idx"], table="lightcurve"),
         mjd=lc_alerts["mjd"].to_numpy(dtype=np.float64, na_value=np.nan),
         filt=filt,
         band_idx=band_idx,
@@ -355,20 +350,20 @@ def _extract_flat_alerts(lc_alerts: pd.DataFrame, band_to_idx: Mapping[str, int]
 
 
 def _extract_band_updates_flat(
-    frame: NestedFrame,
+    bu_series: NestedSeries,
     bu_offsets: NDArray[np.int64],
     band_to_idx: Mapping[str, int],
 ) -> _FlatBandUpdates | None:
     """Flatten required ``band_updates`` subcolumns into contiguous NumPy arrays, or ``None`` if empty."""
     if int(bu_offsets[-1]) == 0:
         return None
-    bu_flat = frame["band_updates"].nest.to_flat(columns=list(_REQUIRED_BU_COLS))
+    bu_flat = _flatten_nonnull_nested(bu_series, _REQUIRED_BU_COLS)
     _, band_idx = _map_filters_to_band_idx(bu_flat["filter"], band_to_idx, table="band_updates")
     bfloats = np.column_stack(
         [bu_flat[m].to_numpy(dtype=np.float64, na_value=np.nan) for m in BAND_FLUX_FLOAT_METRICS]
     )
     return _FlatBandUpdates(
-        obs=bu_flat["obs_idx"].to_numpy(dtype=np.int64, na_value=0),
+        obs=_extract_nonnull_obs_idx(bu_flat["obs_idx"], table="band_updates"),
         band_idx=band_idx,
         bfloats=bfloats,
         bndata=bu_flat["flux_ndata"].to_numpy(dtype=np.int64, na_value=0),
@@ -454,22 +449,10 @@ def _pack_object_state_series(
     index: pd.Index,
 ) -> NestedSeries:
     """Pack replayed alert arrays into a single PyArrow-backed ``object_state`` ``NestedSeries``."""
-    names: list[str] = [
-        "obs_idx",
-        "mjd",
-        "filter",
-        "ra",
-        "dec",
-        "ra_err",
-        "dec_err",
-        "n_detections",
-        "first_mjd",
-        "last_mjd",
-    ]
     arrays: list[pa.Array] = [
-        pa.array(alerts.obs, type=pa.int64(), mask=alerts.obs_na if bool(alerts.obs_na.any()) else None),
+        pa.array(alerts.obs, type=pa.int64()),
         pa.array(alerts.mjd, type=pa.float64(), from_pandas=True),
-        pa.array(alerts.filt.tolist(), type=pa.string()),
+        pa.array(alerts.filt, type=pa.string()),
         pa.array(alerts.ra, type=pa.float64(), from_pandas=True),
         pa.array(alerts.dec, type=pa.float64(), from_pandas=True),
         pa.array(alerts.ra_err, type=pa.float64(), from_pandas=True),
@@ -478,11 +461,10 @@ def _pack_object_state_series(
         pa.array(out_first_mjd, type=pa.float64(), from_pandas=True),
         pa.array(alerts.mjd, type=pa.float64(), from_pandas=True),
     ]
-    for b_i, band in enumerate(bands):
+    for b_i in range(len(bands)):
         f_i = 0
-        for m in BAND_FLUX_METRICS:
-            names.append(f"{band}_{m}")
-            if m == "flux_ndata":
+        for _, dt in _BAND_FLUX_SPECS:
+            if dt == pd.Int64Dtype():
                 n_col = np.ascontiguousarray(out_band_ndata[:, b_i])
                 na_col = np.ascontiguousarray(out_band_ndata_na[:, b_i])
                 arrays.append(pa.array(n_col, type=pa.int64(), mask=na_col if bool(na_col.any()) else None))
@@ -490,7 +472,9 @@ def _pack_object_state_series(
                 f_col = np.ascontiguousarray(out_band_floats[:, b_i, f_i])
                 arrays.append(pa.array(f_col, type=pa.float64(), from_pandas=True))
                 f_i += 1
-    return _make_nested_series(out_offsets, arrays, names, index=index, name="object_state")
+    return _make_nested_series(
+        out_offsets, arrays, _object_state_names(bands), index=index, name="object_state"
+    )
 
 
 def expand_object_state(
@@ -531,7 +515,7 @@ def expand_object_state(
     ValueError
         If required ``lightcurve`` or ``band_updates`` columns/subcolumns are missing,
         if ``bands`` cannot be inferred or is invalid, or if an alert or ``band_updates``
-        row references a filter outside ``bands``.
+        row has a missing ``obs_idx`` or references a filter outside ``bands``.
 
     Notes
     -----
@@ -544,26 +528,23 @@ def expand_object_state(
     resolved_bands = _validate_expand_inputs(frame, bands)
     out = frame.copy(deep=False)
     n_obj = len(frame)
-    if n_obj == 0:
-        out["object_state"] = _build_empty_object_state_series(
-            np.zeros(1, dtype=np.int64), resolved_bands, out.index
-        )
-        return out
 
-    lc_lens = pd.Series(frame["lightcurve"].array.list_lengths).fillna(0).to_numpy(dtype=np.int64)
-    bu_lens = pd.Series(frame["band_updates"].array.list_lengths).fillna(0).to_numpy(dtype=np.int64)
+    lc_lens = np.asarray(frame["lightcurve"].array.list_lengths, dtype=np.int64)
+    bu_lens = np.asarray(frame["band_updates"].array.list_lengths, dtype=np.int64)
     lc_offsets = np.zeros(n_obj + 1, dtype=np.int64)
     np.cumsum(lc_lens, out=lc_offsets[1:])
     bu_offsets = np.zeros(n_obj + 1, dtype=np.int64)
     np.cumsum(bu_lens, out=bu_offsets[1:])
 
+    band_to_idx = {b: i for i, b in enumerate(resolved_bands)}
+    bu = _extract_band_updates_flat(frame["band_updates"], bu_offsets, band_to_idx)
     if int(lc_offsets[-1]) == 0:
         out["object_state"] = _build_empty_object_state_series(
             np.zeros(n_obj + 1, dtype=np.int64), resolved_bands, out.index
         )
         return out
 
-    lc_flat = frame["lightcurve"].nest.to_flat(columns=list(_REQUIRED_LC_COLS))
+    lc_flat = _flatten_nonnull_nested(frame["lightcurve"], _REQUIRED_LC_COLS)
     det_mask = lc_flat["detected"].fillna(False).to_numpy(dtype=np.bool_)
     det_cumsum = np.zeros(det_mask.size + 1, dtype=np.int64)
     np.cumsum(det_mask, out=det_cumsum[1:])
@@ -572,9 +553,7 @@ def expand_object_state(
         out["object_state"] = _build_empty_object_state_series(out_offsets, resolved_bands, out.index)
         return out
 
-    band_to_idx = {b: i for i, b in enumerate(resolved_bands)}
     alerts = _extract_flat_alerts(lc_flat.loc[det_mask], band_to_idx)
-    bu = _extract_band_updates_flat(frame, bu_offsets, band_to_idx)
     alerts, out_first_mjd, out_band_floats, out_band_ndata, out_band_ndata_na = _replay_alert_states(
         alerts, out_offsets, bu, bu_offsets, len(resolved_bands)
     )

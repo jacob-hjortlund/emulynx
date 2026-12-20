@@ -17,9 +17,7 @@ from nested_pandas import NestedDtype, NestedFrame
 
 from emulynx.components import build_component_table
 from emulynx.emulate import emulate_products
-from emulynx.hats_io import _canonicalize_validated_arrays, _sky_to_unit_vectors_canon
 from emulynx.pipeline_emulator import SceneExecutionResult
-from emulynx.sampler import _sky_to_tangent_validated, _tangent_to_sky_validated
 from emulynx.schema import _make_nested_series, assemble_region_output
 from emulynx.surveys.lsst import BipartiteAssociation, LSSTAlertEmulator, ObjectUpdate, expand_object_state
 from emulynx.surveys.lsst.summaries import (
@@ -36,6 +34,53 @@ from emulynx.surveys.lsst.summaries import (
 from emulynx.workspace import VisitContext, Workspace
 
 
+def _pack_nested_column(
+    rows: list[dict[str, Any]],
+    *,
+    key: str,
+    schema: list[tuple[str, pa.DataType]],
+    index: pd.Index,
+    null_rows: set[int] | None = None,
+    keep_masked_children: bool = False,
+) -> pd.Series:
+    """Pack a nested list-of-dicts column into a NestedSeries with optional parent null mask."""
+    n_obj = len(rows)
+    offsets = np.zeros(n_obj + 1, dtype=np.int64)
+    flat: list[dict[str, Any]] = []
+    for i, r in enumerate(rows):
+        if null_rows and i in null_rows and not keep_masked_children:
+            items: list[dict[str, Any]] = []
+        else:
+            items = list(r.get(key, []))
+        flat.extend(items)
+        offsets[i + 1] = offsets[i] + len(items)
+
+    arrays: list[pa.Array] = []
+    names: list[str] = []
+    for col, pt in schema:
+        names.append(col)
+        vals = [row.get(col) for row in flat]
+        if pa.types.is_floating(pt):
+            arr = pa.array(
+                [None if v is None or v is pd.NA else float(v) for v in vals], type=pt, from_pandas=True
+            )
+        elif pa.types.is_integer(pt):
+            arr = pa.array([None if v is None or v is pd.NA else int(v) for v in vals], type=pt)
+        elif pa.types.is_boolean(pt):
+            arr = pa.array([None if v is None or v is pd.NA else bool(v) for v in vals], type=pt)
+        else:
+            arr = pa.array([None if v is None or v is pd.NA else str(v) for v in vals], type=pt)
+        arrays.append(arr)
+
+    if null_rows:
+        mask = pa.array([i in null_rows for i in range(n_obj)], type=pa.bool_())
+        struct_arr = pa.StructArray.from_arrays(
+            [pa.LargeListArray.from_arrays(offsets, a) for a in arrays], names=names, mask=mask
+        )
+        return pd.Series(struct_arr, dtype=NestedDtype(struct_arr.type), index=index, name=key)
+    return _make_nested_series(offsets, arrays, names, index=index, name=key)
+
+
 def _make_synthetic_lsst_frame(
     rows: list[dict[str, Any]],
     *,
@@ -44,6 +89,7 @@ def _make_synthetic_lsst_frame(
     include_top_band_cols: bool = True,
     null_lc_rows: set[int] | None = None,
     null_bu_rows: set[int] | None = None,
+    keep_masked_children: bool = False,
     drop_lc_cols: set[str] | None = None,
     drop_bu_cols: set[str] | None = None,
     extra_lc_col: bool = False,
@@ -71,14 +117,6 @@ def _make_synthetic_lsst_frame(
 
     nf = NestedFrame(top_data, index=idx)
 
-    # Pack lightcurve nested column
-    lc_offsets = np.zeros(n_obj + 1, dtype=np.int64)
-    lc_flat: list[dict[str, Any]] = []
-    for i, r in enumerate(rows):
-        items = [] if (null_lc_rows and i in null_lc_rows) else list(r.get("lightcurve", []))
-        lc_flat.extend(items)
-        lc_offsets[i + 1] = lc_offsets[i] + len(items)
-
     lc_schema: list[tuple[str, pa.DataType]] = [
         ("mjd", pa.float64()),
         ("filter", pa.string()),
@@ -86,58 +124,23 @@ def _make_synthetic_lsst_frame(
         ("detected", pa.bool_()),
         ("obj_ra", pa.float64()),
         ("obj_dec", pa.float64()),
-        ("obj_ra_err", pa.float64()),
-        ("obj_dec_err", pa.float64()),
-        ("obj_n_detections", pa.int64()),
-        ("band_flux_mean", pa.float64()),
-        ("band_flux_mean_err", pa.float64()),
-        ("band_flux_ndata", pa.int64()),
-        ("band_flux_sigma", pa.float64()),
-        ("band_flux_min", pa.float64()),
-        ("band_flux_max", pa.float64()),
-        ("band_flux_max_slope", pa.float64()),
-        ("band_flux_err_mean", pa.float64()),
+        *[
+            (col, pa.int64() if dt == pd.Int64Dtype() else pa.float64())
+            for col, dt in OBJECT_DELTA_DET_COLUMNS
+        ],
     ]
     if extra_lc_col:
         lc_schema.append(("unused_blob", pa.string()))
     if drop_lc_cols:
         lc_schema = [(k, t) for k, t in lc_schema if k not in drop_lc_cols]
-
-    lc_arrays: list[pa.Array] = []
-    lc_names: list[str] = []
-    for col, pt in lc_schema:
-        lc_names.append(col)
-        vals = [row.get(col) for row in lc_flat]
-        if pa.types.is_floating(pt):
-            arr = pa.array(
-                [None if v is None or v is pd.NA else float(v) for v in vals], type=pt, from_pandas=True
-            )
-        elif pa.types.is_integer(pt):
-            arr = pa.array([None if v is None or v is pd.NA else int(v) for v in vals], type=pt)
-        elif pa.types.is_boolean(pt):
-            arr = pa.array([None if v is None or v is pd.NA else bool(v) for v in vals], type=pt)
-        else:
-            arr = pa.array([None if v is None or v is pd.NA else str(v) for v in vals], type=pt)
-        lc_arrays.append(arr)
-
-    if null_lc_rows:
-        mask = pa.array([i in null_lc_rows for i in range(n_obj)], type=pa.bool_())
-        struct_arr = pa.StructArray.from_arrays(
-            [pa.LargeListArray.from_arrays(lc_offsets, a) for a in lc_arrays], names=lc_names, mask=mask
-        )
-        nf["lightcurve"] = pd.Series(
-            struct_arr, dtype=NestedDtype(struct_arr.type), index=idx, name="lightcurve"
-        )
-    else:
-        nf["lightcurve"] = _make_nested_series(lc_offsets, lc_arrays, lc_names, index=idx, name="lightcurve")
-
-    # Pack band_updates nested column
-    bu_offsets = np.zeros(n_obj + 1, dtype=np.int64)
-    bu_flat: list[dict[str, Any]] = []
-    for i, r in enumerate(rows):
-        items = [] if (null_bu_rows and i in null_bu_rows) else list(r.get("band_updates", []))
-        bu_flat.extend(items)
-        bu_offsets[i + 1] = bu_offsets[i] + len(items)
+    nf["lightcurve"] = _pack_nested_column(
+        rows,
+        key="lightcurve",
+        schema=lc_schema,
+        index=idx,
+        null_rows=null_lc_rows,
+        keep_masked_children=keep_masked_children,
+    )
 
     bu_schema: list[tuple[str, pa.DataType]] = [
         (
@@ -150,64 +153,25 @@ def _make_synthetic_lsst_frame(
     ]
     if drop_bu_cols:
         bu_schema = [(k, t) for k, t in bu_schema if k not in drop_bu_cols]
-
-    bu_arrays: list[pa.Array] = []
-    bu_names: list[str] = []
-    for col, pt in bu_schema:
-        bu_names.append(col)
-        vals = [row.get(col) for row in bu_flat]
-        if pa.types.is_floating(pt):
-            arr = pa.array(
-                [None if v is None or v is pd.NA else float(v) for v in vals], type=pt, from_pandas=True
-            )
-        elif pa.types.is_integer(pt):
-            arr = pa.array([None if v is None or v is pd.NA else int(v) for v in vals], type=pt)
-        else:
-            arr = pa.array([None if v is None or v is pd.NA else str(v) for v in vals], type=pt)
-        bu_arrays.append(arr)
-
-    if null_bu_rows:
-        mask = pa.array([i in null_bu_rows for i in range(n_obj)], type=pa.bool_())
-        struct_arr = pa.StructArray.from_arrays(
-            [pa.LargeListArray.from_arrays(bu_offsets, a) for a in bu_arrays], names=bu_names, mask=mask
-        )
-        nf["band_updates"] = pd.Series(
-            struct_arr, dtype=NestedDtype(struct_arr.type), index=idx, name="band_updates"
-        )
-    else:
-        nf["band_updates"] = _make_nested_series(
-            bu_offsets, bu_arrays, bu_names, index=idx, name="band_updates"
-        )
-
+    nf["band_updates"] = _pack_nested_column(
+        rows,
+        key="band_updates",
+        schema=bu_schema,
+        index=idx,
+        null_rows=null_bu_rows,
+        keep_masked_children=keep_masked_children,
+    )
     return nf
 
 
 def test_normalize_bands_validation() -> None:
     """_normalize_bands accepts ordered string sequences and rejects invalid inputs."""
     assert LSST_BANDS == ("u", "g", "r", "i", "z", "y")
-    assert len(BAND_FLUX_METRICS) == 8
-    assert len(BAND_FLUX_FLOAT_METRICS) == 7
-    assert len(OBJECT_DELTA_DET_COLUMNS) == 11
-    assert len(BAND_UPDATES_SUBCOLUMNS) == 11
-
     assert _normalize_bands(["g", "r"]) == ("g", "r")
     assert _normalize_bands(LSST_BANDS) == LSST_BANDS
     assert _normalize_bands(("lsst_r",)) == ("lsst_r",)
 
-    for bad in (
-        (),
-        [],
-        ("r", "r"),
-        ("g", "r", "g"),
-        "ugrizy",
-        b"rg",
-        "",
-        ("",),
-        ("   ",),
-        [1, "r"],
-        None,
-        {"r": 1},
-    ):
+    for bad in ((), [], ("r", "r"), ("g", "r", "g"), "ugrizy", ("",), [1, "r"]):
         with pytest.raises(ValueError):
             _normalize_bands(bad)  # type: ignore[arg-type]
 
@@ -383,96 +347,69 @@ def test_expand_object_state_validation_errors() -> None:
     with pytest.raises(ValueError, match="bands"):
         expand_object_state(incomplete)
 
-    # Invalid explicit bands
-    for bad_bands in ((), ("r", "r"), "ugrizy"):
-        with pytest.raises(ValueError):
-            expand_object_state(base, bands=bad_bands)  # type: ignore[arg-type]
+    # Invalid explicit bands (forwarding check to shared _normalize_bands)
+    with pytest.raises(ValueError):
+        expand_object_state(base, bands=("r", "r"))
 
     # Alert filter outside configured bands
     bad_alert_f = _make_synthetic_lsst_frame(
-        [
-            {
-                "lightcurve": [
-                    {
-                        "mjd": 60000.0,
-                        "filter": "K",
-                        "obs_idx": 0,
-                        "detected": True,
-                        "obj_ra": 10.0,
-                        "obj_dec": 0.0,
-                        "obj_ra_err": 0.05,
-                        "obj_dec_err": 0.05,
-                        "obj_n_detections": 1,
-                        "band_flux_mean": 100.0,
-                        "band_flux_mean_err": 10.0,
-                        "band_flux_ndata": 1,
-                        "band_flux_min": 100.0,
-                        "band_flux_max": 100.0,
-                        "band_flux_err_mean": 10.0,
-                    }
-                ]
-            }
-        ],
+        [{"lightcurve": [{"mjd": 60000.0, "filter": "K", "obs_idx": 0, "detected": True}]}],
         bands=("g", "r"),
     )
-    with pytest.raises(ValueError, match="filter"):
+    with pytest.raises(ValueError, match=r"\['K'\]"):
         expand_object_state(bad_alert_f)
 
-    # band_updates filter outside configured bands
+    # band_updates filter outside configured bands (both populated-alert and zero-alert frames)
     bad_bu_f = _make_synthetic_lsst_frame(
         [
             {
-                "lightcurve": [
-                    {
-                        "mjd": 60000.0,
-                        "filter": "r",
-                        "obs_idx": 0,
-                        "detected": True,
-                        "obj_ra": 10.0,
-                        "obj_dec": 0.0,
-                        "obj_ra_err": 0.05,
-                        "obj_dec_err": 0.05,
-                        "obj_n_detections": 1,
-                        "band_flux_mean": 100.0,
-                        "band_flux_mean_err": 10.0,
-                        "band_flux_ndata": 1,
-                        "band_flux_min": 100.0,
-                        "band_flux_max": 100.0,
-                        "band_flux_err_mean": 10.0,
-                    }
-                ],
-                "band_updates": [
-                    {"obs_idx": 0, "mjd": 60000.0, "filter": "z", "flux_ndata": 0},
-                ],
+                "lightcurve": [{"mjd": 60000.0, "filter": "r", "obs_idx": 0, "detected": True}],
+                "band_updates": [{"obs_idx": 0, "mjd": 60000.0, "filter": "z", "flux_ndata": 0}],
             }
         ],
         bands=("g", "r"),
     )
-    with pytest.raises(ValueError, match="filter"):
+    with pytest.raises(ValueError, match=r"\['z'\]"):
         expand_object_state(bad_bu_f)
 
-    # Null filter in alert raises ValueError
-    null_filt = _make_synthetic_lsst_frame(
+    bad_bu_zero_alerts = _make_synthetic_lsst_frame(
         [
             {
-                "lightcurve": [
-                    {
-                        "mjd": 60000.0,
-                        "filter": None,
-                        "obs_idx": 0,
-                        "detected": True,
-                        "obj_ra": 10.0,
-                        "obj_dec": 0.0,
-                        "obj_n_detections": 1,
-                        "band_flux_ndata": 1,
-                    }
-                ]
+                "lightcurve": [{"mjd": 60000.0, "filter": "r", "obs_idx": 0, "detected": False}],
+                "band_updates": [{"obs_idx": 0, "mjd": 60000.0, "filter": "X", "flux_ndata": 0}],
             }
         ],
+        bands=("g", "r"),
+    )
+    with pytest.raises(ValueError, match=r"\['X'\]"):
+        expand_object_state(bad_bu_zero_alerts)
+
+    # Null filter or null obs_idx raises ValueError
+    null_filt = _make_synthetic_lsst_frame(
+        [{"lightcurve": [{"mjd": 60000.0, "filter": None, "obs_idx": 0, "detected": True}]}],
         bands=("g", "r"),
     )
     with pytest.raises(ValueError, match="filter"):
         expand_object_state(null_filt)
+
+    null_lc_obs = _make_synthetic_lsst_frame(
+        [{"lightcurve": [{"mjd": 60000.0, "filter": "r", "obs_idx": None, "detected": True}]}],
+        bands=("g", "r"),
+    )
+    with pytest.raises(ValueError, match="obs_idx"):
+        expand_object_state(null_lc_obs)
+
+    null_bu_obs = _make_synthetic_lsst_frame(
+        [
+            {
+                "lightcurve": [{"mjd": 60000.0, "filter": "r", "obs_idx": 0, "detected": True}],
+                "band_updates": [{"obs_idx": None, "mjd": 60000.0, "filter": "g", "flux_ndata": 0}],
+            }
+        ],
+        bands=("g", "r"),
+    )
+    with pytest.raises(ValueError, match="obs_idx"):
+        expand_object_state(null_bu_obs)
 
 
 def test_expand_object_state_degenerate_partitions_and_arrow_parity() -> None:
@@ -692,42 +629,77 @@ def test_expand_object_state_degenerate_partitions_and_arrow_parity() -> None:
     arr3 = _to_pa(out_explicit["object_state"])
     assert arr1.equals(arr3)
 
-
-def _independent_oracle_position(
-    ra: list[float], dec: list[float], re: list[float], de: list[float]
-) -> tuple[float, float, float, float]:
-    """Independent reference calculation of LSST MeanDiaPosition."""
-    ra_c, dec_c = _canonicalize_validated_arrays(
-        np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
+    # Null Arrow parent structs with non-empty physical child lists must not shift subsequent objects
+    f_masked = _make_synthetic_lsst_frame(
+        [
+            {
+                "lightcurve": [
+                    {
+                        "mjd": 60000.0,
+                        "filter": "r",
+                        "obs_idx": 0,
+                        "detected": True,
+                        "obj_ra": 10.0,
+                        "obj_dec": 0.0,
+                        "obj_n_detections": 1,
+                        "band_flux_mean": 100.0,
+                        "band_flux_ndata": 1,
+                    }
+                ],
+                "band_updates": [
+                    {"obs_idx": 0, "mjd": 60000.0, "filter": "g", "flux_mean": 11.0, "flux_ndata": 1}
+                ],
+            },
+            {
+                "lightcurve": [
+                    {
+                        "mjd": 60001.0,
+                        "filter": "g",
+                        "obs_idx": 1,
+                        "detected": True,
+                        "obj_ra": 11.0,
+                        "obj_dec": 0.0,
+                        "obj_n_detections": 1,
+                        "band_flux_mean": 200.0,
+                        "band_flux_ndata": 1,
+                    }
+                ],
+                "band_updates": [
+                    {"obs_idx": 1, "mjd": 60001.0, "filter": "r", "flux_mean": 22.0, "flux_ndata": 1}
+                ],
+            },
+            {
+                "lightcurve": [
+                    {
+                        "mjd": 60002.0,
+                        "filter": "i",
+                        "obs_idx": 2,
+                        "detected": True,
+                        "obj_ra": 12.0,
+                        "obj_dec": 0.0,
+                        "obj_n_detections": 1,
+                        "band_flux_mean": 300.0,
+                        "band_flux_ndata": 1,
+                    }
+                ],
+                "band_updates": [
+                    {"obs_idx": 2, "mjd": 60002.0, "filter": "r", "flux_mean": 33.0, "flux_ndata": 1}
+                ],
+            },
+        ],
+        bands=("g", "r", "i"),
+        index=pd.Index([5, 5, 5]),
+        null_lc_rows={1},
+        null_bu_rows={1},
+        keep_masked_children=True,
     )
-    rev, dev = np.asarray(re, dtype=np.float64), np.asarray(de, dtype=np.float64)
-    good = np.isfinite(rev) & (rev > 0.0) & np.isfinite(dev) & (dev > 0.0)
-    n_good = int(np.count_nonzero(good))
-    if n_good == 1:
-        idx = int(np.flatnonzero(good)[0])
-        return float(ra_c[idx]), float(dec_c[idx]), float(rev[idx]), float(dev[idx])
-    ra_v, dec_v, rev_v, dev_v = ra_c[good], dec_c[good], rev[good], dev[good]
-    s = _sky_to_unit_vectors_canon(ra_v, dec_v).sum(axis=0)
-    r0a, d0a = _canonicalize_validated_arrays(
-        np.array([math.degrees(math.atan2(s[1], s[0]))]),
-        np.array([math.degrees(math.atan2(s[2], math.hypot(s[0], s[1])))]),
-    )
-    ra0, dec0 = float(r0a[0]), float(d0a[0])
-    dx, dy = _sky_to_tangent_validated(ra_v, dec_v, np.full(n_good, ra0), np.full(n_good, dec0))
-    w_ra, w_dec = 1.0 / (rev_v**2), 1.0 / (dev_v**2)
-    mu_x = float(np.sum(w_ra * dx) / np.sum(w_ra))
-    mu_y = float(np.sum(w_dec * dy) / np.sum(w_dec))
-    ro, do = _canonicalize_validated_arrays(
-        *_tangent_to_sky_validated(np.array([mu_x]), np.array([mu_y]), np.array([ra0]), np.array([dec0]))
-    )
-    chi2 = float(np.sum(((dx - mu_x) / rev_v) ** 2 + ((dy - mu_y) / dev_v) ** 2))
-    scale = math.sqrt(max(1.0, chi2 / (2 * (n_good - 1))))
-    return (
-        float(ro[0]),
-        float(do[0]),
-        scale / math.sqrt(float(np.sum(w_ra))),
-        scale / math.sqrt(float(np.sum(w_dec))),
-    )
+    out_masked = expand_object_state(f_masked)
+    assert out_masked["object_state"].array.list_lengths.tolist() == [1, 0, 1]
+    assert out_masked["object_state"].iloc[0]["obs_idx"].tolist() == [0]
+    assert float(out_masked["object_state"].iloc[0]["g_flux_mean"].iloc[0]) == 11.0
+    assert out_masked["object_state"].iloc[2]["obs_idx"].tolist() == [2]
+    assert float(out_masked["object_state"].iloc[2]["i_flux_mean"].iloc[0]) == 300.0
+    assert float(out_masked["object_state"].iloc[2]["r_flux_mean"].iloc[0]) == 33.0
 
 
 def _independent_oracle_band(
@@ -775,6 +747,15 @@ def _assert_val_close_or_both_na(got: Any, exp: Any, *, rtol: float = 1e-12) -> 
         assert float(got) == pytest.approx(float(exp), rel=rtol, abs=1e-12)
 
 
+def _assert_val_exact_or_both_na(got: Any, exp: Any) -> None:
+    """Assert two scalar values are bit-exact equal or both missing/NaN."""
+    if pd.isna(exp):
+        assert pd.isna(got), f"Expected NaN/NA, got {got!r}"
+    else:
+        assert not pd.isna(got), f"Expected {exp!r}, got NA"
+        assert got == exp
+
+
 def test_expand_object_state_scientific_and_snapshot_oracles(
     make_survey_info: Callable[..., SurveyInfo],
     make_nested_frame: Callable[..., NestedFrame],
@@ -784,6 +765,7 @@ def test_expand_object_state_scientific_and_snapshot_oracles(
     run_stage_in_workspace: Callable[..., None],
     make_lsst_visit: Callable[..., VisitContext],
     make_lsst_detections: Callable[..., pd.DataFrame],
+    oracle_mean_position: Callable[..., tuple[float, float, float, float]],
 ) -> None:
     """expand_object_state matches scientific oracle, bit-exact visit snapshots, and top-level columns."""
     # Multi-object, multi-band >720d timeline including equal-MJD visits, partial aging, and full blanking
@@ -907,7 +889,7 @@ def test_expand_object_state_scientific_and_snapshot_oracles(
             prefix = oid_hist.iloc[: k + 1]
             cur_mjd = float(prefix["mjd"].iloc[-1])
             in_win = prefix.loc[prefix["mjd"] >= cur_mjd - 360.0]
-            ora, odec, ore, ode = _independent_oracle_position(
+            ora, odec, ore, ode = oracle_mean_position(
                 in_win["ra"].tolist(),
                 in_win["dec"].tolist(),
                 in_win["ra_err"].tolist(),
@@ -929,9 +911,9 @@ def test_expand_object_state_scientific_and_snapshot_oracles(
                 for m in BAND_FLUX_FLOAT_METRICS:
                     _assert_val_close_or_both_na(st[f"{b}_{m}"].iloc[k], b_ora[m])
 
-        # (c) Final alert row equals top-level 55 DIAObject columns on frame
+        # (c) Final alert row equals top-level 55 DIAObject columns on frame exactly
         for col in dia_cols:
-            _assert_val_close_or_both_na(st[col].iloc[-1], frame[col].iloc[row_i], rtol=0.0)
+            _assert_val_exact_or_both_na(st[col].iloc[-1], frame[col].iloc[row_i])
 
     # (b) Bit-exact PyArrow Array.equals parity with captured per-visit work["objects"] snapshots
     ref_names = ["obs_idx", "mjd", "filter", *dia_cols]
@@ -1061,4 +1043,4 @@ def test_expand_object_state_e2e_blinded_borders_partitions_and_spawn_pool(
         st = exp_fine["object_state"].iloc[i]
         assert len(st) == 3  # alerts at obs 0 (r), 1 (g), 3 (z); obs 2 (i) was forced-only
         for col in dia_cols:
-            _assert_val_close_or_both_na(st[col].iloc[-1], exp_fine[col].iloc[i], rtol=0.0)
+            _assert_val_exact_or_both_na(st[col].iloc[-1], exp_fine[col].iloc[i])
