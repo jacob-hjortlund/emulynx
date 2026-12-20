@@ -7,6 +7,7 @@ from .association import BipartiteAssociation, NearestNeighbourAssociation
 from .forced import ForcedSelection
 from .object_update import ObjectUpdate
 from .preset import LSSTAlertEmulator
+from .summaries import expand_object_state
 from .vetting import ReliabilityStep
 
 __all__ = [
@@ -16,6 +17,7 @@ __all__ = [
     "NearestNeighbourAssociation",
     "ObjectUpdate",
     "ReliabilityStep",
+    "expand_object_state",
 ]
 
 register_default_emulator("lsst", LSSTAlertEmulator, overwrite=True)
