@@ -5,15 +5,22 @@ from __future__ import annotations
 import math
 import multiprocessing
 import multiprocessing.pool
+import subprocess
+import sys
+import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import hats
 import joblib
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from hats.io.validation import is_valid_catalog
 from lightcurvelynx.survey_info import SurveyInfo
 from lightcurvelynx.utils.parallelization_utils import JoblibExecutor
 from nested_pandas import NestedFrame
@@ -22,8 +29,8 @@ from numpy.typing import NDArray
 import emulynx.emulate as emulate_mod
 from emulynx.components import DEFAULT_CLASS_LABEL, ClassRound, SimulationRounds
 from emulynx.emulate import emulate_products, get_default_emulator, register_default_emulator
-from emulynx.exceptions import RegionBorderError
-from emulynx.hats_io import partition_sky
+from emulynx.exceptions import CompatibilityError, RegionBorderError
+from emulynx.hats_io import HATS_SPATIAL_INDEX_COLUMN, partition_sky
 from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.scenes import FriendsOfFriendsScenes
 from emulynx.schema import (
@@ -49,6 +56,7 @@ from emulynx.stages import (
     StaticLightStage,
     TemplatesStage,
 )
+from emulynx.surveys.lsst import LSSTAlertEmulator, expand_object_state
 from emulynx.workspace import (
     ColumnSpec,
     DetectionRowRef,
@@ -1173,3 +1181,597 @@ def test_emulate_products_scene_order_invariance(
         "lsst"
     ]
     assert_emulated_catalogs_equal(out_fwd, out_rev)
+
+
+# ---------------------------------------------------------------------------
+# PR 8a: Out-of-core Parquet & HATS output, stage_dir, validation & drain
+# ---------------------------------------------------------------------------
+
+_CAT_TIER_DTYPE = pd.CategoricalDtype(categories=["bright", "faint"])
+
+
+class _StampAndCategoryStage(Stage):
+    """Add a nullable ``pa.list_(pa.float32())`` detection stamp and categorical object column."""
+
+    scope = "visit"
+    reads = ("detections", "objects")
+    writes = ("detections", "objects")
+    columns = (
+        ColumnSpec("stamp", "detection", pa.list_(pa.float32())),
+        ColumnSpec("obj_tier", "object", _CAT_TIER_DTYPE),
+    )
+
+    def run(self, work: Workspace) -> None:
+        det = work["detections"]
+        if det is not None and len(det) > 0:
+            det_out = det.copy()
+            stamp_type = pa.list_(pa.float32())
+            stamps = pa.array([[float(f), 1.0, 2.0] for f in det_out["flux"]], type=stamp_type)
+            det_out["stamp"] = pd.Series(stamps, dtype=pd.ArrowDtype(stamp_type), index=det_out.index)
+            work["detections"] = det_out
+
+        objs = work["objects"]
+        if objs is not None and len(objs) > 0:
+            obj_out = objs.copy()
+            # Keep Region A (dec >= 0) all-null and Region B (dec < 0) populated to verify schema parity.
+            tiers: list[Any] = [pd.NA if float(dec) >= 0.0 else "bright" for dec in obj_out["dec"]]
+            obj_out["obj_tier"] = pd.Series(tiers, dtype=_CAT_TIER_DTYPE, index=obj_out.index)
+            work["objects"] = obj_out
+
+
+class _AuxWritingDetectStage(_PosKeyedBlendDetect):
+    """Detector requiring ``output_path`` and writing auxiliary files into ``stage_dir``."""
+
+    def check_compatibility(
+        self,
+        survey_info: SurveyInfo,
+        *,
+        stamp_size: int | None = None,
+        output_path: Path | None = None,
+        group_cols: Any = None,
+        class_labels: Any = None,
+    ) -> None:
+        super().check_compatibility(
+            survey_info,
+            stamp_size=stamp_size,
+            output_path=output_path,
+            group_cols=group_cols,
+            class_labels=class_labels,
+        )
+        if output_path is None:
+            raise CompatibilityError("_AuxWritingDetectStage requires output_path to be specified.")
+
+    def finalize_region(
+        self,
+        payloads: Sequence[ResolvedPayload],
+        *,
+        stage_dir: Path | None,
+        region: tuple[int, int],
+    ) -> None:
+        if payloads:
+            assert stage_dir is not None and stage_dir.is_dir()
+            (stage_dir / f"aux_{region[0]}_{region[1]}.txt").write_text(
+                "\n".join(f"{p.object_id}:{p.payload}" for p in payloads),
+                encoding="utf-8",
+            )
+
+
+class _FailOrSlowRegionDetect(_PosKeyedBlendDetect):
+    """Fail fast in one region while sleeping in sibling regions to test future draining."""
+
+    def __init__(self, *, fail_region: tuple[int, int], write_marker: bool = True) -> None:
+        super().__init__(dec_shift_arcsec=0.0)
+        self.fail_region = fail_region
+        self.write_marker = write_marker
+
+    def finalize_region(
+        self,
+        payloads: Sequence[ResolvedPayload],
+        *,
+        stage_dir: Path | None,
+        region: tuple[int, int],
+    ) -> None:
+        _ = payloads
+        if region == self.fail_region:
+            time.sleep(0.05)
+            raise RuntimeError(f"Simulated region failure in {region}")
+        time.sleep(0.30)
+        if self.write_marker and stage_dir is not None:
+            assert stage_dir.is_dir(), "stage_dir was removed while sibling worker was still running!"
+            (stage_dir / f"finished_{region[0]}_{region[1]}.txt").write_text("ok", encoding="utf-8")
+
+
+class _CancellableFuture:
+    """Future double recording cancel/result calls to verify failure draining."""
+
+    def __init__(self, *, value: Any = None, exc: BaseException | None = None) -> None:
+        self._value = value
+        self._exc = exc
+        self.cancelled: bool = False
+        self.awaited: bool = False
+
+    def cancel(self) -> bool:
+        self.cancelled = True
+        return True
+
+    def result(self) -> Any:
+        self.awaited = True
+        if self._exc is not None:
+            raise self._exc
+        return self._value
+
+
+class _CancellableFutureExecutor:
+    """Executor returning ``_CancellableFuture`` objects where task 0 fails."""
+
+    def __init__(self) -> None:
+        self.futures: list[_CancellableFuture] = []
+
+    def map(self, fn: Callable[[Any], Any], iterable: Iterable[Any], *, pure: bool = True) -> list[Any]:
+        _ = fn, pure
+        tasks = list(iterable)
+        self.futures = [
+            _CancellableFuture(exc=RuntimeError("boom0")) if i == 0 else _CancellableFuture(value=None)
+            for i in range(len(tasks))
+        ]
+        return list(self.futures)
+
+
+def test_emulate_products_parquet_and_hats_output_lsst_roundtrip(
+    tmp_path: Path,
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    spawn_pool: ProcessPoolExecutor,
+    assert_parquet_matches_frame: Callable[..., None],
+    assert_catalog_blinded: Callable[[NestedFrame], None],
+) -> None:
+    """LSSTAlertEmulator + custom stamp/category stage round-trips identically via Parquet & HATS/LSDB."""
+    times = [60000.0, 60005.0, 60010.0, 60400.0]
+    filters = ["r", "g", "r", "g"]
+    survey = make_survey_info("lsst", times=times, filters=filters, seeing=0.8, noise_err=10.0)
+
+    # Region A (near order-0 cap edge at ra=180, dec~41.81 -> spawns empty margin regions):
+    # only early visits (span 10d < 360d -> empty band_updates!) + 1 forced-only visit (null stamp).
+    dec_edge = math.degrees(math.asin(2.0 / 3.0))
+    # Region B (ra=180..185, dec<0): early + late visits (>360d -> populated band_updates!) + forced-only.
+    rows = [
+        comp_row(
+            0,
+            180.0,
+            dec_edge - 3.0 / 3600.0,
+            [
+                obs_dict(0, 60000.0, 500.0, "r"),
+                obs_dict(1, 60005.0, 500.0, "g"),
+                obs_dict(2, 60010.0, 0.0, "r"),
+            ],
+        ),
+        comp_row(
+            1,
+            182.0,
+            25.0,
+            [
+                obs_dict(0, 60000.0, 500.0, "r"),
+                obs_dict(1, 60005.0, 500.0, "g"),
+                obs_dict(2, 60010.0, 0.0, "r"),
+            ],
+        ),
+        comp_row(
+            2,
+            180.0,
+            -5.0,
+            [
+                obs_dict(0, 60000.0, 500.0, "r"),
+                obs_dict(1, 60005.0, 500.0, "g"),
+                obs_dict(2, 60010.0, 0.0, "r"),
+                obs_dict(3, 60400.0, 500.0, "g"),
+            ],
+        ),
+        comp_row(
+            3,
+            185.0,
+            -10.0,
+            [
+                obs_dict(0, 60000.0, 500.0, "r"),
+                obs_dict(1, 60005.0, 500.0, "g"),
+                obs_dict(2, 60010.0, 0.0, "r"),
+                obs_dict(3, 60400.0, 500.0, "g"),
+            ],
+        ),
+    ]
+    nf = make_nested_frame(rows)
+
+    base_lsst = LSSTAlertEmulator(
+        bands=("g", "r"),
+        max_rows_per_region=2,
+        max_order=2,
+        margin=10.0,
+    )
+    emu = PipelineEmulator([*base_lsst.stages, _StampAndCategoryStage()], stamp_size=base_lsst.stamp_size)
+
+    mem = emulate_products({"SNIa": nf}, survey, emulators={"lsst": emu}, rng=42, progress_bar=False)["lsst"]
+    assert len(mem) == 4
+    assert_catalog_blinded(mem)
+    # Confirm Region A has empty band_updates and Region B has populated band_updates, plus forced nulls.
+    bu_lens = [len(mem["band_updates"].iloc[i]) for i in range(len(mem))]
+    assert min(bu_lens) == 0 and max(bu_lens) > 0
+    lc_arr = pa.array(mem["lightcurve"].array)
+    if isinstance(lc_arr, pa.ChunkedArray):
+        lc_arr = lc_arr.combine_chunks()
+    lc_flat_stamps = lc_arr.values.field("stamp")
+    assert lc_flat_stamps.null_count > 0 and lc_flat_stamps.null_count < len(lc_flat_stamps)
+
+    # Confirm empty margin regions genuinely exist and are skipped when writing disk outputs.
+    part_check = partition_sky(
+        nf["ra"].to_numpy(dtype=np.float64),
+        nf["dec"].to_numpy(dtype=np.float64),
+        np.arange(len(nf), dtype=np.int64),
+        max_rows_per_region=2,
+        margin=10.0,
+        max_order=2,
+    )
+    assert len(part_check.empty_margin_regions) >= 1
+
+    # 1. Plain Parquet outputs: serial, spawn_pool, and num_jobs=2 all match in-memory frame identically.
+    for label, kw in (
+        ("pq_serial", {}),
+        ("pq_spawn", {"executor": spawn_pool}),
+        ("pq_nj2", {"num_jobs": 2}),
+    ):
+        out_root = tmp_path / label
+        pq_out = emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": emu},
+            rng=42,
+            output_path=out_root,
+            output_format="parquet",
+            progress_bar=False,
+            **kw,
+        )["lsst"]
+        assert isinstance(pq_out, list) and 2 <= len(pq_out) < len(part_check.regions)
+        assert all(p.is_file() and p.parent == out_root / "lsst" for p in pq_out)
+        assert not (out_root / "lsst_aux").exists()
+        assert not (out_root / "lsst" / ".tmp_write").exists()
+        assert_parquet_matches_frame(pq_out, mem, is_hats=False)
+
+    # 2. HATS output via spawn_pool: strict validation, object_id order, zero lsdb import, LSDB read.
+    hats_root = tmp_path / "hats_spawn"
+    cat_dir = emulate_products(
+        {"SNIa": nf},
+        survey,
+        emulators={"lsst": emu},
+        rng=42,
+        output_path=hats_root,
+        output_format="hats",
+        executor=spawn_pool,
+        progress_bar=False,
+    )["lsst"]
+    assert cat_dir == hats_root / "lsst"
+    assert not (hats_root / "lsst_aux").exists()
+    assert not (cat_dir / ".tmp_write").exists()
+    assert is_valid_catalog(cat_dir, strict=True)
+
+    # Confirm partition files sorted by (order, pixel) match ascending object_id and mem frame.
+    hcat = hats.read_hats(cat_dir)
+    part_paths = [
+        cat_dir
+        / "dataset"
+        / f"Norder={pix.order}"
+        / f"Dir={pix.pixel // 10000 * 10000}"
+        / f"Npix={pix.pixel}.parquet"
+        for pix in sorted(hcat.get_healpix_pixels(), key=lambda p: (p.order, p.pixel))
+    ]
+    assert len(part_paths) >= 2
+    for p in part_paths:
+        oids = pq.ParquetFile(p).read(columns=["object_id"])["object_id"].to_pylist()
+        assert oids == sorted(oids)
+    assert_parquet_matches_frame(part_paths, mem, is_hats=True)
+
+    # Verify emulynx never imports lsdb in a clean subprocess (independent of pytest test ordering).
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, emulynx; from emulynx.surveys.lsst import LSSTAlertEmulator; "
+            "assert 'lsdb' not in sys.modules",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+
+    lsdb = pytest.importorskip("lsdb")
+    lcat = lsdb.open_catalog(cat_dir)
+    assert list(lcat.columns) == list(mem.columns)
+    computed = lcat.compute()
+    assert computed.index.name == HATS_SPATIAL_INDEX_COLUMN
+    computed_sorted = computed.sort_values("object_id", kind="mergesort").reset_index(drop=True)
+    assert list(computed_sorted["object_id"]) == list(mem["object_id"])
+
+    exp_mem = expand_object_state(mem)["object_state"]
+    exp_lsdb = expand_object_state(computed_sorted)["object_state"]
+    assert pa.array(exp_lsdb.array).equals(pa.array(exp_mem.array))
+
+    cone = lcat.cone_search(ra=180.0, dec=-5.0, radius_arcsec=60.0).compute()
+    assert len(cone) == 1 and float(cone["ra"].iloc[0]) == pytest.approx(180.0, abs=0.01)
+
+    xmatch = lcat.crossmatch(
+        lcat, radius_arcsec=1.0, suffixes=("_l", "_r"), suffix_method="overlapping_columns"
+    ).compute()
+    assert len(xmatch) == len(mem)
+
+
+def test_emulate_products_output_empty_surveys_and_zero_detections(
+    tmp_path: Path,
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    assert_parquet_matches_frame: Callable[..., None],
+) -> None:
+    """Both 0-active-component and 0-surviving-detection surveys write valid Parquet and HATS catalogs."""
+    survey = make_survey_info("lsst", n_visits=2)
+    emu_lsst = LSSTAlertEmulator(bands=("g", "r"))
+    emu_zero_det = PipelineEmulator([SceneStage(), CandidatesStage(), DetectionStage()], stamp_size=51)
+
+    nf_no_active = make_nested_frame([comp_row(0, 180.0, 0.0, [])])
+    nf_zero_det = make_nested_frame([comp_row(0, 180.0, 0.0, [obs_dict(0, 60000.0, 100.0, "r")])])
+
+    lsdb = pytest.importorskip("lsdb")
+    for label, nf_in, emu in (
+        ("no_active", nf_no_active, emu_lsst),
+        ("zero_det", nf_zero_det, emu_zero_det),
+    ):
+        mem = emulate_products({"SNIa": nf_in}, survey, emulators={"lsst": emu}, rng=7, progress_bar=False)[
+            "lsst"
+        ]
+        assert len(mem) == 0
+
+        pq_root = tmp_path / f"{label}_pq"
+        pq_paths = emulate_products(
+            {"SNIa": nf_in},
+            survey,
+            emulators={"lsst": emu},
+            rng=7,
+            output_path=pq_root,
+            output_format="parquet",
+            progress_bar=False,
+        )["lsst"]
+        assert pq_paths == [pq_root / "lsst" / "region_0_0.parquet"]
+        assert not (pq_root / "lsst_aux").exists()
+        assert not (pq_root / "lsst" / ".tmp_write").exists()
+        assert_parquet_matches_frame(pq_paths, mem, is_hats=False)
+
+        hats_root = tmp_path / f"{label}_hats"
+        cat_dir = emulate_products(
+            {"SNIa": nf_in},
+            survey,
+            emulators={"lsst": emu},
+            rng=7,
+            output_path=hats_root,
+            output_format="hats",
+            progress_bar=False,
+        )["lsst"]
+        assert cat_dir == hats_root / "lsst"
+        assert not (hats_root / "lsst_aux").exists()
+        assert is_valid_catalog(cat_dir, strict=True)
+        lcat = lsdb.open_catalog(cat_dir)
+        assert list(lcat.columns) == list(mem.columns)
+        ldf = lcat.compute()
+        assert ldf.index.name == HATS_SPATIAL_INDEX_COLUMN and len(ldf) == 0
+
+
+def test_emulate_products_stage_dir_aux_and_output_validation(
+    tmp_path: Path,
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    spawn_pool: ProcessPoolExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stage_dir preserves aux files, cleans when empty, validates collisions, and drains errors."""
+    survey = make_survey_info("lsst", ra_center=180.0, dec_center=0.0, n_visits=2, rotation=(0.0, 25.0))
+    nf = make_nested_frame(
+        [
+            comp_row(0, 170.0, 0.0, [obs_dict(0, 60000.0, 100.0, "r")]),
+            comp_row(1, 190.0, 0.0, [obs_dict(0, 60000.0, 120.0, "r")]),
+        ]
+    )
+
+    aux_emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=1, max_order=2),
+            _AuxWritingDetectStage(),
+            _StubAssociate(),
+        ],
+        stamp_size=51,
+    )
+    with pytest.raises(CompatibilityError, match="output_path"):
+        emulate_products({"SNIa": nf}, survey, emulators={"lsst": aux_emu}, rng=5, progress_bar=False)
+
+    aux_root = tmp_path / "aux_hats"
+    cat_dir = emulate_products(
+        {"SNIa": nf},
+        survey,
+        emulators={"lsst": aux_emu},
+        rng=5,
+        output_path=aux_root,
+        output_format="hats",
+        executor=spawn_pool,
+        progress_bar=False,
+    )["lsst"]
+    assert is_valid_catalog(cat_dir, strict=True)
+    aux_dir = aux_root / "lsst_aux"
+    assert aux_dir.is_dir()
+    aux_files = sorted(aux_dir.glob("aux_*.txt"))
+    assert len(aux_files) == 2
+    assert not any(cat_dir.rglob("aux_*.txt"))
+
+    plain_emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=1, max_order=2),
+            _PosKeyedBlendDetect(),
+            _StubAssociate(),
+        ],
+        stamp_size=51,
+    )
+    # Pre-existing empty output dir is allowed; empty stage_dir is cleaned up; relative output_path preserved.
+    monkeypatch.chdir(tmp_path)
+    rel_pre = Path("pre_empty")
+    (rel_pre / "lsst").mkdir(parents=True)
+    rel_out = emulate_products(
+        {"SNIa": nf},
+        survey,
+        emulators={"lsst": plain_emu},
+        rng=5,
+        output_path=rel_pre,
+        output_format="parquet",
+        progress_bar=False,
+    )["lsst"]
+    assert all(not p.is_absolute() and p.parent == rel_pre / "lsst" for p in rel_out)
+    assert not (rel_pre / "lsst_aux").exists()
+
+    # Upfront output validation errors.
+    with pytest.raises(ValueError, match="output_format"):
+        emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": plain_emu},
+            output_format="csv",  # type: ignore[call-overload]
+        )
+    with pytest.raises(ValueError, match="output_path"):
+        emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": plain_emu},
+            output_format="hats",  # type: ignore[call-overload]
+        )
+    with pytest.raises(ValueError, match="output_path"):
+        emulate_products({"SNIa": nf}, survey, emulators={"lsst": plain_emu}, output_path="   ")
+    with pytest.raises(TypeError, match="output_path"):
+        emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": plain_emu},
+            output_path=b"/tmp/bad",  # type: ignore[call-overload]
+        )
+
+    for bad_name in (".", "..", "a/b", "a\\b", " lsst "):
+        bad_survey = make_survey_info(bad_name, n_visits=2)
+        with pytest.raises(ValueError, match="survey_name"):
+            emulate_products(
+                {"SNIa": nf},
+                bad_survey,
+                emulators={bad_name.strip().lower(): plain_emu},
+                output_path=tmp_path / "bad_sname",
+                progress_bar=False,
+            )
+
+    # Review Focus #5: multi-survey directory alias collision ("foo" and "foo_aux").
+    s_foo = make_survey_info("foo", n_visits=2)
+    s_foo_aux = make_survey_info("foo_aux", n_visits=2)
+    with pytest.raises(ValueError, match="collision"):
+        emulate_products(
+            {"SNIa": nf},
+            [s_foo, s_foo_aux],
+            emulators={"foo": plain_emu, "foo_aux": plain_emu},
+            output_path=tmp_path / "alias_collision",
+            progress_bar=False,
+        )
+
+    # Pre-existing non-empty survey_dir or stage_dir raises FileExistsError.
+    non_empty_sdir = tmp_path / "non_empty_sdir"
+    (non_empty_sdir / "lsst").mkdir(parents=True)
+    (non_empty_sdir / "lsst" / "existing.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": plain_emu},
+            output_path=non_empty_sdir,
+            progress_bar=False,
+        )
+
+    non_empty_aux = tmp_path / "non_empty_aux"
+    (non_empty_aux / "lsst_aux").mkdir(parents=True)
+    (non_empty_aux / "lsst_aux" / "existing.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        emulate_products(
+            {"SNIa": nf}, survey, emulators={"lsst": plain_emu}, output_path=non_empty_aux, progress_bar=False
+        )
+
+    # Review Focus #5: worker failure under spawn_pool drains sibling workers before cleanup.
+    part = partition_sky(
+        nf["ra"].to_numpy(dtype=np.float64),
+        nf["dec"].to_numpy(dtype=np.float64),
+        np.array([0, 1], dtype=np.int64),
+        max_rows_per_region=1,
+        margin=10.0,
+        max_order=2,
+    )
+    assert len(part.regions) >= 2
+    fail_emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=1, max_order=2),
+            _FailOrSlowRegionDetect(fail_region=part.regions[0], write_marker=True),
+            _StubAssociate(),
+        ],
+        stamp_size=51,
+    )
+    drain_root = tmp_path / "drain_spawn"
+    with pytest.raises(RuntimeError, match="Simulated region failure"):
+        emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": fail_emu},
+            rng=5,
+            output_path=drain_root,
+            output_format="parquet",
+            executor=spawn_pool,
+            progress_bar=False,
+        )
+    # Sibling worker completed while stage_dir was still alive; .tmp_write was cleaned.
+    assert not (drain_root / "lsst" / ".tmp_write").exists()
+    assert len(list((drain_root / "lsst_aux").glob("finished_*.txt"))) >= 1
+
+    # When no aux files were written before failure, empty stage_dir and .tmp_write are both removed.
+    fail_no_marker = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=1, max_order=2),
+            _FailOrSlowRegionDetect(fail_region=part.regions[0], write_marker=False),
+            _StubAssociate(),
+        ],
+        stamp_size=51,
+    )
+    clean_fail_root = tmp_path / "drain_clean"
+    with pytest.raises(RuntimeError, match="Simulated region failure"):
+        emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": fail_no_marker},
+            rng=5,
+            output_path=clean_fail_root,
+            output_format="parquet",
+            executor=spawn_pool,
+            progress_bar=False,
+        )
+    assert not (clean_fail_root / "lsst" / ".tmp_write").exists()
+    assert not (clean_fail_root / "lsst_aux").exists()
+
+    # Future-returning executor cancels and drains remaining futures on worker failure.
+    cancel_exec = _CancellableFutureExecutor()
+    with pytest.raises(RuntimeError, match="boom0"):
+        emulate_products(
+            {"SNIa": nf},
+            survey,
+            emulators={"lsst": plain_emu},
+            rng=5,
+            executor=cancel_exec,
+            progress_bar=False,
+        )
+    assert len(cancel_exec.futures) >= 2
+    assert all(f.cancelled and f.awaited for f in cancel_exec.futures[1:])

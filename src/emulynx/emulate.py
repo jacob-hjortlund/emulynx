@@ -1,15 +1,18 @@
-"""In-memory multi-region catalog emulation entry point and default emulator registry."""
+"""Multi-region catalog emulation entry point, disk output orchestration, and emulator registry."""
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import inspect
+import logging
 import multiprocessing
 import multiprocessing.pool
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypeAlias, TypeVar, cast, overload
 
 import joblib
 import numpy as np
@@ -21,7 +24,14 @@ from nested_pandas import NestedFrame
 from numpy.typing import NDArray
 from tqdm import tqdm
 
-from ._validation import coerce_int64_array, is_path_sequence, require_int, require_nonempty_str
+from ._validation import (
+    coerce_int64_array,
+    is_path_sequence,
+    normalize_path_arg,
+    require_int,
+    require_nonempty_str,
+)
+from ._version import __version__
 from .components import (
     DEFAULT_CLASS_LABEL,
     ClassRound,
@@ -31,7 +41,15 @@ from .components import (
     build_component_table,
     simulation_rounds_to_class_rounds,
 )
-from .hats_io import partition_sky
+from .hats_io import (
+    DEFAULT_HATS_SKYMAP_ORDER,
+    RegionWriteResult,
+    _remove_tmp_write_dir,
+    finalize_hats_catalog,
+    partition_sky,
+    write_empty_parquet_region,
+    write_region_output,
+)
 from .pipeline_emulator import PipelineEmulator, SceneExecutionResult
 from .sampler import KeyedSampler, seed_from_rng
 from .schema import assemble_region_output
@@ -43,6 +61,12 @@ __all__ = [
     "register_default_emulator",
 ]
 
+_LOGGER = logging.getLogger(__name__)
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+_ResultsInput: TypeAlias = (
+    pd.DataFrame | ClassRound | SimulationRounds | Mapping[str, pd.DataFrame | ClassRound | SimulationRounds]
+)
 _DEFAULT_EMULATOR_FACTORIES: dict[str, Callable[[], PipelineEmulator]] = {}
 
 
@@ -292,10 +316,13 @@ class _RegionTask:
     survey_info: SurveyInfo
     master_seed: int
     stage_dir: Path | None = None
+    output_dir: Path | None = None
+    output_format: Literal["parquet", "hats"] = "parquet"
+    skymap_order: int | None = None
 
 
-def _run_region_task(task: _RegionTask) -> tuple[tuple[int, int], NestedFrame]:
-    """Execute all complete scenes in one region, apply border filtering, and finalize stages."""
+def _run_region_task(task: _RegionTask) -> tuple[tuple[int, int], NestedFrame] | RegionWriteResult:
+    """Execute all scenes in one region, finalize stages, and return or write region output."""
     sampler = KeyedSampler(
         seed=task.master_seed,
         survey_name=task.survey_info.survey_name,
@@ -329,6 +356,14 @@ def _run_region_task(task: _RegionTask) -> tuple[tuple[int, int], NestedFrame]:
             payloads_by_stage[stage_idx],
             stage_dir=task.stage_dir,
             region=task.region,
+        )
+    if task.output_dir is not None:
+        return write_region_output(
+            frame,
+            region=task.region,
+            survey_dir=task.output_dir,
+            output_format=task.output_format,
+            skymap_order=task.skymap_order,
         )
     return task.region, frame
 
@@ -391,61 +426,124 @@ def _map_accepts_pure(executor: Any) -> bool:
     )
 
 
-def _collect_mapped_tasks(
-    active_executor: Any,
-    tasks: Sequence[_RegionTask],
+def _cancel_and_drain_futures(futures: Sequence[Any]) -> None:
+    """Cancel pending Future-like objects and wait for in-flight ones to settle."""
+    for fut in futures:
+        cancel = getattr(fut, "cancel", None)
+        if callable(cancel):
+            with contextlib.suppress(BaseException):
+                cancel()
+    for fut in futures:
+        result_fn = getattr(fut, "result", None)
+        if callable(result_fn):
+            with contextlib.suppress(BaseException):
+                result_fn()
+
+
+def _drain_futures(
+    futures: Sequence[Any],
     *,
+    desc: str,
+    unit: str,
     progress_bar: bool,
-    survey_name: str,
-) -> list[tuple[tuple[int, int], NestedFrame]]:
-    """Map ``_run_region_task`` across ``active_executor`` and resolve futures with progress."""
-    raw_results = (
-        active_executor.map(_run_region_task, tasks, pure=False)
-        if _map_accepts_pure(active_executor)
-        else active_executor.map(_run_region_task, tasks)
-    )
-    collected: list[tuple[tuple[int, int], NestedFrame]] = []
-    with tqdm(
-        total=len(tasks), desc=f"Emulating {survey_name}", unit="region", disable=not progress_bar
-    ) as pbar:
-        for item in raw_results:
-            collected.append(item.result() if hasattr(item, "result") and callable(item.result) else item)
+) -> list[Any]:
+    """Resolve ``futures`` in order with progress, cancelling and draining siblings on error."""
+    collected: list[Any] = []
+    with tqdm(total=len(futures), desc=desc, unit=unit, disable=not progress_bar) as pbar:
+        for idx, fut in enumerate(futures):
+            try:
+                collected.append(fut.result())
+            except BaseException:
+                _cancel_and_drain_futures(futures[idx + 1 :])
+                raise
             pbar.update(1)
     return collected
 
 
-def _execute_region_tasks(
-    tasks: Sequence[_RegionTask],
+def _collect_mapped_tasks(
+    active_executor: Any,
+    fn: Callable[[_T], _R],
+    tasks: Sequence[_T],
+    *,
+    desc: str,
+    unit: str,
+    progress_bar: bool,
+) -> list[_R]:
+    """Map ``fn`` across ``active_executor`` with progress and failure-safe future draining."""
+    if isinstance(active_executor, concurrent.futures.Executor):
+        submitted: list[concurrent.futures.Future[_R]] = []
+        try:
+            for task in tasks:
+                submitted.append(active_executor.submit(fn, task))
+        except BaseException:
+            _cancel_and_drain_futures(submitted)
+            raise
+        return cast(list[_R], _drain_futures(submitted, desc=desc, unit=unit, progress_bar=progress_bar))
+
+    raw_results = (
+        active_executor.map(fn, tasks, pure=False)
+        if _map_accepts_pure(active_executor)
+        else active_executor.map(fn, tasks)
+    )
+    if isinstance(raw_results, Sequence):
+        if raw_results and hasattr(raw_results[0], "result") and callable(raw_results[0].result):
+            return cast(
+                list[_R], _drain_futures(raw_results, desc=desc, unit=unit, progress_bar=progress_bar)
+            )
+        collected: list[_R] = []
+        with tqdm(total=len(tasks), desc=desc, unit=unit, disable=not progress_bar) as pbar:
+            for item in raw_results:
+                collected.append(item)
+                pbar.update(1)
+        return collected
+
+    collected = []
+    it = iter(raw_results)
+    with tqdm(total=len(tasks), desc=desc, unit=unit, disable=not progress_bar) as pbar:
+        for item in it:
+            if hasattr(item, "result") and callable(item.result):
+                remaining = [item, *it]
+                for idx, fut in enumerate(remaining):
+                    try:
+                        collected.append(fut.result())
+                    except BaseException:
+                        _cancel_and_drain_futures(remaining[idx + 1 :])
+                        raise
+                    pbar.update(1)
+                return collected
+            collected.append(item)
+            pbar.update(1)
+    return collected
+
+
+def _map_tasks(
+    fn: Callable[[_T], _R],
+    tasks: Sequence[_T],
     *,
     executor: Any,
     num_jobs: int | None,
+    desc: str,
+    unit: str,
     progress_bar: bool,
-    survey_name: str,
-) -> list[tuple[tuple[int, int], NestedFrame]]:
-    """Dispatch region tasks through ``executor``, auto ``JoblibExecutor``, or serial loop.
-
-    Distributed executors may still retry region tasks after worker faults despite
-    ``pure=False``; region-finalization hooks should therefore be idempotent or atomic.
-    """
+) -> list[_R]:
+    """Dispatch ``tasks`` through ``executor``, auto ``JoblibExecutor``, or serial loop."""
     n_tasks = len(tasks)
     if n_tasks == 0:
         return []
     if executor is not None:
-        return _collect_mapped_tasks(executor, tasks, progress_bar=progress_bar, survey_name=survey_name)
+        return _collect_mapped_tasks(executor, fn, tasks, desc=desc, unit=unit, progress_bar=progress_bar)
     if num_jobs is not None and num_jobs > 1 and n_tasks > 1:
         with joblib.Parallel(
             n_jobs=min(num_jobs, n_tasks), backend="loky", mmap_mode="c", return_as="generator"
         ) as parallel:
             return _collect_mapped_tasks(
-                JoblibExecutor(parallel), tasks, progress_bar=progress_bar, survey_name=survey_name
+                JoblibExecutor(parallel), fn, tasks, desc=desc, unit=unit, progress_bar=progress_bar
             )
 
-    results: list[tuple[tuple[int, int], NestedFrame]] = []
-    with tqdm(
-        total=n_tasks, desc=f"Emulating {survey_name}", unit="region", disable=not progress_bar
-    ) as pbar:
+    results: list[_R] = []
+    with tqdm(total=n_tasks, desc=desc, unit=unit, disable=not progress_bar) as pbar:
         for task in tasks:
-            results.append(_run_region_task(task))
+            results.append(fn(task))
             pbar.update(1)
     return results
 
@@ -458,8 +556,11 @@ def _build_region_tasks(
     emulator: PipelineEmulator,
     survey_info: SurveyInfo,
     master_seed: int,
+    stage_dir: Path | None = None,
+    output_dir: Path | None = None,
+    output_format: Literal["parquet", "hats"] = "parquet",
 ) -> list[_RegionTask]:
-    """Partition active components into HATS sky regions and build picklable region tasks."""
+    """Partition active components into HATS regions and build picklable region tasks."""
     partition = partition_sky(
         comp_table.components["ra"].to_numpy(dtype=np.float64),
         comp_table.components["dec"].to_numpy(dtype=np.float64),
@@ -467,6 +568,11 @@ def _build_region_tasks(
         max_rows_per_region=emulator.scene_stage.max_rows_per_region,
         margin=emulator.scene_stage.margin,
         max_order=emulator.scene_stage.max_order,
+    )
+    skymap_order: int | None = (
+        max(max(r[0] for r in partition.regions), DEFAULT_HATS_SKYMAP_ORDER)
+        if output_dir is not None and output_format == "hats" and partition.regions
+        else None
     )
     single_region = len(partition.regions) == 1
     slicer = None if single_region else _SceneTableSlicer(comp_table)
@@ -488,7 +594,10 @@ def _build_region_tasks(
                 emulator=emulator,
                 survey_info=survey_info,
                 master_seed=master_seed,
-                stage_dir=None,
+                stage_dir=stage_dir,
+                output_dir=output_dir,
+                output_format=output_format,
+                skymap_order=skymap_order,
             )
         )
     return tasks
@@ -542,44 +651,346 @@ def _resolve_active_surveys(
     return active
 
 
-def _merge_region_outputs(
-    region_outputs: list[tuple[tuple[int, int], NestedFrame]],
+def _validate_survey_dir_name(survey_name: str) -> str:
+    """Validate that ``survey_name`` is a safe single directory segment for output paths."""
+    name = require_nonempty_str(survey_name, name="survey_name", reject_outer_ws=True)
+    if name in (".", "..") or "/" in name or "\\" in name or Path(name).name != name:
+        raise ValueError(
+            f"survey_name {survey_name!r} must be a single safe directory name without path separators "
+            "or '.'/'..' segments when output_path is specified."
+        )
+    return name
+
+
+def _validate_output_settings(
+    output_path: str | os.PathLike[str] | None,
+    output_format: Any,
+    active_surveys: Sequence[tuple[int, SurveyInfo, PipelineEmulator]],
+) -> tuple[Path | None, Literal["parquet", "hats"]]:
+    """Validate output format, path, survey directory names, collisions, and non-empty targets."""
+    if not isinstance(output_format, str) or output_format not in ("parquet", "hats"):
+        raise ValueError(f"output_format must be 'parquet' or 'hats', got {output_format!r}.")
+    fmt: Literal["parquet", "hats"] = "hats" if output_format == "hats" else "parquet"
+
+    if output_path is None:
+        if fmt != "parquet":
+            raise ValueError("output_format='hats' requires output_path to be specified.")
+        return None, fmt
+
+    out_root = normalize_path_arg(output_path, name="output_path")
+    if out_root.exists() and not out_root.is_dir():
+        raise FileExistsError(f"output_path '{out_root}' already exists and is not a directory.")
+
+    seen_resolved: dict[Path, str] = {}
+    for _, info, _ in active_surveys:
+        sname = _validate_survey_dir_name(info.survey_name)
+        for label, candidate in (
+            (f"survey '{sname}' output", out_root / sname),
+            (f"survey '{sname}' auxiliary stage", out_root / f"{sname}_aux"),
+        ):
+            resolved = candidate.resolve()
+            if resolved in seen_resolved:
+                raise ValueError(
+                    f"Output directory collision between {seen_resolved[resolved]} and {label} "
+                    f"at '{candidate}'."
+                )
+            seen_resolved[resolved] = label
+            if candidate.exists() and (not candidate.is_dir() or any(candidate.iterdir())):
+                raise FileExistsError(
+                    f"Output directory '{candidate}' already exists and is not an empty directory."
+                )
+    return out_root, fmt
+
+
+def _build_empty_survey_frame(emulator: PipelineEmulator, survey_info: SurveyInfo) -> NestedFrame:
+    """Assemble the canonical 0-row output ``NestedFrame`` for ``emulator`` and ``survey_info``."""
+    empty_frame, _ = assemble_region_output(
+        [],
+        declared_columns=emulator.declared_columns,
+        obstable=survey_info.obstable,
+        stamp_size=emulator.stamp_size,
+        region=(0, 0),
+        n_stages=len(emulator.stages),
+    )
+    return empty_frame
+
+
+def _cleanup_survey_output_dirs(survey_dir: Path, stage_dir: Path | None, *, had_exc: bool) -> None:
+    """Clean ``.tmp_write/`` and empty ``stage_dir``, never masking an active exception."""
+    try:
+        _remove_tmp_write_dir(survey_dir)
+        if stage_dir is not None and stage_dir.is_dir() and not any(stage_dir.iterdir()):
+            stage_dir.rmdir()
+    except OSError as exc:
+        if had_exc:
+            _LOGGER.warning("Cleanup failed for output directories under '%s': %s", survey_dir, exc)
+        else:
+            raise
+
+
+def _verify_returned_regions(
+    returned_regions: list[tuple[int, int]],
     expected_regions: list[tuple[int, int]],
     *,
     survey_name: str,
-) -> NestedFrame:
-    """Sort region frames by ``(order, pixel)``, verify region completeness, and concatenate."""
-    # Sort explicitly by (order, pixel) so unordered executors preserve ascending object_id.
-    region_outputs.sort(key=lambda pair: pair[0])
-    returned_regions = [reg for reg, _ in region_outputs]
+) -> None:
+    """Verify executor returned the exact expected set of unique HEALPix regions."""
     if returned_regions != expected_regions:
         raise RuntimeError(
             f"Executor returned mismatched regions for survey '{survey_name}': "
             f"expected {len(expected_regions)} unique regions ({expected_regions[:5]}), "
             f"got {len(returned_regions)} ({returned_regions[:5]})."
         )
+
+
+def _merge_region_outputs(
+    region_outputs: list[tuple[tuple[int, int], NestedFrame]],
+    expected_regions: list[tuple[int, int]],
+    *,
+    survey_name: str,
+) -> NestedFrame:
+    """Sort region frames by ``(order, pixel)``, verify completeness, and concatenate."""
+    # Sort explicitly by (order, pixel) so unordered executors preserve ascending object_id.
+    region_outputs.sort(key=lambda pair: pair[0])
+    _verify_returned_regions([reg for reg, _ in region_outputs], expected_regions, survey_name=survey_name)
     sorted_frames = [frame for _, frame in region_outputs]
     return sorted_frames[0] if len(sorted_frames) == 1 else pd.concat(sorted_frames, ignore_index=True)
 
 
+def _finalize_survey_disk_outputs(
+    write_results: list[RegionWriteResult],
+    expected_regions: list[tuple[int, int]],
+    *,
+    survey_dir: Path,
+    output_format: Literal["parquet", "hats"],
+    skymap_order: int | None,
+    emulator: PipelineEmulator,
+    survey_info: SurveyInfo,
+) -> list[Path] | Path:
+    """Verify per-region disk writes and finalize plain Parquet or HATS catalog outputs."""
+    write_results.sort(key=lambda res: res.region)
+    _verify_returned_regions(
+        [res.region for res in write_results], expected_regions, survey_name=survey_info.survey_name
+    )
+    if output_format == "parquet":
+        written = [survey_dir / res.path.name for res in write_results if res.path is not None]
+        if not written:
+            empty_frame = _build_empty_survey_frame(emulator, survey_info)
+            return [write_empty_parquet_region(empty_frame, survey_dir=survey_dir)]
+        return written
+
+    has_rows = any(res.path is not None and res.n_rows > 0 for res in write_results)
+    empty_frame_opt = None if has_rows else _build_empty_survey_frame(emulator, survey_info)
+    eff_skymap = DEFAULT_HATS_SKYMAP_ORDER if skymap_order is None else skymap_order
+    return finalize_hats_catalog(
+        survey_dir,
+        write_results,
+        catalog_name=survey_info.survey_name,
+        empty_frame=empty_frame_opt,
+        skymap_order=eff_skymap,
+        builder=f"emulynx {__version__}",
+    )
+
+
+def _emulate_empty_survey(
+    emulator: PipelineEmulator,
+    survey_info: SurveyInfo,
+    *,
+    out_root: Path | None,
+    output_format: Literal["parquet", "hats"],
+) -> NestedFrame | list[Path] | Path:
+    """Produce canonical 0-row in-memory, Parquet, or HATS output without creating ``stage_dir``."""
+    empty_frame = _build_empty_survey_frame(emulator, survey_info)
+    if out_root is None:
+        return empty_frame
+
+    survey_dir = out_root / survey_info.survey_name
+    survey_dir.mkdir(parents=True, exist_ok=True)
+    had_exc = False
+    try:
+        if output_format == "parquet":
+            return [write_empty_parquet_region(empty_frame, survey_dir=survey_dir)]
+        return finalize_hats_catalog(
+            survey_dir,
+            [],
+            catalog_name=survey_info.survey_name,
+            empty_frame=empty_frame,
+            skymap_order=DEFAULT_HATS_SKYMAP_ORDER,
+            builder=f"emulynx {__version__}",
+        )
+    except BaseException:
+        had_exc = True
+        raise
+    finally:
+        _cleanup_survey_output_dirs(survey_dir, None, had_exc=had_exc)
+
+
+def _emulate_survey_regions(
+    comp_table: ComponentTable,
+    scene_groups: Sequence[Sequence[int]],
+    component_scene_ids: NDArray[np.int64],
+    *,
+    emulator: PipelineEmulator,
+    survey_info: SurveyInfo,
+    master_seed: int,
+    out_root: Path | None,
+    output_format: Literal["parquet", "hats"],
+    executor: Any,
+    num_jobs: int | None,
+    progress_bar: bool,
+) -> NestedFrame | list[Path] | Path:
+    """Partition, dispatch, and finalize all regions for one active survey."""
+    if len(comp_table) == 0:
+        return _emulate_empty_survey(emulator, survey_info, out_root=out_root, output_format=output_format)
+
+    survey_dir = None if out_root is None else out_root / survey_info.survey_name
+    stage_dir = None if out_root is None else out_root / f"{survey_info.survey_name}_aux"
+    tasks = _build_region_tasks(
+        comp_table,
+        scene_groups,
+        component_scene_ids,
+        emulator=emulator,
+        survey_info=survey_info,
+        master_seed=master_seed,
+        stage_dir=None if stage_dir is None else stage_dir.absolute(),
+        output_dir=None if survey_dir is None else survey_dir.absolute(),
+        output_format=output_format,
+    )
+    expected_regions = [task.region for task in tasks]
+    if survey_dir is None:
+        raw_mem = _map_tasks(
+            _run_region_task,
+            tasks,
+            executor=executor,
+            num_jobs=num_jobs,
+            desc=f"Emulating {survey_info.survey_name}",
+            unit="region",
+            progress_bar=progress_bar,
+        )
+        return _merge_region_outputs(
+            cast(list[tuple[tuple[int, int], NestedFrame]], raw_mem),
+            expected_regions,
+            survey_name=survey_info.survey_name,
+        )
+
+    assert stage_dir is not None
+    survey_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    had_exc = False
+    try:
+        raw_disk = _map_tasks(
+            _run_region_task,
+            tasks,
+            executor=executor,
+            num_jobs=num_jobs,
+            desc=f"Emulating {survey_info.survey_name}",
+            unit="region",
+            progress_bar=progress_bar,
+        )
+        return _finalize_survey_disk_outputs(
+            cast(list[RegionWriteResult], raw_disk),
+            expected_regions,
+            survey_dir=survey_dir,
+            output_format=output_format,
+            skymap_order=tasks[0].skymap_order if tasks else None,
+            emulator=emulator,
+            survey_info=survey_info,
+        )
+    except BaseException:
+        had_exc = True
+        raise
+    finally:
+        _cleanup_survey_output_dirs(survey_dir, stage_dir, had_exc=had_exc)
+
+
+@overload
 def emulate_products(
-    results: (
-        pd.DataFrame
-        | ClassRound
-        | SimulationRounds
-        | Mapping[str, pd.DataFrame | ClassRound | SimulationRounds]
-    ),
+    results: _ResultsInput,
     survey_info: SurveyInfo | Sequence[SurveyInfo],
     *,
     emulators: Mapping[str, PipelineEmulator] | None = None,
     surveys: Sequence[str] | None = None,
     group_cols: str | Mapping[str, str] | None = None,
     rng: int | np.integer[Any] | np.random.Generator | None = None,
+    output_path: None = None,
+    output_format: Literal["parquet"] = "parquet",
     executor: Any = None,
     num_jobs: int | None = None,
     progress_bar: bool = True,
-) -> dict[str, NestedFrame]:
-    """Emulate survey catalog products from in-memory ``simulate_lightcurves`` outputs.
+) -> dict[str, NestedFrame]: ...
+
+
+@overload
+def emulate_products(
+    results: _ResultsInput,
+    survey_info: SurveyInfo | Sequence[SurveyInfo],
+    *,
+    emulators: Mapping[str, PipelineEmulator] | None = None,
+    surveys: Sequence[str] | None = None,
+    group_cols: str | Mapping[str, str] | None = None,
+    rng: int | np.integer[Any] | np.random.Generator | None = None,
+    output_path: str | os.PathLike[str],
+    output_format: Literal["parquet"] = "parquet",
+    executor: Any = None,
+    num_jobs: int | None = None,
+    progress_bar: bool = True,
+) -> dict[str, list[Path]]: ...
+
+
+@overload
+def emulate_products(
+    results: _ResultsInput,
+    survey_info: SurveyInfo | Sequence[SurveyInfo],
+    *,
+    emulators: Mapping[str, PipelineEmulator] | None = None,
+    surveys: Sequence[str] | None = None,
+    group_cols: str | Mapping[str, str] | None = None,
+    rng: int | np.integer[Any] | np.random.Generator | None = None,
+    output_path: str | os.PathLike[str],
+    output_format: Literal["hats"],
+    executor: Any = None,
+    num_jobs: int | None = None,
+    progress_bar: bool = True,
+) -> dict[str, Path]: ...
+
+
+@overload
+def emulate_products(
+    results: _ResultsInput,
+    survey_info: SurveyInfo | Sequence[SurveyInfo],
+    *,
+    emulators: Mapping[str, PipelineEmulator] | None = None,
+    surveys: Sequence[str] | None = None,
+    group_cols: str | Mapping[str, str] | None = None,
+    rng: int | np.integer[Any] | np.random.Generator | None = None,
+    output_path: str | os.PathLike[str] | None = None,
+    output_format: Literal["parquet", "hats"] = "parquet",
+    executor: Any = None,
+    num_jobs: int | None = None,
+    progress_bar: bool = True,
+) -> dict[str, NestedFrame | list[Path] | Path]: ...
+
+
+def emulate_products(
+    results: _ResultsInput,
+    survey_info: SurveyInfo | Sequence[SurveyInfo],
+    *,
+    emulators: Mapping[str, PipelineEmulator] | None = None,
+    surveys: Sequence[str] | None = None,
+    group_cols: str | Mapping[str, str] | None = None,
+    rng: int | np.integer[Any] | np.random.Generator | None = None,
+    output_path: str | os.PathLike[str] | None = None,
+    output_format: Literal["parquet", "hats"] = "parquet",
+    executor: Any = None,
+    num_jobs: int | None = None,
+    progress_bar: bool = True,
+) -> (
+    dict[str, NestedFrame]
+    | dict[str, list[Path]]
+    | dict[str, Path]
+    | dict[str, NestedFrame | list[Path] | Path]
+):
+    """Emulate survey catalog products in memory or write per-region Parquet / HATS catalogs.
 
     Parameters
     ----------
@@ -598,6 +1009,16 @@ def emulate_products(
         Optional ``'<node>.<param>'`` column identifying physical systems per class.
     rng : int, numpy.integer, or numpy.random.Generator, optional
         Random seed or generator deriving independent keyed streams per survey.
+    output_path : str or os.PathLike, optional
+        Root directory for out-of-core disk outputs. When ``None`` (default), returns
+        in-memory ``NestedFrame``s. When set, each survey writes into
+        ``<output_path>/<survey_name>/`` and receives ``stage_dir =
+        <output_path>/<survey_name>_aux/`` (automatically removed if empty).
+    output_format : {'parquet', 'hats'}, default 'parquet'
+        On-disk catalog format when ``output_path`` is set. ``'parquet'`` writes plain
+        per-region Parquet files and returns ``list[Path]`` per survey; ``'hats'``
+        writes a valid IVOA HATS object catalog (readable by ``hats.read_hats`` and
+        ``lsdb.open_catalog``) and returns the catalog directory ``Path`` per survey.
     executor : Any, optional
         Optional process-based parallel executor exposing ``.map(fn, iterable)``
         (mutually exclusive with ``num_jobs``).
@@ -609,23 +1030,36 @@ def emulate_products(
 
     Returns
     -------
-    dict of str to nested_pandas.NestedFrame
-        Mapping from each active ``SurveyInfo.survey_name`` to its canonical emulated
-        catalog ``NestedFrame`` sorted by ascending ``object_id``.
+    dict of str to NestedFrame, list of Path, or Path
+        Mapping from each active ``SurveyInfo.survey_name`` to its emulated catalog
+        ``NestedFrame`` (when ``output_path is None``), sorted list of written region
+        Parquet paths (when ``output_format == 'parquet'``), or finalized HATS catalog
+        directory path (when ``output_format == 'hats'``).
+
+    Raises
+    ------
+    ValueError
+        If ``output_format`` is invalid, ``output_format == 'hats'`` without
+        ``output_path``, an active survey name is unsafe as a directory segment, or two
+        active surveys collide on ``<survey>`` / ``<survey>_aux`` paths.
+    FileExistsError
+        If ``output_path`` exists as a file or an active survey's output or auxiliary
+        directory already exists and is non-empty.
     """
     resolved_num_jobs = _validate_executor_and_num_jobs(executor, num_jobs)
     survey_list = _normalize_survey_list(survey_info)
     normalized_results, resolved_group_cols = _normalize_results_and_group_cols(results, group_cols)
     active_surveys = _resolve_active_surveys(survey_list, emulators=emulators, surveys=surveys)
+    out_root, resolved_format = _validate_output_settings(output_path, output_format, active_surveys)
 
     active_class_labels = tuple(sorted(normalized_results))
     for _, info, emu in active_surveys:
         emu.check_compatibility(
-            info, output_path=None, group_cols=resolved_group_cols, class_labels=active_class_labels
+            info, output_path=out_root, group_cols=resolved_group_cols, class_labels=active_class_labels
         )
 
     master_seed = seed_from_rng(rng)
-    outputs: dict[str, NestedFrame] = {}
+    outputs: dict[str, Any] = {}
     for survey_idx, info, emu in active_surveys:
         comp_table = build_component_table(
             normalized_results,
@@ -635,35 +1069,18 @@ def emulate_products(
             group_invariant_params=emu._merged_group_invariant_params,
         )
         scene_groups, component_scene_ids = _group_scene_truth_ids(emu, comp_table.components)
-        if len(comp_table) == 0:
-            empty_frame, _ = assemble_region_output(
-                [],
-                declared_columns=emu.declared_columns,
-                obstable=info.obstable,
-                stamp_size=emu.stamp_size,
-                region=(0, 0),
-                n_stages=len(emu.stages),
-            )
-            outputs[info.survey_name] = empty_frame
-            continue
-
-        tasks = _build_region_tasks(
+        outputs[info.survey_name] = _emulate_survey_regions(
             comp_table,
             scene_groups,
             component_scene_ids,
             emulator=emu,
             survey_info=info,
             master_seed=master_seed,
-        )
-        region_outputs = _execute_region_tasks(
-            tasks,
+            out_root=out_root,
+            output_format=resolved_format,
             executor=executor,
             num_jobs=resolved_num_jobs,
             progress_bar=progress_bar,
-            survey_name=info.survey_name,
-        )
-        outputs[info.survey_name] = _merge_region_outputs(
-            region_outputs, [task.region for task in tasks], survey_name=info.survey_name
         )
 
     return outputs
