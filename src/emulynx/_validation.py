@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -29,6 +30,18 @@ def is_path_sequence(val: Any) -> bool:
         and len(val) > 0
         and all(isinstance(item, os.PathLike | str) for item in val)
     )
+
+
+def normalize_path_arg(val: Any, *, name: str) -> Path:
+    """Validate a non-empty ``str`` or ``os.PathLike`` argument and return a ``Path``."""
+    if not isinstance(val, str | os.PathLike):
+        raise TypeError(f"{name} must be a path string or os.PathLike, got {type(val).__name__}.")
+    raw = os.fspath(val)
+    if not isinstance(raw, str):
+        raise TypeError(f"{name} must be a string path, got {type(raw).__name__}.")
+    if not raw.strip():
+        raise ValueError(f"{name} must be a non-empty path, got {val!r}.")
+    return Path(raw)
 
 
 def require_int(

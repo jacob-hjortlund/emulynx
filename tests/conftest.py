@@ -9,9 +9,11 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
+import nested_pandas as npd
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from lightcurvelynx.astro_utils.passbands import Passband, PassbandGroup
 from lightcurvelynx.astro_utils.spectrograph import Spectrograph
@@ -529,10 +531,80 @@ def assert_emulated_catalogs_equal() -> Callable[..., None]:
     return _assert_emulated_catalogs_equal
 
 
+def _assert_parquet_matches_frame(
+    parquet_paths: Sequence[Path],
+    mem_frame: NestedFrame,
+    *,
+    is_hats: bool = False,
+) -> None:
+    """Assert Parquet file(s) match ``mem_frame`` in Arrow schema, values, NestedDtypes, and LSST state."""
+    from emulynx.hats_io import HATS_SPATIAL_INDEX_COLUMN, _nested_frame_to_arrow_table
+
+    mem_table, _ = _nested_frame_to_arrow_table(mem_frame, add_healpix_29=is_hats)
+    paths_list = list(parquet_paths)
+    if not paths_list:
+        assert is_hats and len(mem_frame) == 0
+        return
+
+    schemas = [pq.read_schema(p) for p in paths_list]
+    for schema in schemas[1:]:
+        assert schemas[0].equals(schema), f"Cross-file Arrow schema mismatch:\n{schemas[0]}\nvs\n{schema}"
+
+    disk_table = pa.concat_tables([pq.ParquetFile(p).read() for p in paths_list])
+    assert disk_table.schema.equals(mem_table.schema), (
+        f"Disk vs memory Arrow schema mismatch:\n{disk_table.schema}\nvs\n{mem_table.schema}"
+    )
+    assert disk_table.equals(mem_table), "Disk vs memory Arrow table values/nulls mismatch."
+
+    disk_nf = (
+        npd.read_parquet(paths_list[0])
+        if len(paths_list) == 1
+        else pd.concat([npd.read_parquet(p) for p in paths_list], ignore_index=True)
+    )
+    disk_check = disk_nf.drop(columns=[HATS_SPATIAL_INDEX_COLUMN]) if is_hats else disk_nf
+    assert list(disk_check.columns) == list(mem_frame.columns)
+    assert len(disk_check) == len(mem_frame)
+
+    mem_nested = [c for c in mem_frame.columns if isinstance(mem_frame[c].dtype, NestedDtype)]
+    disk_nested = [c for c in disk_check.columns if isinstance(disk_check[c].dtype, NestedDtype)]
+    assert disk_nested == mem_nested
+    for ncol in mem_nested:
+        assert disk_check[ncol].dtype == mem_frame[ncol].dtype
+
+    if "truth" in mem_frame.columns:
+        _assert_catalog_blinded(disk_check)
+
+    if (
+        "band_updates" in mem_frame.columns
+        and "lightcurve" in mem_frame.columns
+        and {"obj_ra", "obj_dec", "obj_n_detections", "band_flux_mean"}.issubset(
+            mem_frame["lightcurve"].nest.columns
+        )
+    ):
+        from emulynx.surveys.lsst import expand_object_state
+
+        exp_mem = expand_object_state(mem_frame)["object_state"]
+        exp_disk = expand_object_state(disk_check)["object_state"]
+        assert exp_disk.dtype == exp_mem.dtype
+        arr_mem = pa.array(exp_mem.array)
+        arr_disk = pa.array(exp_disk.array)
+        if isinstance(arr_mem, pa.ChunkedArray):
+            arr_mem = arr_mem.combine_chunks()
+        if isinstance(arr_disk, pa.ChunkedArray):
+            arr_disk = arr_disk.combine_chunks()
+        assert arr_disk.equals(arr_mem)
+
+
 @pytest.fixture
 def assert_catalog_blinded() -> Callable[[NestedFrame], None]:
     """Return a helper asserting ``frame.drop(columns=['truth'])`` contains zero truth/internal cols."""
     return _assert_catalog_blinded
+
+
+@pytest.fixture
+def assert_parquet_matches_frame() -> Callable[..., None]:
+    """Return a helper asserting Parquet output file(s) match an in-memory ``NestedFrame``."""
+    return _assert_parquet_matches_frame
 
 
 @pytest.fixture

@@ -4,28 +4,46 @@ from __future__ import annotations
 
 import ast
 import math
+from collections.abc import Callable
 from pathlib import Path
 
 import astropy.units as u
 import cdshealpix
+import hats
 import hats.pixel_math as pm
 import hats.pixel_math.healpix_shim as hp
 import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from astropy.coordinates import Latitude, Longitude
+from hats.catalog import CatalogType
+from hats.io import file_io, paths
+from hats.io.skymap import read_skymap
+from hats.io.validation import is_valid_catalog
 from hats.pixel_math.healpix_pixel import HealpixPixel
 from hats.pixel_tree.pixel_tree import PixelTree
+from nested_pandas import NestedFrame
 
+from emulynx._validation import normalize_path_arg
 from emulynx.hats_io import (
+    DEFAULT_HATS_SKYMAP_ORDER,
     DEFAULT_MAX_HATS_ORDER,
+    HATS_SPATIAL_INDEX_COLUMN,
+    HATS_SPATIAL_INDEX_ORDER,
     MAX_HATS_ORDER,
+    RegionWriteResult,
     SkyPartition,
     angular_separation_arcsec,
     angular_separation_arcsec_unit,
     canonicalize_sky_coords,
+    finalize_hats_catalog,
     objects_in_region_mask,
     partition_sky,
     sky_to_unit_vectors,
+    write_empty_parquet_region,
+    write_region_output,
 )
 
 
@@ -463,3 +481,365 @@ def test_hats_io_validation_and_leaf_import() -> None:
                 assert node.level == 1 and mod == "_validation"
             else:
                 assert not mod.startswith("emulynx") or mod == "emulynx._validation"
+
+
+def _make_writer_test_frame(
+    mode: str,
+    *,
+    object_ids: list[int] | None = None,
+    ras: list[float] | None = None,
+    decs: list[float] | None = None,
+) -> NestedFrame:
+    """Build populated, all-null, or 0-row NestedFrames with diverse Arrow/pandas/nested dtypes."""
+    cat_dt = pd.CategoricalDtype(categories=["sn", "agn"])
+    stamp_dt = pd.ArrowDtype(pa.list_(pa.float32()))
+    if mode == "empty":
+        nf = NestedFrame(
+            {
+                "object_id": pd.Series([], dtype=np.int64),
+                "ra": pd.Series([], dtype=np.float64),
+                "dec": pd.Series([], dtype=np.float64),
+                "opt_int": pd.Series([], dtype=pd.Int64Dtype()),
+                "opt_str": pd.Series([], dtype=pd.StringDtype()),
+                "opt_bool": pd.Series([], dtype=pd.BooleanDtype()),
+                "opt_cat": pd.Series([], dtype=cat_dt),
+            }
+        )
+        lc = pd.DataFrame(
+            {
+                "mjd": pd.Series([], dtype=np.float64),
+                "stamp": pd.Series([], dtype=stamp_dt),
+            }
+        )
+        bu = pd.DataFrame(
+            {
+                "obs_idx": pd.Series([], dtype=pd.Int64Dtype()),
+                "band": pd.Series([], dtype=pd.StringDtype()),
+            }
+        )
+        truth = pd.DataFrame({"truth_id": pd.Series([], dtype=np.int64)})
+        return nf.join_nested(lc, "lightcurve").join_nested(bu, "band_updates").join_nested(truth, "truth")
+
+    oids = object_ids if object_ids is not None else [10, 20]
+    ra_vals = ras if ras is not None else [15.0, 25.0]
+    dec_vals = decs if decs is not None else [5.0, -5.0]
+    n = len(oids)
+    idx = list(range(n))
+
+    if mode == "all_null":
+        nf = NestedFrame(
+            {
+                "object_id": pd.Series(oids, dtype=np.int64, index=idx),
+                "ra": pd.Series(ra_vals, dtype=np.float64, index=idx),
+                "dec": pd.Series(dec_vals, dtype=np.float64, index=idx),
+                "opt_int": pd.Series([pd.NA] * n, dtype=pd.Int64Dtype(), index=idx),
+                "opt_str": pd.Series([pd.NA] * n, dtype=pd.StringDtype(), index=idx),
+                "opt_bool": pd.Series([pd.NA] * n, dtype=pd.BooleanDtype(), index=idx),
+                "opt_cat": pd.Series([pd.NA] * n, dtype=cat_dt, index=idx),
+            },
+            index=idx,
+        )
+        lc = pd.DataFrame(
+            {
+                "mjd": pd.Series([60000.0 + i for i in range(n)], dtype=np.float64, index=idx),
+                "stamp": pd.Series(
+                    pa.array([None] * n, type=pa.list_(pa.float32())), dtype=stamp_dt, index=idx
+                ),
+            }
+        )
+        bu = pd.DataFrame(
+            {
+                "obs_idx": pd.Series([], dtype=pd.Int64Dtype()),
+                "band": pd.Series([], dtype=pd.StringDtype()),
+            }
+        )
+    else:
+        nf = NestedFrame(
+            {
+                "object_id": pd.Series(oids, dtype=np.int64, index=idx),
+                "ra": pd.Series(ra_vals, dtype=np.float64, index=idx),
+                "dec": pd.Series(dec_vals, dtype=np.float64, index=idx),
+                "opt_int": pd.Series([100 + i for i in range(n)], dtype=pd.Int64Dtype(), index=idx),
+                "opt_str": pd.Series([f"obj_{i}" for i in range(n)], dtype=pd.StringDtype(), index=idx),
+                "opt_bool": pd.Series([i % 2 == 0 for i in range(n)], dtype=pd.BooleanDtype(), index=idx),
+                "opt_cat": pd.Series(
+                    ["sn" if i % 2 == 0 else "agn" for i in range(n)], dtype=cat_dt, index=idx
+                ),
+            },
+            index=idx,
+        )
+        lc = pd.DataFrame(
+            {
+                "mjd": pd.Series([60000.0 + i for i in range(n)], dtype=np.float64, index=idx),
+                "stamp": pd.Series(
+                    pa.array(
+                        [[1.0, 2.0, 3.0] if i % 2 == 0 else None for i in range(n)],
+                        type=pa.list_(pa.float32()),
+                    ),
+                    dtype=stamp_dt,
+                    index=idx,
+                ),
+            }
+        )
+        bu = pd.DataFrame(
+            {
+                "obs_idx": pd.Series(list(range(n)), dtype=pd.Int64Dtype(), index=idx),
+                "band": pd.Series(["r" for _ in range(n)], dtype=pd.StringDtype(), index=idx),
+            }
+        )
+    truth = pd.DataFrame({"truth_id": pd.Series(list(range(n)), dtype=np.int64, index=idx)})
+    return nf.join_nested(lc, "lightcurve").join_nested(bu, "band_updates").join_nested(truth, "truth")
+
+
+def test_normalize_path_arg_and_write_region_parquet_roundtrip(
+    tmp_path: Path,
+    assert_parquet_matches_frame: Callable[..., None],
+) -> None:
+    """normalize_path_arg validates paths; Parquet writer handles schema alignment & fixed_size_list nulls."""
+    assert normalize_path_arg(tmp_path / "out", name="output_path") == tmp_path / "out"
+    assert normalize_path_arg(str(tmp_path / "out"), name="output_path") == tmp_path / "out"
+    for bad_type in (b"/tmp/out", 123, None):
+        with pytest.raises(TypeError, match="output_path"):
+            normalize_path_arg(bad_type, name="output_path")
+    for bad_str in ("", "   "):
+        with pytest.raises(ValueError, match="output_path"):
+            normalize_path_arg(bad_str, name="output_path")
+
+    f_pop = _make_writer_test_frame("pop", object_ids=[1, 2], ras=[10.0, 11.0], decs=[0.0, 1.0])
+    f_null = _make_writer_test_frame("all_null", object_ids=[3], ras=[20.0], decs=[-2.0])
+    f_empty = _make_writer_test_frame("empty")
+
+    survey_dir = tmp_path / "survey_parquet"
+    res_skip = write_region_output(f_empty, region=(0, 2), survey_dir=survey_dir, output_format="parquet")
+    assert res_skip == RegionWriteResult(
+        region=(0, 2), path=None, n_rows=0, file_bytes=0, skymap_pixels=None, skymap_counts=None
+    )
+    assert not survey_dir.exists()
+
+    res0 = write_region_output(f_pop, region=(0, 0), survey_dir=survey_dir, output_format="parquet")
+    res1 = write_region_output(f_null, region=(0, 1), survey_dir=survey_dir, output_format="parquet")
+    assert res0.path == survey_dir / "region_0_0.parquet" and res0.n_rows == 2
+    assert res1.path == survey_dir / "region_0_1.parquet" and res1.n_rows == 1
+    assert res0.file_bytes == res0.path.stat().st_size > 0
+    assert res1.file_bytes == res1.path.stat().st_size > 0
+    assert res0.skymap_pixels is None and res0.skymap_counts is None
+    assert list((survey_dir / ".tmp_write").iterdir()) == []
+
+    empty_dir = tmp_path / "survey_empty"
+    p_empty = write_empty_parquet_region(f_empty, survey_dir=empty_dir)
+    assert p_empty == empty_dir / "region_0_0.parquet" and p_empty.exists()
+
+    s0, s1, s_empty = pq.read_schema(res0.path), pq.read_schema(res1.path), pq.read_schema(p_empty)
+    assert s0.equals(s1) and s0.equals(s_empty)
+    assert_parquet_matches_frame([res0.path, res1.path], pd.concat([f_pop, f_null], ignore_index=True))
+    assert_parquet_matches_frame([p_empty], f_empty)
+
+    # Nullable fixed_size_list rejected (both top-level and nested in lightcurve), non-null accepted.
+    fsl_type = pa.list_(pa.float32(), 2)
+    nf_top_bad = NestedFrame(
+        {
+            "object_id": pd.Series([1, 2], dtype=np.int64),
+            "ra": pd.Series([10.0, 20.0], dtype=np.float64),
+            "dec": pd.Series([0.0, 0.0], dtype=np.float64),
+            "bad_fsl": pd.Series(pa.array([[1.0, 2.0], None], type=fsl_type), dtype=pd.ArrowDtype(fsl_type)),
+        }
+    )
+    with pytest.raises(ValueError, match="fixed_size_list"):
+        write_region_output(
+            nf_top_bad, region=(0, 0), survey_dir=tmp_path / "bad_top", output_format="parquet"
+        )
+
+    nf_nested_bad = NestedFrame(
+        {
+            "object_id": pd.Series([1, 2], dtype=np.int64),
+            "ra": pd.Series([10.0, 20.0], dtype=np.float64),
+            "dec": pd.Series([0.0, 0.0], dtype=np.float64),
+        }
+    ).join_nested(
+        pd.DataFrame(
+            {
+                "mjd": pd.Series([60000.0, 60001.0], index=[0, 1]),
+                "stamp_fsl": pd.Series(
+                    pa.array([[1.0, 2.0], None], type=fsl_type), dtype=pd.ArrowDtype(fsl_type), index=[0, 1]
+                ),
+            }
+        ),
+        "lightcurve",
+    )
+    with pytest.raises(ValueError, match="fixed_size_list"):
+        write_region_output(
+            nf_nested_bad, region=(0, 0), survey_dir=tmp_path / "bad_nested", output_format="parquet"
+        )
+
+    nf_fsl_ok = NestedFrame(
+        {
+            "object_id": pd.Series([1, 2], dtype=np.int64),
+            "ra": pd.Series([10.0, 20.0], dtype=np.float64),
+            "dec": pd.Series([0.0, 0.0], dtype=np.float64),
+            "ok_fsl": pd.Series(
+                pa.array([[1.0, 2.0], [3.0, 4.0]], type=fsl_type), dtype=pd.ArrowDtype(fsl_type)
+            ),
+        }
+    )
+    res_fsl_ok = write_region_output(
+        nf_fsl_ok, region=(0, 0), survey_dir=tmp_path / "ok_fsl", output_format="parquet"
+    )
+    assert res_fsl_ok.path is not None and pq.read_table(res_fsl_ok.path).num_rows == 2
+
+
+def test_hats_writer_spatial_index_skymaps_retry_remnants_and_empty_catalog(
+    tmp_path: Path,
+    assert_parquet_matches_frame: Callable[..., None],
+) -> None:
+    """HATS writer canonicalizes poles/wrap RA, sweeps .tmp_write/, writes valid skymaps & 0-row catalogs."""
+    assert HATS_SPATIAL_INDEX_COLUMN == "_healpix_29"
+    assert HATS_SPATIAL_INDEX_ORDER == 29
+    assert DEFAULT_HATS_SKYMAP_ORDER == 8
+
+    # Canonical owning order-0 pixel for North Pole (179.0, 90.0) and wrapped RA (360.0, 0.0).
+    ra_c_np, dec_c_np = canonicalize_sky_coords(np.array([179.0, 35.0]), np.array([90.0, 55.0]))
+    pole_pix = int(
+        cdshealpix.lonlat_to_healpix(
+            Longitude(ra_c_np[:1], unit=u.deg), Latitude(dec_c_np[:1], unit=u.deg), 0, num_threads=1
+        )[0]
+    )
+    # Place second object at a distinct position inside the same order-0 pixel as North Pole.
+    np_center_lon, np_center_lat = cdshealpix.healpix_to_lonlat(np.array([pole_pix]), 0, num_threads=1)
+    f_reg_pole = _make_writer_test_frame(
+        "pop",
+        object_ids=[10, 11],
+        ras=[179.0, float(np_center_lon.to_value(u.deg)[0])],
+        decs=[90.0, float(np_center_lat.to_value(u.deg)[0])],
+    )
+
+    ra_c_eq, dec_c_eq = canonicalize_sky_coords(np.array([360.0]), np.array([0.0]))
+    eq_pix = int(
+        cdshealpix.lonlat_to_healpix(
+            Longitude(ra_c_eq, unit=u.deg), Latitude(dec_c_eq, unit=u.deg), 1, num_threads=1
+        )[0]
+    )
+    assert (eq_pix >> 2) != pole_pix
+    f_reg_eq = _make_writer_test_frame("all_null", object_ids=[20], ras=[360.0], decs=[0.0])
+    f_empty = _make_writer_test_frame("empty")
+
+    survey_dir = tmp_path / "lsst_hats"
+    r_pole = write_region_output(
+        f_reg_pole,
+        region=(0, pole_pix),
+        survey_dir=survey_dir,
+        output_format="hats",
+        skymap_order=DEFAULT_HATS_SKYMAP_ORDER,
+    )
+    r_eq = write_region_output(
+        f_reg_eq,
+        region=(1, eq_pix),
+        survey_dir=survey_dir,
+        output_format="hats",
+        skymap_order=DEFAULT_HATS_SKYMAP_ORDER,
+    )
+    r_zero = write_region_output(
+        f_empty,
+        region=(1, (eq_pix + 1) % 48),
+        survey_dir=survey_dir,
+        output_format="hats",
+        skymap_order=DEFAULT_HATS_SKYMAP_ORDER,
+    )
+    assert r_pole.path is not None and r_eq.path is not None and r_zero.path is None
+
+    # Review Focus #2: _healpix_29 degrades to owning (order, pixel) and preserves object_id order.
+    for res, expected_oids in ((r_pole, [10, 11]), (r_eq, [20])):
+        assert res.path is not None
+        tbl = pq.ParquetFile(res.path).read()
+        assert tbl["object_id"].to_pylist() == expected_oids
+        hpx29 = tbl[HATS_SPATIAL_INDEX_COLUMN].to_numpy()
+        order, pix = res.region
+        assert np.all((hpx29 >> (2 * (29 - order))) == pix)
+        if res is r_pole:
+            # North Pole has higher _healpix_29 than pixel center, confirming object_id order is kept.
+            assert int(hpx29[0]) > int(hpx29[1])
+
+    # Review Focus #1: orphaned temp file in .tmp_write/ is swept before metadata discovery.
+    orphan = survey_dir / ".tmp_write" / "orphan.tmp"
+    orphan.write_bytes(b"truncated_not_parquet")
+    out_dir = finalize_hats_catalog(
+        survey_dir,
+        [r_eq, r_zero, r_pole],
+        catalog_name="lsst_hats",
+        skymap_order=DEFAULT_HATS_SKYMAP_ORDER,
+        builder="emulynx test",
+    )
+    assert out_dir == survey_dir
+    assert not (survey_dir / ".tmp_write").exists()
+    assert is_valid_catalog(survey_dir, strict=True)
+
+    cat = hats.read_hats(survey_dir)
+    assert cat.moc is not None
+    assert cat.catalog_info.catalog_type == CatalogType.OBJECT
+    assert cat.catalog_info.total_rows == 3
+    assert cat.catalog_info.healpix_column == HATS_SPATIAL_INDEX_COLUMN
+    assert cat.catalog_info.healpix_order == HATS_SPATIAL_INDEX_ORDER
+
+    all_ra = np.array([179.0, float(np_center_lon.to_value(u.deg)[0]), 360.0])
+    all_dec = np.array([90.0, float(np_center_lat.to_value(u.deg)[0]), 0.0])
+    ra_c, dec_c = canonicalize_sky_coords(all_ra, all_dec)
+    expected_hpx_sky = np.asarray(
+        cdshealpix.lonlat_to_healpix(
+            Longitude(ra_c, unit=u.deg),
+            Latitude(dec_c, unit=u.deg),
+            DEFAULT_HATS_SKYMAP_ORDER,
+            num_threads=1,
+        ),
+        dtype=np.int64,
+    )
+    expected_hist = pm.empty_histogram(DEFAULT_HATS_SKYMAP_ORDER)
+    uniq, cnts = np.unique(expected_hpx_sky, return_counts=True)
+    expected_hist[uniq] = cnts
+
+    pm_hist = file_io.read_fits_image(paths.get_point_map_file_pointer(survey_dir))
+    sm_hist = read_skymap(cat, DEFAULT_HATS_SKYMAP_ORDER)
+    assert np.array_equal(pm_hist, expected_hist)
+    assert np.array_equal(sm_hist, expected_hist)
+    assert cat.catalog_info.moc_sky_fraction == pytest.approx(float(np.mean(expected_hist > 0)))
+
+    # Region order (0, pole_pix) < (1, eq_pix) matches combined frame order.
+    combined = pd.concat([f_reg_pole, f_reg_eq], ignore_index=True)
+    assert_parquet_matches_frame([r_pole.path, r_eq.path], combined, is_hats=True)
+
+    # 0-object HATS catalog passes strict validation and opens cleanly in LSDB.
+    zero_dir = tmp_path / "lsst_zero"
+    finalize_hats_catalog(
+        zero_dir,
+        [],
+        catalog_name="lsst_zero",
+        empty_frame=f_empty,
+        skymap_order=DEFAULT_HATS_SKYMAP_ORDER,
+        builder="emulynx test",
+    )
+    assert is_valid_catalog(zero_dir, strict=True)
+    zcat = hats.read_hats(zero_dir)
+    assert zcat.catalog_info.total_rows == 0
+    assert zcat.catalog_info.moc_sky_fraction == 0.0
+    assert int(np.sum(file_io.read_fits_image(paths.get_point_map_file_pointer(zero_dir)))) == 0
+
+    # Zero lsdb runtime imports anywhere under src/emulynx/.
+    src_root = Path(__file__).resolve().parents[2] / "src" / "emulynx"
+    for py_file in src_root.rglob("*.py"):
+        file_tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(file_tree):
+            if isinstance(node, ast.Import):
+                assert all(not a.name.startswith("lsdb") for a in node.names), str(py_file)
+            elif isinstance(node, ast.ImportFrom):
+                assert not (node.module or "").startswith("lsdb"), str(py_file)
+
+    lsdb = pytest.importorskip("lsdb")
+    lcat = lsdb.open_catalog(survey_dir)
+    assert list(lcat.columns) == list(combined.columns)
+    lcat_df = lcat.compute()
+    assert lcat_df.index.name == HATS_SPATIAL_INDEX_COLUMN
+    assert len(lcat_df) == 3
+
+    lzero = lsdb.open_catalog(zero_dir)
+    assert list(lzero.columns) == list(f_empty.columns)
+    lzero_df = lzero.compute()
+    assert lzero_df.index.name == HATS_SPATIAL_INDEX_COLUMN
+    assert len(lzero_df) == 0

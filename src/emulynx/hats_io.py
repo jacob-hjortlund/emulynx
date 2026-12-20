@@ -1,36 +1,62 @@
-"""HATS HEALPix region partitioning, empty margin pixels, and spherical border utilities.
+"""HATS HEALPix region partitioning, spherical borders, and atomic Parquet/HATS catalog writers.
 
 This module is intentionally a strict leaf module (importing only ``emulynx._validation``)
 so ``stages``, ``scenes``, ``schema``, and ``emulate`` can share its spherical geometry,
-HEALPix order bounds, and partitioning primitives without circular imports.
+HEALPix order bounds, partitioning, and catalog-writing primitives without circular imports.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+import os
+import shutil
+import uuid
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
 
 import astropy.units as u
 import cdshealpix
 import hats.pixel_math as pm
 import hats.pixel_math.healpix_shim as hp
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 from astropy.coordinates import Latitude, Longitude
+from hats.catalog import CatalogType, PartitionInfo, TableProperties
+from hats.io import file_io, paths, write_parquet_metadata
+from hats.io.skymap import write_skymap
+from hats.pixel_math import HealpixPixel
+from hats.pixel_math.sparse_histogram import HistogramAggregator, SparseHistogram
+from nested_pandas import NestedFrame
 from numpy.typing import ArrayLike, NDArray
 
-from ._validation import coerce_float64_array, coerce_int64_array, require_float, require_int
+from ._validation import (
+    coerce_float64_array,
+    coerce_int64_array,
+    require_float,
+    require_int,
+    require_nonempty_str,
+)
 
 __all__ = [
+    "DEFAULT_HATS_SKYMAP_ORDER",
     "DEFAULT_MAX_HATS_ORDER",
+    "HATS_SPATIAL_INDEX_COLUMN",
+    "HATS_SPATIAL_INDEX_ORDER",
     "MAX_HATS_ORDER",
+    "RegionWriteResult",
     "SkyPartition",
     "angular_separation_arcsec",
     "angular_separation_arcsec_unit",
     "canonicalize_sky_coords",
+    "finalize_hats_catalog",
     "objects_in_region_mask",
     "partition_sky",
     "sky_to_unit_vectors",
+    "write_empty_parquet_region",
+    "write_region_output",
 ]
 
 DEFAULT_MAX_HATS_ORDER: int = 10
@@ -39,9 +65,19 @@ DEFAULT_MAX_HATS_ORDER: int = 10
 MAX_HATS_ORDER: int = 10
 """Hard upper cap on HEALPix order for dense HATS alignment histograms."""
 
+HATS_SPATIAL_INDEX_COLUMN: str = "_healpix_29"
+"""Standard HATS order-29 spatial index column name written into HATS partition files."""
+
+HATS_SPATIAL_INDEX_ORDER: int = 29
+"""HEALPix order of :data:`HATS_SPATIAL_INDEX_COLUMN`."""
+
+DEFAULT_HATS_SKYMAP_ORDER: int = 8
+"""Default minimum HEALPix order for HATS skymap FITS histograms."""
+
 _FULL_SKY_ARCSEC: float = 180.0 * 3600.0
 _MAX_CDSHEALPIX_ORDER: int = 29
 _STAGE2_BATCH_SIZE: int = 4096
+_TMP_WRITE_DIRNAME: str = ".tmp_write"
 
 # Scale-invariant analytic HEALPix bounds across all orders (0-29): worst-case distance
 # from a sheared polar-cap seam cell to outside its 1-ring is >= 0.673 * resol (> 0.5),
@@ -678,3 +714,330 @@ def partition_sky(
         region_scene_ids=region_scene_ids,
         empty_margin_regions=frozenset(empty_margin_regions),
     )
+
+
+@dataclass(frozen=True)
+class RegionWriteResult:
+    """Picklable metadata returned after writing one HEALPix region to disk.
+
+    Attributes
+    ----------
+    region : tuple of (int, int)
+        Target ``(healpix_order, healpix_pixel)`` identifier.
+    path : pathlib.Path or None
+        Committed Parquet path, or ``None`` if a 0-row region was skipped.
+    n_rows : int
+        Number of object rows written to ``path`` (``0`` if skipped).
+    file_bytes : int
+        Committed Parquet file size in bytes [B] (``0`` if skipped).
+    skymap_pixels : numpy.ndarray of int64 or None
+        Sorted unique HEALPix pixel indices at ``skymap_order`` (HATS mode only).
+    skymap_counts : numpy.ndarray of int64 or None
+        Object counts per entry of ``skymap_pixels`` (HATS mode only).
+    """
+
+    region: tuple[int, int]
+    path: Path | None
+    n_rows: int
+    file_bytes: int
+    skymap_pixels: NDArray[np.int64] | None
+    skymap_counts: NDArray[np.int64] | None
+
+
+def _type_contains_fixed_size_list(dtype: pa.DataType) -> bool:
+    """Return True if Arrow ``dtype`` is or contains a ``fixed_size_list`` type."""
+    if pa.types.is_fixed_size_list(dtype):
+        return True
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        return _type_contains_fixed_size_list(dtype.value_type)
+    if pa.types.is_struct(dtype):
+        return any(_type_contains_fixed_size_list(dtype[i].type) for i in range(dtype.num_fields))
+    if pa.types.is_dictionary(dtype):
+        return _type_contains_fixed_size_list(dtype.value_type)
+    return False
+
+
+def _check_no_null_fixed_size_list(arr: pa.Array, col_path: str) -> None:
+    """Raise ``ValueError`` if ``arr`` or any nested child has a nullable ``fixed_size_list``."""
+    dtype = arr.type
+    if pa.types.is_fixed_size_list(dtype):
+        if arr.null_count > 0:
+            raise ValueError(
+                f"Column {col_path!r} uses fixed_size_list ({dtype}) with {arr.null_count} null "
+                "value(s), which PyArrow cannot round-trip through Parquet; declare this column "
+                f"with variable-length pa.list_({dtype.value_type}) instead."
+            )
+        if _type_contains_fixed_size_list(dtype.value_type):
+            _check_no_null_fixed_size_list(arr.flatten(), col_path)
+    elif pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        if _type_contains_fixed_size_list(dtype.value_type):
+            _check_no_null_fixed_size_list(arr.flatten(), col_path)
+    elif pa.types.is_struct(dtype):
+        for i in range(dtype.num_fields):
+            field = dtype[i]
+            if _type_contains_fixed_size_list(field.type):
+                _check_no_null_fixed_size_list(arr.field(i), f"{col_path}.{field.name}")
+    elif pa.types.is_dictionary(dtype) and _type_contains_fixed_size_list(dtype.value_type):
+        _check_no_null_fixed_size_list(arr.dictionary, col_path)
+
+
+def _nested_frame_to_arrow_table(
+    frame: NestedFrame,
+    *,
+    add_healpix_29: bool = False,
+) -> tuple[pa.Table, NDArray[np.int64] | None]:
+    """Convert ``NestedFrame`` to a metadata-free Arrow table and optional canonical ``_healpix_29``."""
+    df_pa = frame.to_pandas(list_struct=False, large_list=False)
+    table = pa.Table.from_pandas(df_pa, preserve_index=False).replace_schema_metadata(None)
+    for col_idx, field in enumerate(table.schema):
+        if _type_contains_fixed_size_list(field.type):
+            for chunk in table.column(col_idx).chunks:
+                _check_no_null_fixed_size_list(chunk, field.name)
+
+    if not add_healpix_29:
+        return table, None
+
+    ra_c, dec_c = _canonicalize_1d_sky_coords(
+        frame["ra"], frame["dec"], caller="_nested_frame_to_arrow_table"
+    )
+    hpx29 = _radec_to_healpix_canon(HATS_SPATIAL_INDEX_ORDER, ra_c, dec_c)
+    table = table.append_column(HATS_SPATIAL_INDEX_COLUMN, pa.array(hpx29, type=pa.int64()))
+    return table, hpx29
+
+
+def _write_arrow_table_atomic(table: pa.Table, target_path: Path, *, tmp_dir: Path) -> int:
+    """Write ``table`` to a unique temp file in ``tmp_dir``, commit via ``os.replace``, return bytes."""
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = tmp_dir / f"{target_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    try:
+        pq.write_table(table, tmp_path)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return int(target_path.stat().st_size)
+
+
+def _remove_tmp_write_dir(survey_dir: Path) -> None:
+    """Remove the staging ``.tmp_write`` directory inside ``survey_dir`` if present."""
+    tmp_dir = survey_dir / _TMP_WRITE_DIRNAME
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+
+
+def write_region_output(
+    frame: NestedFrame,
+    *,
+    region: tuple[int, int],
+    survey_dir: Path,
+    output_format: Literal["parquet", "hats"],
+    skymap_order: int | None = None,
+) -> RegionWriteResult:
+    """Write one emulated HEALPix region to disk atomically in plain Parquet or HATS layout.
+
+    Empty regions (``len(frame) == 0``) are skipped without creating any files.
+    Unfinished writes are staged under ``<survey_dir>/.tmp_write/`` strictly outside
+    HATS ``dataset/`` and committed via ``os.replace``.
+
+    Parameters
+    ----------
+    frame : nested_pandas.NestedFrame
+        Emulated catalog rows belonging to ``region``, sorted by ascending ``object_id``.
+    region : tuple of (int, int)
+        Target ``(healpix_order, healpix_pixel)`` identifier.
+    survey_dir : pathlib.Path
+        Root output directory for this survey.
+    output_format : {'parquet', 'hats'}
+        Output layout format. ``'hats'`` appends canonical order-29 ``_healpix_29``
+        and returns sparse skymap counts at ``skymap_order``.
+    skymap_order : int, optional
+        HEALPix order for sparse skymap counts in ``'hats'`` mode (defaults to
+        :data:`DEFAULT_HATS_SKYMAP_ORDER`).
+
+    Returns
+    -------
+    RegionWriteResult
+        Lightweight metadata for coordinator aggregation and HATS finalization.
+
+    Raises
+    ------
+    ValueError
+        If ``output_format`` or ``skymap_order`` is invalid, coordinates are invalid,
+        or ``frame`` contains a nullable ``fixed_size_list`` column.
+    """
+    if output_format not in ("parquet", "hats"):
+        raise ValueError(f"output_format must be 'parquet' or 'hats', got {output_format!r}.")
+    if len(frame) == 0:
+        return RegionWriteResult(
+            region=region, path=None, n_rows=0, file_bytes=0, skymap_pixels=None, skymap_counts=None
+        )
+
+    tmp_dir = survey_dir / _TMP_WRITE_DIRNAME
+    if output_format == "parquet":
+        target = survey_dir / f"region_{region[0]}_{region[1]}.parquet"
+        table, _ = _nested_frame_to_arrow_table(frame, add_healpix_29=False)
+        n_bytes = _write_arrow_table_atomic(table, target, tmp_dir=tmp_dir)
+        return RegionWriteResult(
+            region=region,
+            path=target,
+            n_rows=len(frame),
+            file_bytes=n_bytes,
+            skymap_pixels=None,
+            skymap_counts=None,
+        )
+
+    eff_skymap_order = (
+        DEFAULT_HATS_SKYMAP_ORDER
+        if skymap_order is None
+        else require_int(
+            skymap_order,
+            name="skymap_order",
+            min_val=0,
+            max_val=HATS_SPATIAL_INDEX_ORDER,
+            exc_type=ValueError,
+        )
+    )
+    target = Path(
+        paths.new_pixel_catalog_file(survey_dir, HealpixPixel(region[0], region[1]), create_dirs=True).path
+    )
+    table, hpx29 = _nested_frame_to_arrow_table(frame, add_healpix_29=True)
+    assert hpx29 is not None
+    n_bytes = _write_arrow_table_atomic(table, target, tmp_dir=tmp_dir)
+    sky_pix = hpx29 >> (2 * (HATS_SPATIAL_INDEX_ORDER - eff_skymap_order))
+    uniq_pix, counts = np.unique(sky_pix, return_counts=True)
+    return RegionWriteResult(
+        region=region,
+        path=target,
+        n_rows=len(frame),
+        file_bytes=n_bytes,
+        skymap_pixels=np.asarray(uniq_pix, dtype=np.int64),
+        skymap_counts=np.asarray(counts, dtype=np.int64),
+    )
+
+
+def write_empty_parquet_region(empty_frame: NestedFrame, *, survey_dir: Path) -> Path:
+    """Write a canonical schema-bearing 0-row plain Parquet file at ``region_0_0.parquet``.
+
+    Parameters
+    ----------
+    empty_frame : nested_pandas.NestedFrame
+        Canonical 0-row ``NestedFrame`` carrying the full output schema.
+    survey_dir : pathlib.Path
+        Root output directory for this survey.
+
+    Returns
+    -------
+    pathlib.Path
+        Committed path ``<survey_dir>/region_0_0.parquet``.
+    """
+    target = survey_dir / "region_0_0.parquet"
+    table, _ = _nested_frame_to_arrow_table(empty_frame, add_healpix_29=False)
+    _write_arrow_table_atomic(table, target, tmp_dir=survey_dir / _TMP_WRITE_DIRNAME)
+    return target
+
+
+def finalize_hats_catalog(
+    survey_dir: Path,
+    region_results: Sequence[RegionWriteResult],
+    *,
+    catalog_name: str,
+    empty_frame: NestedFrame | None = None,
+    skymap_order: int = DEFAULT_HATS_SKYMAP_ORDER,
+    builder: str = "emulynx",
+) -> Path:
+    """Write HATS catalog metadata, partition info, skymaps, and properties for ``survey_dir``.
+
+    Sweeps any leftover ``.tmp_write/`` staging directory before generating
+    ``dataset/_metadata``, ``dataset/_common_metadata``, ``partition_info.csv``,
+    ``point_map.fits``, ``skymap.fits``, and ``hats.properties`` / ``properties``.
+    Supports both populated multi-order catalogs and 0-object catalogs.
+
+    Parameters
+    ----------
+    survey_dir : pathlib.Path
+        Root HATS catalog directory containing any already-written ``dataset/`` partitions.
+    region_results : sequence of RegionWriteResult
+        Per-region write metadata returned by :func:`write_region_output`.
+    catalog_name : str
+        Non-empty catalog name written into ``hats.properties``.
+    empty_frame : nested_pandas.NestedFrame, optional
+        Canonical 0-row ``NestedFrame`` required when ``region_results`` contains zero
+        written rows so schema-bearing ``_metadata`` and ``_common_metadata`` can be emitted.
+    skymap_order : int, default DEFAULT_HATS_SKYMAP_ORDER
+        HEALPix order matching the sparse histograms in ``region_results``.
+    builder : str, default 'emulynx'
+        Builder string recorded in HATS provenance metadata.
+
+    Returns
+    -------
+    pathlib.Path
+        Finalized HATS catalog directory ``survey_dir``.
+
+    Raises
+    ------
+    ValueError
+        If ``catalog_name`` or ``skymap_order`` is invalid, or if the catalog has zero
+        rows and ``empty_frame`` is ``None``.
+    """
+    cat_name = require_nonempty_str(catalog_name, name="catalog_name")
+    sky_order = require_int(
+        skymap_order, name="skymap_order", min_val=0, max_val=HATS_SPATIAL_INDEX_ORDER, exc_type=ValueError
+    )
+    survey_dir.mkdir(parents=True, exist_ok=True)
+    _remove_tmp_write_dir(survey_dir)
+
+    non_empty = sorted(
+        (r for r in region_results if r.path is not None and r.n_rows > 0),
+        key=lambda r: r.region,
+    )
+    pixels = [HealpixPixel(r.region[0], r.region[1]) for r in non_empty]
+    total_rows = sum(r.n_rows for r in non_empty)
+    max_rows = max((r.n_rows for r in non_empty), default=0)
+    max_bytes = max((r.file_bytes for r in non_empty), default=0)
+
+    if non_empty:
+        write_parquet_metadata(
+            survey_dir, order_by_healpix=True, create_thumbnail=False, create_metadata=True
+        )
+    else:
+        if empty_frame is None:
+            raise ValueError("empty_frame is required to finalize a 0-row HATS catalog.")
+        dataset_dir = survey_dir / "dataset"
+        dataset_dir.mkdir(parents=True, exist_ok=True)
+        empty_schema = _nested_frame_to_arrow_table(empty_frame, add_healpix_29=True)[0].schema
+        pq.write_metadata(empty_schema, dataset_dir / "_common_metadata")
+        pq.write_metadata(empty_schema, dataset_dir / "_metadata")
+
+    PartitionInfo(pixels).write_to_file(survey_dir / "partition_info.csv")
+
+    aggregator = HistogramAggregator(sky_order)
+    for res in non_empty:
+        if res.skymap_pixels is None or res.skymap_counts is None:
+            raise ValueError(
+                f"Region {res.region} is missing HATS skymap histogram arrays; "
+                "write partitions with output_format='hats'."
+            )
+        aggregator.add(SparseHistogram(res.skymap_pixels, res.skymap_counts, sky_order))
+    full_hist = aggregator.full_histogram
+    file_io.write_fits_image(full_hist, paths.get_point_map_file_pointer(survey_dir))
+    write_skymap(full_hist, survey_dir)
+
+    moc_sky_fraction = float(np.mean(full_hist > 0))
+    provenance = TableProperties.new_provenance_dict(survey_dir, builder=builder)
+    props = TableProperties(
+        catalog_name=cat_name,
+        catalog_type=CatalogType.OBJECT,
+        total_rows=total_rows,
+        ra_column="ra",
+        dec_column="dec",
+        healpix_column=HATS_SPATIAL_INDEX_COLUMN,
+        healpix_order=HATS_SPATIAL_INDEX_ORDER,
+        skymap_order=sky_order,
+        hats_max_rows=max_rows,
+        hats_max_bytes=max_bytes,
+        moc_sky_fraction=moc_sky_fraction,
+        **provenance,
+    )
+    props.to_properties_file(survey_dir)
+    return survey_dir
