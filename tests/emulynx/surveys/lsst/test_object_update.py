@@ -960,83 +960,38 @@ def test_object_update_band_blanking_no_duplicate_updates(
     run_update_visits: Callable[..., tuple[pd.DataFrame | None, Workspace, list[pd.DataFrame | None]]],
 ) -> None:
     """Aged-out bands blank to ndata=0 + 7 NaNs once with zero duplicate band_updates on later visits."""
-    visits = [
-        (
-            0,
-            0.0,
-            "g",
-            make_lsst_detections(
-                [10.0],
-                [0.0],
-                oids=[0],
-                obs_idx=0,
-                ra_err=[0.05],
-                dec_err=[0.05],
-                flux=[150.0],
-                fluxerr=[10.0],
-            ),
-        ),
-        (
-            1,
-            100.0,
-            "r",
-            make_lsst_detections(
-                [10.0],
-                [0.0],
-                oids=[0],
-                obs_idx=1,
-                ra_err=[0.05],
-                dec_err=[0.05],
-                flux=[200.0],
-                fluxerr=[10.0],
-            ),
-        ),
-        (
-            2,
-            400.0,
-            "r",
-            make_lsst_detections(
-                [10.0],
-                [0.0],
-                oids=[0],
-                obs_idx=2,
-                ra_err=[0.05],
-                dec_err=[0.05],
-                flux=[220.0],
-                fluxerr=[10.0],
-            ),
-        ),
-        (
-            3,
-            410.0,
-            "i",
-            make_lsst_detections(
-                [10.0],
-                [0.0],
-                oids=[0],
-                obs_idx=3,
-                ra_err=[0.05],
-                dec_err=[0.05],
-                flux=[180.0],
-                fluxerr=[10.0],
-            ),
-        ),
-        (
-            4,
-            420.0,
-            "z",
-            make_lsst_detections(
-                [10.0],
-                [0.0],
-                oids=[0],
-                obs_idx=4,
-                ra_err=[0.05],
-                dec_err=[0.05],
-                flux=[190.0],
-                fluxerr=[10.0],
-            ),
-        ),
-    ]
+
+    def _single_visits(
+        specs: list[tuple[int, float, str, float, float]],
+    ) -> list[tuple[int, float, str, pd.DataFrame]]:
+        return [
+            (
+                obs,
+                mjd,
+                band,
+                make_lsst_detections(
+                    [10.0],
+                    [0.0],
+                    oids=[0],
+                    obs_idx=obs,
+                    ra_err=[0.05],
+                    dec_err=[0.05],
+                    flux=[fl],
+                    fluxerr=[fe],
+                ),
+            )
+            for obs, mjd, band, fl, fe in specs
+        ]
+
+    visits = _single_visits(
+        [
+            (0, 0.0, "g", 150.0, 10.0),
+            (1, 100.0, "r", 200.0, 10.0),
+            (2, 400.0, "r", 220.0, 10.0),
+            (3, 410.0, "i", 180.0, 10.0),
+            (4, 420.0, "z", 190.0, 10.0),
+        ]
+    )
     objs_init = make_lsst_objects([0], [10.0], [0.0], default_err=0.05)
     out_objs, work, _ = run_update_visits(ObjectUpdate(history_window=360.0), visits, objs_init)
     assert out_objs is not None
@@ -1050,38 +1005,7 @@ def test_object_update_band_blanking_no_duplicate_updates(
         assert math.isnan(float(bu.loc[0, m]))
 
     # Mixed-validity band (ndata=0 with finite flux_min/max=100.0) still emits band_updates when aged out
-    mixed_visits = [
-        (
-            0,
-            0.0,
-            "g",
-            make_lsst_detections(
-                [10.0],
-                [0.0],
-                oids=[0],
-                obs_idx=0,
-                ra_err=[0.05],
-                dec_err=[0.05],
-                flux=[100.0],
-                fluxerr=[np.nan],
-            ),
-        ),
-        (
-            1,
-            400.0,
-            "r",
-            make_lsst_detections(
-                [10.0],
-                [0.0],
-                oids=[0],
-                obs_idx=1,
-                ra_err=[0.05],
-                dec_err=[0.05],
-                flux=[200.0],
-                fluxerr=[10.0],
-            ),
-        ),
-    ]
+    mixed_visits = _single_visits([(0, 0.0, "g", 100.0, np.nan), (1, 400.0, "r", 200.0, 10.0)])
     out_mix, work_mix, _ = run_update_visits(ObjectUpdate(history_window=360.0), mixed_visits, objs_init)
     assert out_mix is not None and math.isnan(float(out_mix.loc[0, "g_flux_min"]))
     bu_mix = _concat_band_updates(work_mix)

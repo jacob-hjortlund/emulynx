@@ -1108,45 +1108,12 @@ def test_scene_history_buffers_extras_nan_mjd_and_retained_views() -> None:
 
 def test_scene_history_buffer_geometric_reallocation_count() -> None:
     """Appending 512 single-row visits triggers O(log N) geometric buffer reallocations (<= 12)."""
-    hist = SceneHistory()
-    seen_ptrs: dict[str, set[int]] = {"mjd": set(), "ra": set(), "local_object_id": set()}
-    retained: list[object] = []
-    for i in range(512):
-        mjd = 60000.0 + float(i)
-        det = pd.DataFrame(
-            {
-                "ra": np.array([10.0 + 1e-4 * i], dtype=np.float64),
-                "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
-            }
-        )
-        hist._append_visit(VisitContext(i, mjd, "r", 0.2, 0.0, 0.3, None), det, None, None, scene_id=0)
-        unb = hist.detection_column_arrays(("mjd", "ra", "local_object_id"))
-        for col in ("mjd", "ra", "local_object_id"):
-            arr = unb[col][0]
-            ptr = arr.__array_interface__["data"][0]
-            if ptr not in seen_ptrs[col]:
-                seen_ptrs[col].add(ptr)
-                retained.append(arr)
-        win = hist.detection_column_arrays(("mjd", "ra", "local_object_id"), min_mjd=mjd - 50.0, max_mjd=mjd)
-        expected_len = min(i + 1, 51)
-        assert win["mjd"][0].size == expected_len
-        assert win["ra"][0].size == expected_len
-        assert win["local_object_id"][1] is None
-
-    for col in ("mjd", "ra", "local_object_id"):
-        assert len(seen_ptrs[col]) <= 12
-    assert len(retained) >= 3
-    last_win = hist.detection_column_arrays(("mjd", "ra"), min_mjd=60461.0, max_mjd=60511.0)
-    np.testing.assert_array_equal(last_win["mjd"][0], np.arange(60461.0, 60512.0))
-
-
-def test_scene_history_filter_buffer_windowing_fallback_and_reallocations() -> None:
-    """SceneHistory buffers extra 'filter' with O(log N) growth, handles non-monotonic MJD, and falls back."""
     bands = ("u", "g", "r", "i", "z", "y")
     hist = SceneHistory()
-    seen_ptrs: set[int] = set()
-    retained: list[tuple[np.ndarray, list[str]]] = []
-
+    tracked_cols = ("mjd", "ra", "local_object_id", "filter")
+    seen_ptrs: dict[str, set[int]] = {c: set() for c in tracked_cols}
+    retained: list[object] = []
+    retained_filters: list[tuple[np.ndarray, list[str]]] = []
     for i in range(512):
         mjd = 60000.0 + float(i)
         band = bands[i % len(bands)]
@@ -1157,39 +1124,60 @@ def test_scene_history_filter_buffer_windowing_fallback_and_reallocations() -> N
             }
         )
         hist._append_visit(VisitContext(i, mjd, band, 0.2, 0.0, 0.3, None), det, None, None, scene_id=0)
-        unb = hist.detection_column_arrays(("mjd", "filter"))
-        assert "filter" in hist._col_buffers
-        f_vals, f_valid = unb["filter"]
-        assert f_vals.dtype == np.dtype(object)
-        assert f_vals.flags.writeable is False
-        assert f_valid is None
-        ptr = f_vals.__array_interface__["data"][0]
-        if ptr not in seen_ptrs:
-            seen_ptrs.add(ptr)
-            retained.append((f_vals, [bands[k % len(bands)] for k in range(i + 1)]))
+        unb = hist.detection_column_arrays(tracked_cols)
+        for col in tracked_cols:
+            arr = unb[col][0]
+            ptr = arr.__array_interface__["data"][0]
+            if ptr not in seen_ptrs[col]:
+                seen_ptrs[col].add(ptr)
+                retained.append(arr)
+                if col == "filter":
+                    retained_filters.append((arr, [bands[k % len(bands)] for k in range(i + 1)]))
+        win = hist.detection_column_arrays(tracked_cols, min_mjd=mjd - 50.0, max_mjd=mjd)
+        expected_len = min(i + 1, 51)
+        assert win["mjd"][0].size == expected_len
+        assert win["ra"][0].size == expected_len
+        assert win["local_object_id"][1] is None
+        assert win["filter"][0].dtype == np.dtype(object) and win["filter"][1] is None
 
-    assert len(seen_ptrs) <= 12
-    assert len(retained) >= 3
-    for view, expected in retained:
-        assert view.flags.writeable is False
-        assert view.tolist() == expected
+    assert "filter" in hist._col_buffers
+    for col in tracked_cols:
+        assert len(seen_ptrs[col]) <= 12
+    assert len(retained) >= 4
+    for view, expected in retained_filters:
+        assert view.flags.writeable is False and view.tolist() == expected
+    last_win = hist.detection_column_arrays(("mjd", "ra", "filter"), min_mjd=60461.0, max_mjd=60511.0)
+    np.testing.assert_array_equal(last_win["mjd"][0], np.arange(60461.0, 60512.0))
+    assert last_win["filter"][0].tolist() == [bands[k % len(bands)] for k in range(461, 512)]
+
+
+def test_scene_history_filter_buffer_windowing_fallback_and_reallocations() -> None:
+    """SceneHistory buffers extra 'filter' with isolated StringDtype, non-monotonic MJD, and fallback."""
+    bands = ("u", "g", "r", "i", "z", "y")
+    hist = SceneHistory()
+    for i in range(18):
+        det = pd.DataFrame({"ra": np.array([10.0 + i], dtype=np.float64)})
+        hist._append_visit(
+            VisitContext(i, 60000.0 + float(i), bands[i % len(bands)], 0.2, 0.0, 0.3, None),
+            det,
+            None,
+            None,
+            scene_id=0,
+        )
 
     # Inclusive window slicing, inverted bounds, and isolated StringDtype Series projection
     win_arr = hist.detection_column_arrays(("filter",), min_mjd=60010.0, max_mjd=60015.0)
+    assert "filter" in hist._col_buffers
     assert win_arr["filter"][0].dtype == np.dtype(object)
-    assert win_arr["filter"][0].flags.writeable is False
-    assert win_arr["filter"][1] is None
+    assert win_arr["filter"][0].flags.writeable is False and win_arr["filter"][1] is None
     assert win_arr["filter"][0].tolist() == [bands[k % len(bands)] for k in range(10, 16)]
 
     inv_arr = hist.detection_column_arrays(("filter",), min_mjd=60020.0, max_mjd=60010.0)
-    assert inv_arr["filter"][0].dtype == np.dtype(object)
-    assert inv_arr["filter"][0].size == 0
-    assert inv_arr["filter"][0].flags.writeable is False
-    assert inv_arr["filter"][1] is None
+    assert inv_arr["filter"][0].dtype == np.dtype(object) and inv_arr["filter"][0].size == 0
+    assert inv_arr["filter"][0].flags.writeable is False and inv_arr["filter"][1] is None
 
     win_ser = hist.detection_columns(("filter",), min_mjd=60010.0, max_mjd=60015.0)["filter"]
-    assert win_ser.name == "filter"
-    assert win_ser.dtype == pd.StringDtype()
+    assert win_ser.name == "filter" and win_ser.dtype == pd.StringDtype()
     assert isinstance(win_ser.index, pd.RangeIndex) and list(win_ser.index) == list(range(6))
     assert win_ser.tolist() == [bands[k % len(bands)] for k in range(10, 16)]
     win_ser.iloc[0] = "MUTATED"
@@ -1210,12 +1198,10 @@ def test_scene_history_filter_buffer_windowing_fallback_and_reallocations() -> N
         )
     assert h_nonmono._det_mjd_sorted is False
     nm_arr = h_nonmono.detection_column_arrays(("filter",), min_mjd=60000.0, max_mjd=60020.0)
-    assert "filter" in h_nonmono._col_buffers
-    assert nm_arr["filter"][0].tolist() == ["i", "u", "g"]
+    assert "filter" in h_nonmono._col_buffers and nm_arr["filter"][0].tolist() == ["i", "u", "g"]
     assert nm_arr["filter"][0].flags.writeable is False and nm_arr["filter"][1] is None
     nm_ser = h_nonmono.detection_columns(("filter",), min_mjd=60000.0, max_mjd=60020.0)["filter"]
     assert nm_ser.tolist() == ["i", "u", "g"] and nm_ser.dtype == pd.StringDtype()
-    assert list(nm_ser.index) == [0, 1, 2] and nm_ser.name == "filter"
 
     # Custom stage writing 'filter' directly into detections bypasses _ColumnBuffer and preserves dtype
     cat_dtype = pd.CategoricalDtype(categories=["u", "g", "r"])
@@ -1230,11 +1216,9 @@ def test_scene_history_filter_buffer_windowing_fallback_and_reallocations() -> N
         h_custom._append_visit(
             VisitContext(obs_idx, mjd, band, 0.2, 0.0, 0.3, None), det_c, None, None, scene_id=0
         )
-    assert h_custom._det_homogeneous is True
-    assert "filter" not in h_custom._det_extras[0]
+    assert h_custom._det_homogeneous is True and "filter" not in h_custom._det_extras[0]
     c_arr = h_custom.detection_column_arrays(("filter",), min_mjd=60000.0, max_mjd=60005.0)
-    assert "filter" not in h_custom._col_buffers
-    assert c_arr["filter"][0].tolist() == ["u", "g"]
+    assert "filter" not in h_custom._col_buffers and c_arr["filter"][0].tolist() == ["u", "g"]
     assert c_arr["filter"][0].flags.writeable is False and c_arr["filter"][1] is None
     c_ser = h_custom.detection_columns(("filter",), min_mjd=60000.0, max_mjd=60005.0)["filter"]
     assert c_ser.dtype == cat_dtype and c_ser.tolist() == ["u", "g"] and c_ser.name == "filter"

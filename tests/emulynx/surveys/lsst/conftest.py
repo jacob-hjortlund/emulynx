@@ -10,11 +10,24 @@ import numpy as np
 import pandas as pd
 import pytest
 from lightcurvelynx.survey_info import SurveyInfo
+from nested_pandas import NestedFrame
 
 from emulynx.hats_io import _canonicalize_validated_arrays, _sky_to_unit_vectors_canon
 from emulynx.sampler import _sky_to_tangent_validated, _tangent_to_sky_validated
 from emulynx.surveys.lsst import BipartiteAssociation, NearestNeighbourAssociation, ObjectUpdate
+from emulynx.surveys.lsst.summaries import BAND_FLUX_METRICS, LSST_BANDS
 from emulynx.workspace import VisitContext, Workspace, _safe_concat_frames
+
+LSST_DIA_OBJECT_COLS: tuple[str, ...] = (
+    "ra",
+    "dec",
+    "ra_err",
+    "dec_err",
+    "n_detections",
+    "first_mjd",
+    "last_mjd",
+    *(f"{b}_{m}" for b in LSST_BANDS for m in BAND_FLUX_METRICS),
+)
 
 
 def _make_lsst_visit(
@@ -226,7 +239,17 @@ def _oracle_mean_position(
     ra_c, dec_c = _canonicalize_validated_arrays(
         np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
     )
-    if ra_err is None or dec_err is None:
+    use_unweighted = ra_err is None or dec_err is None
+    if not use_unweighted:
+        assert ra_err is not None and dec_err is not None
+        rev, dev = np.asarray(ra_err, dtype=np.float64), np.asarray(dec_err, dtype=np.float64)
+        good = np.isfinite(rev) & (rev > 0.0) & np.isfinite(dev) & (dev > 0.0)
+        n_good = int(np.count_nonzero(good))
+        if n_good == 1:
+            idx = int(np.flatnonzero(good)[0])
+            return float(ra_c[idx]), float(dec_c[idx]), float(rev[idx]), float(dev[idx])
+        use_unweighted = n_good == 0
+    if use_unweighted:
         s = _sky_to_unit_vectors_canon(ra_c, dec_c).sum(axis=0)
         r0a, d0a = _canonicalize_validated_arrays(
             np.array([math.degrees(math.atan2(s[1], s[0]))]),
@@ -240,12 +263,6 @@ def _oracle_mean_position(
             float(np.std(dx, ddof=1)) / math.sqrt(len(ra_c)),
             float(np.std(dy, ddof=1)) / math.sqrt(len(ra_c)),
         )
-    rev, dev = np.asarray(ra_err, dtype=np.float64), np.asarray(dec_err, dtype=np.float64)
-    good = np.isfinite(rev) & (rev > 0.0) & np.isfinite(dev) & (dev > 0.0)
-    n_good = int(np.count_nonzero(good))
-    if n_good == 1:
-        idx = int(np.flatnonzero(good)[0])
-        return float(ra_c[idx]), float(dec_c[idx]), float(rev[idx]), float(dev[idx])
     ra_v, dec_v, rev_v, dev_v = ra_c[good], dec_c[good], rev[good], dev[good]
     s = _sky_to_unit_vectors_canon(ra_v, dec_v).sum(axis=0)
     r0a, d0a = _canonicalize_validated_arrays(
@@ -270,10 +287,35 @@ def _oracle_mean_position(
     )
 
 
+def _assert_final_object_state_matches(
+    expanded: NestedFrame,
+    top_frame: NestedFrame,
+    *,
+    cols: tuple[str, ...] = LSST_DIA_OBJECT_COLS,
+) -> None:
+    """Assert each object's final ``object_state`` row matches top-level ``DIAObject`` columns exactly."""
+    assert len(expanded) == len(top_frame)
+    for i in range(len(expanded)):
+        last_row = expanded["object_state"].iloc[i].iloc[-1]
+        for col in cols:
+            got, exp = last_row[col], top_frame[col].iloc[i]
+            if pd.isna(exp):
+                assert pd.isna(got), f"Row {i} col {col!r}: expected NA, got {got!r}"
+            else:
+                assert not pd.isna(got), f"Row {i} col {col!r}: expected {exp!r}, got NA"
+                assert got == exp
+
+
 @pytest.fixture
 def oracle_mean_position() -> Callable[..., tuple[float, float, float, float]]:
     """Return the independent reference MeanDiaPosition oracle for LSST tests."""
     return _oracle_mean_position
+
+
+@pytest.fixture
+def assert_final_object_state_matches() -> Callable[..., None]:
+    """Return a helper verifying final ``object_state`` snapshots match top-level ``DIAObject`` columns."""
+    return _assert_final_object_state_matches
 
 
 @pytest.fixture
