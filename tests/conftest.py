@@ -383,7 +383,7 @@ def make_survey_info() -> Callable[..., SurveyInfo]:
     def _factory(
         name: str = "lsst",
         *,
-        n_visits: int = 2,
+        n_visits: int | None = None,
         pixel_scale: float = 0.2,
         ra_center: float = 180.0,
         dec_center: float = 0.0,
@@ -391,8 +391,16 @@ def make_survey_info() -> Callable[..., SurveyInfo]:
         filters: Sequence[str] | None = None,
         seeing: float | Sequence[float] = 0.8,
         noise_err: float | None = 10.0,
+        times: Sequence[float] | None = None,
     ) -> SurveyInfo:
-        if n_visits == 0:
+        if n_visits is None:
+            resolved_n = len(times) if times is not None else 2
+        else:
+            resolved_n = n_visits
+            if times is not None and len(times) != resolved_n:
+                raise ValueError(f"len(times)={len(times)} must match n_visits={resolved_n}.")
+
+        if resolved_n == 0:
             table = pd.DataFrame(
                 {
                     "ra": pd.Series([], dtype=np.float64),
@@ -406,20 +414,25 @@ def make_survey_info() -> Callable[..., SurveyInfo]:
             band_names: tuple[str, ...] = ("r", "g") if filters is None else tuple(dict.fromkeys(filters))
         else:
             seeing_arr = (
-                np.full(n_visits, float(seeing), dtype=np.float64)
+                np.full(resolved_n, float(seeing), dtype=np.float64)
                 if isinstance(seeing, int | float)
                 else np.asarray(seeing, dtype=np.float64)
             )
             psf_footprint = GAUSS_EFF_AREA2FWHM_SQ * (seeing_arr / pixel_scale) ** 2
             flt_list = (
-                ["r" if i % 2 == 0 else "g" for i in range(n_visits)] if filters is None else list(filters)
+                ["r" if i % 2 == 0 else "g" for i in range(resolved_n)] if filters is None else list(filters)
             )
-            rot_list = [0.0] * n_visits if rotation is None else list(rotation)
+            rot_list = [0.0] * resolved_n if rotation is None else list(rotation)
+            time_list = (
+                [60000.0 + float(i) for i in range(resolved_n)]
+                if times is None
+                else [float(t) for t in times]
+            )
             table = pd.DataFrame(
                 {
-                    "ra": [ra_center + 0.01 * i for i in range(n_visits)],
-                    "dec": [dec_center for _ in range(n_visits)],
-                    "time": [60000.0 + float(i) for i in range(n_visits)],
+                    "ra": [ra_center + 0.01 * i for i in range(resolved_n)],
+                    "dec": [dec_center for _ in range(resolved_n)],
+                    "time": time_list,
                     "filter": flt_list,
                     "seeing": seeing_arr,
                     "psf_footprint": psf_footprint,

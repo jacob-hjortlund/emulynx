@@ -20,7 +20,12 @@ from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.sampler import FWHM_TO_SIGMA, KeyedSampler, _sky_to_tangent_validated
 from emulynx.scenes import FriendsOfFriendsScenes
 from emulynx.stages import DetectionStage, ObjectUpdateStage, SceneStage, Stage
-from emulynx.surveys.lsst import BipartiteAssociation, NearestNeighbourAssociation, ObjectUpdate
+from emulynx.surveys.lsst import (
+    BipartiteAssociation,
+    ForcedSelection,
+    NearestNeighbourAssociation,
+    ObjectUpdate,
+)
 from emulynx.surveys.lsst._common import _score_pass_mask, _score_pass_mask_array
 from emulynx.tabular import GaussianCandidates, GaussianDetection
 from emulynx.workspace import VisitContext, Workspace
@@ -92,7 +97,10 @@ def test_association_constructor_validation_and_properties(simple_survey_info: S
     assert bp_p.new_object_min_score == -0.2
 
 
-@pytest.mark.parametrize("stage", [NearestNeighbourAssociation(), BipartiteAssociation(), ObjectUpdate()])
+@pytest.mark.parametrize(
+    "stage",
+    [NearestNeighbourAssociation(), BipartiteAssociation(), ObjectUpdate(), ForcedSelection()],
+)
 def test_lsst_stages_malformed_workspace_validation(
     stage: Stage,
     simple_survey_info: SurveyInfo,

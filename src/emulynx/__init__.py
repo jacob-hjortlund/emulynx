@@ -29,7 +29,7 @@ from .stages import (
     StaticLightStage,
     TemplatesStage,
 )
-from .tabular import GaussianCandidates, GaussianDetection, GaussianMeasurement
+from .tabular import GaussianCandidates, GaussianDetection, GaussianForced, GaussianMeasurement
 from .vetting import (
     ConstantVettingModel,
     DetectionDraws,
@@ -71,6 +71,7 @@ __all__ = [
     "FriendsOfFriendsScenes",
     "GaussianCandidates",
     "GaussianDetection",
+    "GaussianForced",
     "GaussianMeasurement",
     "GaussianPSFModel",
     "KeyedSampler",

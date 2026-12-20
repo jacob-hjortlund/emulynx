@@ -37,7 +37,7 @@ def test_template_placeholders_removed() -> None:
 
 
 def test_top_level_exports() -> None:
-    """Top-level package exports the full PR 1-5 public API surface."""
+    """Top-level package exports the survey-neutral public API surface."""
     expected = {
         "__version__",
         "ClassRound",
@@ -75,6 +75,7 @@ def test_top_level_exports() -> None:
         "DetectionRowRef",
         "GaussianCandidates",
         "GaussianDetection",
+        "GaussianForced",
         "GaussianMeasurement",
         "GaussianPSFModel",
         "ObjectRowRef",
