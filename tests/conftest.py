@@ -456,6 +456,22 @@ def make_survey_info() -> Callable[..., SurveyInfo]:
     return _factory
 
 
+def _to_combined_pa_array(series: pd.Series) -> pa.Array:
+    """Convert a pandas/Arrow-backed Series into a single contiguous Arrow array."""
+    arr = pa.array(series.array)
+    return arr.combine_chunks() if isinstance(arr, pa.ChunkedArray) else arr
+
+
+def _assert_expand_object_state_equal(actual: NestedFrame, expected: NestedFrame) -> None:
+    """Assert ``expand_object_state`` yields identical dtype and Arrow values for two frames."""
+    from emulynx.surveys.lsst import expand_object_state
+
+    exp_actual = expand_object_state(actual)["object_state"]
+    exp_expected = expand_object_state(expected)["object_state"]
+    assert exp_actual.dtype == exp_expected.dtype
+    assert _to_combined_pa_array(exp_actual).equals(_to_combined_pa_array(exp_expected))
+
+
 def _assert_emulated_catalogs_equal(
     left: NestedFrame,
     right: NestedFrame,
@@ -486,12 +502,8 @@ def _assert_emulated_catalogs_equal(
     )
     for ncol in nested_cols:
         assert l_ord[ncol].dtype == r_ord[ncol].dtype
-        arr_l = pa.array(l_ord[ncol].array)
-        arr_r = pa.array(r_ord[ncol].array)
-        if isinstance(arr_l, pa.ChunkedArray):
-            arr_l = arr_l.combine_chunks()
-        if isinstance(arr_r, pa.ChunkedArray):
-            arr_r = arr_r.combine_chunks()
+        arr_l = _to_combined_pa_array(l_ord[ncol])
+        arr_r = _to_combined_pa_array(r_ord[ncol])
         if ncol == "truth" and ignore_truth_ids:
             assert arr_l.type == arr_r.type and len(arr_l) == len(arr_r)
             for i in range(len(l_ord)):
@@ -580,18 +592,13 @@ def _assert_parquet_matches_frame(
             mem_frame["lightcurve"].nest.columns
         )
     ):
-        from emulynx.surveys.lsst import expand_object_state
+        _assert_expand_object_state_equal(disk_check, mem_frame)
 
-        exp_mem = expand_object_state(mem_frame)["object_state"]
-        exp_disk = expand_object_state(disk_check)["object_state"]
-        assert exp_disk.dtype == exp_mem.dtype
-        arr_mem = pa.array(exp_mem.array)
-        arr_disk = pa.array(exp_disk.array)
-        if isinstance(arr_mem, pa.ChunkedArray):
-            arr_mem = arr_mem.combine_chunks()
-        if isinstance(arr_disk, pa.ChunkedArray):
-            arr_disk = arr_disk.combine_chunks()
-        assert arr_disk.equals(arr_mem)
+
+@pytest.fixture
+def assert_expand_object_state_equal() -> Callable[[NestedFrame, NestedFrame], None]:
+    """Return a helper asserting ``expand_object_state`` matches exactly between two frames."""
+    return _assert_expand_object_state_equal
 
 
 @pytest.fixture

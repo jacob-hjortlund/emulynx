@@ -26,6 +26,7 @@ from hats.io.validation import is_valid_catalog
 from hats.pixel_math.healpix_pixel import HealpixPixel
 from hats.pixel_tree.pixel_tree import PixelTree
 from nested_pandas import NestedFrame
+from numpy.typing import ArrayLike, NDArray
 
 from emulynx._validation import normalize_path_arg
 from emulynx.hats_io import (
@@ -484,6 +485,17 @@ def test_hats_io_validation_and_leaf_import() -> None:
                 assert not mod.startswith("emulynx") or mod == "emulynx._validation"
 
 
+def _canon_healpix(ra: ArrayLike, dec: ArrayLike, order: int) -> NDArray[np.int64]:
+    """Canonicalize ``(ra, dec)`` and compute nested HEALPix indices at ``order``."""
+    ra_c, dec_c = canonicalize_sky_coords(ra, dec)
+    return np.asarray(
+        cdshealpix.lonlat_to_healpix(
+            Longitude(ra_c, unit=u.deg), Latitude(dec_c, unit=u.deg), order, num_threads=1
+        ),
+        dtype=np.int64,
+    )
+
+
 def _make_writer_test_frame(
     mode: str,
     *,
@@ -671,12 +683,7 @@ def test_hats_writer_spatial_index_skymaps_retry_remnants_and_empty_catalog(
 ) -> None:
     """HATS writer canonicalizes poles/wrap RA, sweeps .tmp_write/, writes valid skymaps & 0-row catalogs."""
     # Canonical owning order-0 pixel for North Pole (179, 90), South Pole (213, -90), and wrapped RA (360, 0).
-    ra_c_np, dec_c_np = canonicalize_sky_coords(np.array([179.0]), np.array([90.0]))
-    pole_pix = int(
-        cdshealpix.lonlat_to_healpix(
-            Longitude(ra_c_np, unit=u.deg), Latitude(dec_c_np, unit=u.deg), 0, num_threads=1
-        )[0]
-    )
+    pole_pix = int(_canon_healpix(np.array([179.0]), np.array([90.0]), 0)[0])
     np_center_lon, np_center_lat = cdshealpix.healpix_to_lonlat(np.array([pole_pix]), 0, num_threads=1)
     f_reg_pole = _make_writer_test_frame(
         "pop",
@@ -685,20 +692,10 @@ def test_hats_writer_spatial_index_skymaps_retry_remnants_and_empty_catalog(
         decs=[90.0, float(np_center_lat.to_value(u.deg)[0])],
     )
 
-    ra_c_sp, dec_c_sp = canonicalize_sky_coords(np.array([213.0]), np.array([-90.0]))
-    sp_pix = int(
-        cdshealpix.lonlat_to_healpix(
-            Longitude(ra_c_sp, unit=u.deg), Latitude(dec_c_sp, unit=u.deg), 0, num_threads=1
-        )[0]
-    )
+    sp_pix = int(_canon_healpix(np.array([213.0]), np.array([-90.0]), 0)[0])
     f_reg_sp = _make_writer_test_frame("pop", object_ids=[15], ras=[213.0], decs=[-90.0])
 
-    ra_c_eq, dec_c_eq = canonicalize_sky_coords(np.array([360.0]), np.array([0.0]))
-    eq_pix = int(
-        cdshealpix.lonlat_to_healpix(
-            Longitude(ra_c_eq, unit=u.deg), Latitude(dec_c_eq, unit=u.deg), 1, num_threads=1
-        )[0]
-    )
+    eq_pix = int(_canon_healpix(np.array([360.0]), np.array([0.0]), 1)[0])
     assert (eq_pix >> 2) not in (pole_pix, sp_pix)
     f_reg_eq = _make_writer_test_frame("all_null", object_ids=[20], ras=[360.0], decs=[0.0])
     f_empty = _make_writer_test_frame("empty")
@@ -785,16 +782,7 @@ def test_hats_writer_spatial_index_skymaps_retry_remnants_and_empty_catalog(
 
     all_ra = np.array([179.0, float(np_center_lon.to_value(u.deg)[0]), 213.0, 360.0])
     all_dec = np.array([90.0, float(np_center_lat.to_value(u.deg)[0]), -90.0, 0.0])
-    ra_c, dec_c = canonicalize_sky_coords(all_ra, all_dec)
-    expected_hpx_sky = np.asarray(
-        cdshealpix.lonlat_to_healpix(
-            Longitude(ra_c, unit=u.deg),
-            Latitude(dec_c, unit=u.deg),
-            DEFAULT_HATS_SKYMAP_ORDER,
-            num_threads=1,
-        ),
-        dtype=np.int64,
-    )
+    expected_hpx_sky = _canon_healpix(all_ra, all_dec, DEFAULT_HATS_SKYMAP_ORDER)
     expected_hist = pm.empty_histogram(DEFAULT_HATS_SKYMAP_ORDER)
     uniq, cnts = np.unique(expected_hpx_sky, return_counts=True)
     expected_hist[uniq] = cnts

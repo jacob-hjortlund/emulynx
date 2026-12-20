@@ -7,7 +7,6 @@ HEALPix order bounds, partitioning, and catalog-writing primitives without circu
 
 from __future__ import annotations
 
-import logging
 import math
 import os
 import shutil
@@ -79,7 +78,6 @@ _FULL_SKY_ARCSEC: float = 180.0 * 3600.0
 _MAX_CDSHEALPIX_ORDER: int = 29
 _STAGE2_BATCH_SIZE: int = 4096
 _TMP_WRITE_DIRNAME: str = ".tmp_write"
-_LOGGER = logging.getLogger(__name__)
 
 # Scale-invariant analytic HEALPix bounds across all orders (0-29): worst-case distance
 # from a sheared polar-cap seam cell to outside its 1-ring is >= 0.673 * resol (> 0.5),
@@ -763,16 +761,13 @@ def _type_contains_fixed_size_list(dtype: pa.DataType) -> bool:
 def _check_no_null_fixed_size_list(arr: pa.Array, col_path: str) -> None:
     """Raise ``ValueError`` if ``arr`` or any nested child has a nullable ``fixed_size_list``."""
     dtype = arr.type
-    if pa.types.is_fixed_size_list(dtype):
-        if arr.null_count > 0:
-            raise ValueError(
-                f"Column {col_path!r} uses fixed_size_list ({dtype}) with {arr.null_count} null "
-                "value(s), which PyArrow cannot round-trip through Parquet; declare this column "
-                f"with variable-length pa.list_({dtype.value_type}) instead."
-            )
-        if _type_contains_fixed_size_list(dtype.value_type):
-            _check_no_null_fixed_size_list(arr.flatten(), col_path)
-    elif pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+    if pa.types.is_fixed_size_list(dtype) and arr.null_count > 0:
+        raise ValueError(
+            f"Column {col_path!r} uses fixed_size_list ({dtype}) with {arr.null_count} null "
+            "value(s), which PyArrow cannot round-trip through Parquet; declare this column "
+            f"with variable-length pa.list_({dtype.value_type}) instead."
+        )
+    if pa.types.is_fixed_size_list(dtype) or pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
         if _type_contains_fixed_size_list(dtype.value_type):
             _check_no_null_fixed_size_list(arr.flatten(), col_path)
     elif pa.types.is_struct(dtype):
@@ -815,10 +810,7 @@ def _write_arrow_table_atomic(table: pa.Table, target_path: Path, *, tmp_dir: Pa
         pq.write_table(table, tmp_path)
         os.replace(tmp_path, target_path)
     except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError as exc:
-            _LOGGER.warning("Failed to remove temporary file '%s': %s", tmp_path, exc)
+        tmp_path.unlink(missing_ok=True)
         raise
     return int(target_path.stat().st_size)
 
@@ -946,20 +938,8 @@ def write_empty_parquet_region(empty_frame: NestedFrame, *, survey_dir: Path) ->
     """
     target = survey_dir / "region_0_0.parquet"
     table, _ = _nested_frame_to_arrow_table(empty_frame, add_healpix_29=False)
-    had_exc = False
-    try:
-        _write_arrow_table_atomic(table, target, tmp_dir=survey_dir / _TMP_WRITE_DIRNAME)
-    except BaseException:
-        had_exc = True
-        raise
-    finally:
-        try:
-            _remove_tmp_write_dir(survey_dir)
-        except OSError as exc:
-            if had_exc:
-                _LOGGER.warning("Failed to remove temporary staging dir under '%s': %s", survey_dir, exc)
-            else:
-                raise
+    _write_arrow_table_atomic(table, target, tmp_dir=survey_dir / _TMP_WRITE_DIRNAME)
+    _remove_tmp_write_dir(survey_dir)
     return target
 
 

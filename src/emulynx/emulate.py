@@ -785,13 +785,13 @@ def _finalize_survey_disk_outputs(
 
     has_rows = any(res.path is not None for res in write_results)
     empty_frame_opt = None if has_rows else _build_empty_survey_frame(emulator, survey_info)
-    eff_skymap = DEFAULT_HATS_SKYMAP_ORDER if skymap_order is None else skymap_order
+    assert skymap_order is not None
     return finalize_hats_catalog(
         survey_dir,
         write_results,
         catalog_name=survey_info.survey_name,
         empty_frame=empty_frame_opt,
-        skymap_order=eff_skymap,
+        skymap_order=skymap_order,
         builder=f"emulynx {__version__}",
     )
 

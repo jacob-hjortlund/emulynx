@@ -28,7 +28,7 @@ import emulynx.emulate as emulate_mod
 from emulynx.components import DEFAULT_CLASS_LABEL, ClassRound, SimulationRounds
 from emulynx.emulate import emulate_products, get_default_emulator, register_default_emulator
 from emulynx.exceptions import CompatibilityError, RegionBorderError
-from emulynx.hats_io import HATS_SPATIAL_INDEX_COLUMN, partition_sky
+from emulynx.hats_io import HATS_SPATIAL_INDEX_COLUMN, SkyPartition, partition_sky
 from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.scenes import FriendsOfFriendsScenes
 from emulynx.schema import (
@@ -54,7 +54,7 @@ from emulynx.stages import (
     StaticLightStage,
     TemplatesStage,
 )
-from emulynx.surveys.lsst import LSSTAlertEmulator, expand_object_state
+from emulynx.surveys.lsst import LSSTAlertEmulator
 from emulynx.workspace import (
     ColumnSpec,
     DetectionRowRef,
@@ -798,11 +798,24 @@ class _ParamSumObjectStage(Stage):
 class _SimpleFuture:
     """Minimal Future wrapper mimicking Dask Client.map return objects."""
 
-    def __init__(self, value: Any) -> None:
+    def __init__(self, value: Any = None, *, exc: BaseException | None = None) -> None:
         self._value = value
+        self._exc = exc
+        self.cancelled: bool = False
+        self.awaited: bool = False
+
+    def cancel(self) -> bool:
+        """Mark future cancelled so subsequent ``result()`` raises immediately."""
+        self.cancelled = True
+        return True
 
     def result(self) -> Any:
-        """Return wrapped result value."""
+        """Return wrapped result value or raise configured exception."""
+        if self.cancelled:
+            raise RuntimeError("cancelled before worker settled")
+        self.awaited = True
+        if self._exc is not None:
+            raise self._exc
         return self._value
 
 
@@ -827,15 +840,25 @@ class _UnorderedMapExecutor:
 
 
 class _DaskLikeFutureExecutor:
-    """Custom Future-returning executor exposing a ``pure`` keyword parameter like Dask Client.map."""
+    """Custom Future-returning executor exposing ``pure`` and optional task failure injection."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, fail_idx: int | None = None) -> None:
         self.pure_values: list[bool] = []
+        self.futures: list[_SimpleFuture] = []
+        self._fail_idx = fail_idx
 
     def map(self, fn: Callable[[Any], Any], iterable: Iterable[Any], *, pure: bool = True) -> list[Any]:
-        """Record ``pure`` and return ``_SimpleFuture`` objects."""
+        """Record ``pure`` and return ``_SimpleFuture`` objects (injecting failure at ``fail_idx``)."""
         self.pure_values.append(pure)
-        return [_SimpleFuture(fn(item)) for item in iterable]
+        tasks = list(iterable)
+        if self._fail_idx is None:
+            self.futures = [_SimpleFuture(fn(item)) for item in tasks]
+        else:
+            self.futures = [
+                _SimpleFuture(exc=RuntimeError(f"boom{i}")) if i == self._fail_idx else _SimpleFuture(None)
+                for i in range(len(tasks))
+            ]
+        return list(self.futures)
 
 
 def _build_multi_cluster_frame(
@@ -1283,42 +1306,53 @@ class _FailOrSlowRegionDetect(_PosKeyedBlendDetect):
             (stage_dir / f"finished_{region[0]}_{region[1]}.txt").write_text("ok", encoding="utf-8")
 
 
-class _DaskLikeFuture:
-    """Dask-like Future double where ``cancel()`` aborts ``result()`` immediately without waiting."""
-
-    def __init__(self, *, value: Any = None, exc: BaseException | None = None) -> None:
-        self._value = value
-        self._exc = exc
-        self.cancelled: bool = False
-        self.awaited: bool = False
-
-    def cancel(self) -> bool:
-        self.cancelled = True
-        return True
-
-    def result(self) -> Any:
-        if self.cancelled:
-            raise RuntimeError("cancelled before worker settled")
-        self.awaited = True
-        if self._exc is not None:
-            raise self._exc
-        return self._value
+def _hats_partition_paths(cat_dir: Path) -> list[Path]:
+    """Return HATS partition Parquet paths sorted by ascending ``(order, pixel)``."""
+    hcat = hats.read_hats(cat_dir)
+    return [
+        cat_dir
+        / "dataset"
+        / f"Norder={pix.order}"
+        / f"Dir={pix.pixel // 10000 * 10000}"
+        / f"Npix={pix.pixel}.parquet"
+        for pix in sorted(hcat.get_healpix_pixels(), key=lambda p: (p.order, p.pixel))
+    ]
 
 
-class _DaskLikeFailingExecutor:
-    """Executor returning ``_DaskLikeFuture`` objects where task 0 fails."""
-
-    def __init__(self) -> None:
-        self.futures: list[_DaskLikeFuture] = []
-
-    def map(self, fn: Callable[[Any], Any], iterable: Iterable[Any], *, pure: bool = True) -> list[Any]:
-        _ = fn, pure
-        tasks = list(iterable)
-        self.futures = [
-            _DaskLikeFuture(exc=RuntimeError("boom0")) if i == 0 else _DaskLikeFuture(value=None)
-            for i in range(len(tasks))
+def _make_two_region_fail_setup(
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., NestedFrame],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+    *,
+    wait_for_sibling: bool = True,
+) -> tuple[SurveyInfo, NestedFrame, SkyPartition, PipelineEmulator]:
+    """Build a 2-region survey, 2-component frame, sky partition, and failing emulator."""
+    survey = make_survey_info("lsst", ra_center=180.0, dec_center=0.0, n_visits=2, rotation=(0.0, 25.0))
+    nf = make_nested_frame(
+        [
+            comp_row(0, 170.0, 0.0, [obs_dict(0, 60000.0, 100.0, "r")]),
+            comp_row(1, 190.0, 0.0, [obs_dict(0, 60000.0, 120.0, "r")]),
         ]
-        return list(self.futures)
+    )
+    part = partition_sky(
+        nf["ra"].to_numpy(dtype=np.float64),
+        nf["dec"].to_numpy(dtype=np.float64),
+        np.array([0, 1], dtype=np.int64),
+        max_rows_per_region=1,
+        margin=10.0,
+        max_order=2,
+    )
+    assert len(part.regions) >= 2
+    fail_emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=1, max_order=2),
+            _FailOrSlowRegionDetect(fail_region=part.regions[0], wait_for_sibling=wait_for_sibling),
+            _StubAssociate(),
+        ],
+        stamp_size=51,
+    )
+    return survey, nf, part, fail_emu
 
 
 def test_emulate_products_parquet_and_hats_output_lsst_roundtrip(
@@ -1330,6 +1364,7 @@ def test_emulate_products_parquet_and_hats_output_lsst_roundtrip(
     spawn_pool: ProcessPoolExecutor,
     assert_parquet_matches_frame: Callable[..., None],
     assert_catalog_blinded: Callable[[NestedFrame], None],
+    assert_expand_object_state_equal: Callable[[NestedFrame, NestedFrame], None],
 ) -> None:
     """LSSTAlertEmulator + custom stamp/category stage round-trips identically via Parquet & HATS/LSDB."""
     times = [60000.0, 60005.0, 60010.0, 60400.0]
@@ -1458,15 +1493,7 @@ def test_emulate_products_parquet_and_hats_output_lsst_roundtrip(
     assert is_valid_catalog(cat_dir, strict=True)
 
     # Confirm partition files sorted by (order, pixel) match ascending object_id and mem frame.
-    hcat = hats.read_hats(cat_dir)
-    part_paths = [
-        cat_dir
-        / "dataset"
-        / f"Norder={pix.order}"
-        / f"Dir={pix.pixel // 10000 * 10000}"
-        / f"Npix={pix.pixel}.parquet"
-        for pix in sorted(hcat.get_healpix_pixels(), key=lambda p: (p.order, p.pixel))
-    ]
+    part_paths = _hats_partition_paths(cat_dir)
     assert len(part_paths) >= 2
     for p in part_paths:
         oids = pq.ParquetFile(p).read(columns=["object_id"])["object_id"].to_pylist()
@@ -1481,13 +1508,7 @@ def test_emulate_products_parquet_and_hats_output_lsst_roundtrip(
     computed_sorted = computed.sort_values("object_id", kind="mergesort").reset_index(drop=True)
     assert list(computed_sorted["object_id"]) == list(mem["object_id"])
 
-    exp_mem_arr = pa.array(expand_object_state(mem)["object_state"].array)
-    exp_lsdb_arr = pa.array(expand_object_state(computed_sorted)["object_state"].array)
-    if isinstance(exp_mem_arr, pa.ChunkedArray):
-        exp_mem_arr = exp_mem_arr.combine_chunks()
-    if isinstance(exp_lsdb_arr, pa.ChunkedArray):
-        exp_lsdb_arr = exp_lsdb_arr.combine_chunks()
-    assert exp_lsdb_arr.equals(exp_mem_arr)
+    assert_expand_object_state_equal(computed_sorted, mem)
 
     cone = lcat.cone_search(ra=180.0, dec=-5.0, radius_arcsec=60.0).compute()
     assert len(cone) == 1 and float(cone["ra"].iloc[0]) == pytest.approx(180.0, abs=0.01)
@@ -1572,12 +1593,8 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """stage_dir preserves aux files, cleans when empty, validates collisions, and drains errors."""
-    survey = make_survey_info("lsst", ra_center=180.0, dec_center=0.0, n_visits=2, rotation=(0.0, 25.0))
-    nf = make_nested_frame(
-        [
-            comp_row(0, 170.0, 0.0, [obs_dict(0, 60000.0, 100.0, "r")]),
-            comp_row(1, 190.0, 0.0, [obs_dict(0, 60000.0, 120.0, "r")]),
-        ]
+    survey, nf, _, fail_emu = _make_two_region_fail_setup(
+        make_survey_info, make_nested_frame, comp_row, obs_dict
     )
 
     aux_emu = PipelineEmulator(
@@ -1716,23 +1733,6 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
         )
 
     # Review Focus #5: worker failure under spawn_pool drains sibling workers before cleanup.
-    part = partition_sky(
-        nf["ra"].to_numpy(dtype=np.float64),
-        nf["dec"].to_numpy(dtype=np.float64),
-        np.array([0, 1], dtype=np.int64),
-        max_rows_per_region=1,
-        margin=10.0,
-        max_order=2,
-    )
-    assert len(part.regions) >= 2
-    fail_emu = PipelineEmulator(
-        [
-            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=1, max_order=2),
-            _FailOrSlowRegionDetect(fail_region=part.regions[0], wait_for_sibling=True),
-            _StubAssociate(),
-        ],
-        stamp_size=51,
-    )
     drain_root = tmp_path / "drain_spawn"
     with pytest.raises(RuntimeError, match="Simulated region failure"):
         emulate_products(
@@ -1750,13 +1750,8 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
     assert len(list((drain_root / "lsst_aux").glob("finished_*.txt"))) >= 1
 
     # Fast serial failure when no aux files were written: empty stage_dir and .tmp_write are both removed.
-    fail_no_marker = PipelineEmulator(
-        [
-            FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=1, max_order=2),
-            _FailOrSlowRegionDetect(fail_region=part.regions[0], wait_for_sibling=False),
-            _StubAssociate(),
-        ],
-        stamp_size=51,
+    _, _, _, fail_no_marker = _make_two_region_fail_setup(
+        make_survey_info, make_nested_frame, comp_row, obs_dict, wait_for_sibling=False
     )
     clean_fail_root = tmp_path / "drain_clean"
     with pytest.raises(RuntimeError, match="Simulated region failure"):
@@ -1773,7 +1768,7 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
     assert not (clean_fail_root / "lsst_aux").exists()
 
     # Non-concurrent.futures (Dask-like) futures are drained via result() without premature cancel().
-    dask_exec = _DaskLikeFailingExecutor()
+    dask_exec = _DaskLikeFutureExecutor(fail_idx=0)
     with pytest.raises(RuntimeError, match="boom0"):
         emulate_products(
             {"SNIa": nf},
