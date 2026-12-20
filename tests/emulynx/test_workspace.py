@@ -1140,6 +1140,106 @@ def test_scene_history_buffer_geometric_reallocation_count() -> None:
     np.testing.assert_array_equal(last_win["mjd"][0], np.arange(60461.0, 60512.0))
 
 
+def test_scene_history_filter_buffer_windowing_fallback_and_reallocations() -> None:
+    """SceneHistory buffers extra 'filter' with O(log N) growth, handles non-monotonic MJD, and falls back."""
+    bands = ("u", "g", "r", "i", "z", "y")
+    hist = SceneHistory()
+    seen_ptrs: set[int] = set()
+    retained: list[tuple[np.ndarray, list[str]]] = []
+
+    for i in range(512):
+        mjd = 60000.0 + float(i)
+        band = bands[i % len(bands)]
+        det = pd.DataFrame(
+            {
+                "ra": np.array([10.0 + 1e-4 * i], dtype=np.float64),
+                "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+            }
+        )
+        hist._append_visit(VisitContext(i, mjd, band, 0.2, 0.0, 0.3, None), det, None, None, scene_id=0)
+        unb = hist.detection_column_arrays(("mjd", "filter"))
+        assert "filter" in hist._col_buffers
+        f_vals, f_valid = unb["filter"]
+        assert f_vals.dtype == np.dtype(object)
+        assert f_vals.flags.writeable is False
+        assert f_valid is None
+        ptr = f_vals.__array_interface__["data"][0]
+        if ptr not in seen_ptrs:
+            seen_ptrs.add(ptr)
+            retained.append((f_vals, [bands[k % len(bands)] for k in range(i + 1)]))
+
+    assert len(seen_ptrs) <= 12
+    assert len(retained) >= 3
+    for view, expected in retained:
+        assert view.flags.writeable is False
+        assert view.tolist() == expected
+
+    # Inclusive window slicing, inverted bounds, and isolated StringDtype Series projection
+    win_arr = hist.detection_column_arrays(("filter",), min_mjd=60010.0, max_mjd=60015.0)
+    assert win_arr["filter"][0].dtype == np.dtype(object)
+    assert win_arr["filter"][0].flags.writeable is False
+    assert win_arr["filter"][1] is None
+    assert win_arr["filter"][0].tolist() == [bands[k % len(bands)] for k in range(10, 16)]
+
+    inv_arr = hist.detection_column_arrays(("filter",), min_mjd=60020.0, max_mjd=60010.0)
+    assert inv_arr["filter"][0].dtype == np.dtype(object)
+    assert inv_arr["filter"][0].size == 0
+    assert inv_arr["filter"][0].flags.writeable is False
+    assert inv_arr["filter"][1] is None
+
+    win_ser = hist.detection_columns(("filter",), min_mjd=60010.0, max_mjd=60015.0)["filter"]
+    assert win_ser.name == "filter"
+    assert win_ser.dtype == pd.StringDtype()
+    assert isinstance(win_ser.index, pd.RangeIndex) and list(win_ser.index) == list(range(6))
+    assert win_ser.tolist() == [bands[k % len(bands)] for k in range(10, 16)]
+    win_ser.iloc[0] = "MUTATED"
+    assert (
+        hist.detection_columns(("filter",), min_mjd=60010.0, max_mjd=60010.0)["filter"].iloc[0]
+        == bands[10 % len(bands)]
+    )
+
+    empty_ser = hist.detection_columns(("filter",), min_mjd=60020.0, max_mjd=60010.0)["filter"]
+    assert len(empty_ser) == 0 and empty_ser.dtype == pd.StringDtype() and empty_ser.name == "filter"
+
+    # Non-monotonic MJD history with buffered 'filter'
+    h_nonmono = SceneHistory()
+    for obs_idx, mjd, band in ((0, 60020.0, "i"), (1, 60000.0, "u"), (2, 60010.0, "g"), (3, 60030.0, "r")):
+        det_nm = pd.DataFrame({"ra": np.array([10.0], dtype=np.float64)})
+        h_nonmono._append_visit(
+            VisitContext(obs_idx, mjd, band, 0.2, 0.0, 0.3, None), det_nm, None, None, scene_id=0
+        )
+    assert h_nonmono._det_mjd_sorted is False
+    nm_arr = h_nonmono.detection_column_arrays(("filter",), min_mjd=60000.0, max_mjd=60020.0)
+    assert "filter" in h_nonmono._col_buffers
+    assert nm_arr["filter"][0].tolist() == ["i", "u", "g"]
+    assert nm_arr["filter"][0].flags.writeable is False and nm_arr["filter"][1] is None
+    nm_ser = h_nonmono.detection_columns(("filter",), min_mjd=60000.0, max_mjd=60020.0)["filter"]
+    assert nm_ser.tolist() == ["i", "u", "g"] and nm_ser.dtype == pd.StringDtype()
+    assert list(nm_ser.index) == [0, 1, 2] and nm_ser.name == "filter"
+
+    # Custom stage writing 'filter' directly into detections bypasses _ColumnBuffer and preserves dtype
+    cat_dtype = pd.CategoricalDtype(categories=["u", "g", "r"])
+    h_custom = SceneHistory()
+    for obs_idx, mjd, band in ((0, 60000.0, "u"), (1, 60005.0, "g"), (2, 60010.0, "r")):
+        det_c = pd.DataFrame(
+            {
+                "ra": np.array([10.0 + obs_idx], dtype=np.float64),
+                "filter": pd.Series([band], dtype=cat_dtype),
+            }
+        )
+        h_custom._append_visit(
+            VisitContext(obs_idx, mjd, band, 0.2, 0.0, 0.3, None), det_c, None, None, scene_id=0
+        )
+    assert h_custom._det_homogeneous is True
+    assert "filter" not in h_custom._det_extras[0]
+    c_arr = h_custom.detection_column_arrays(("filter",), min_mjd=60000.0, max_mjd=60005.0)
+    assert "filter" not in h_custom._col_buffers
+    assert c_arr["filter"][0].tolist() == ["u", "g"]
+    assert c_arr["filter"][0].flags.writeable is False and c_arr["filter"][1] is None
+    c_ser = h_custom.detection_columns(("filter",), min_mjd=60000.0, max_mjd=60005.0)["filter"]
+    assert c_ser.dtype == cat_dtype and c_ser.tolist() == ["u", "g"] and c_ser.name == "filter"
+
+
 def test_payload_refs_and_scene_context() -> None:
     """Payload reference dataclasses validate scalar values and skip_if_detected precondition."""
     sc = SceneContext(scene_id=3, region=(0, 0))

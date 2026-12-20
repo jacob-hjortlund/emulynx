@@ -1078,7 +1078,7 @@ def _col_buffer_spec(
     """Return ``(from_extra, pandas_dtype, np_dtype, nullable)`` for bufferable columns, else ``None``."""
     if col in ex0:
         if col == "filter":
-            return None
+            return True, pd.StringDtype(), np.dtype(object), False
         dt_ex = np.dtype(np.int64) if col in ("scene_id", "obs_idx") else np.dtype(np.float64)
         return True, dt_ex, dt_ex, False
     if col in ch0.columns:
@@ -1091,7 +1091,7 @@ def _col_buffer_spec(
 
 
 class _ColumnBuffer:
-    """Amortized-O(1) geometric-growth column buffer for homogeneous ``SceneHistory`` numeric columns."""
+    """Amortized-O(1) growable buffer for homogeneous ``SceneHistory`` numeric and extra string columns."""
 
     __slots__ = (
         "_col",
