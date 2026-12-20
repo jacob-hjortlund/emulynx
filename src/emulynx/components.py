@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from pathlib import Path
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import pandas as pd
@@ -20,6 +23,7 @@ from ._validation import (
     coerce_int64_array,
     is_missing_scalar,
     is_path_sequence,
+    normalize_path_arg,
     require_int,
     require_nonempty_str,
     series_to_int64,
@@ -36,6 +40,7 @@ __all__ = [
     "format_singleton_group_id",
     "resolve_param_patterns",
     "simulation_rounds_to_class_rounds",
+    "simulation_rounds_to_file_rounds",
     "validate_group_invariant_params",
 ]
 
@@ -108,70 +113,109 @@ class ClassRound:
         object.__setattr__(self, "parts", parts_tuple)
 
 
+def _normalize_path_sequence(entry: Sequence[Any], *, context: str, ambiguous_msg: str) -> tuple[Path, ...]:
+    """Validate a non-empty sequence of Parquet paths, rejecting ambiguous DataFrame sequences."""
+    items = tuple(entry)
+    if not items:
+        raise ValueError(f"{context} must be non-empty.")
+    if is_path_sequence(items):
+        return tuple(normalize_path_arg(item, name=f"{context}[{j}]") for j, item in enumerate(items))
+    if all(isinstance(item, pd.DataFrame) for item in items):
+        raise TypeError(ambiguous_msg)
+    raise TypeError(f"{context} sequence must contain only path strings or os.PathLike entries.")
+
+
 @dataclass(frozen=True, init=False)
 class SimulationRounds:
     """Explicit sequence of independent simulation rounds for one class.
 
     Each entry in ``rounds`` represents one independent ``simulate_lightcurves``
     run (receiving its own ``round_idx`` during component ingestion so restarting
-    ``group_col`` values never collide across rounds).
+    ``group_col`` values never collide across rounds). Entries must be either all
+    in-memory (``DataFrame`` or ``ClassRound``) or all Parquet file paths
+    (``str`` / ``os.PathLike`` for a single-part round, or a non-empty sequence
+    of paths for a multi-part round).
 
     Parameters
     ----------
-    rounds : sequence of pandas.DataFrame or ClassRound
-        Non-empty ordered sequence of per-round inputs. A bare ``DataFrame`` entry
-        represents a single-part round; a ``ClassRound`` represents a multi-part
-        in-memory round.
+    rounds : sequence of (pandas.DataFrame, ClassRound, str, os.PathLike, or sequence of paths)
+        Non-empty ordered sequence of per-round inputs.
 
     Raises
     ------
     TypeError
-        If ``rounds`` is a single ``DataFrame``, ``ClassRound``, ``str``, ``bytes``,
-        ``Path``, not a sequence, or contains an unsupported entry type (including a
-        bare nested sequence of ``DataFrame``s).
-    NotImplementedError
-        If any round entry is a ``pathlib.Path``, ``str``, or sequence of paths
-        (Parquet file ingestion is not yet supported).
+        If ``rounds`` is not a sequence of supported round entries, contains a bare
+        nested sequence of ``DataFrame``s, or mixes in-memory and file-path entries.
     ValueError
-        If ``rounds`` is empty.
+        If ``rounds`` or any multi-part path sequence is empty, or if any path string
+        is empty or whitespace-only.
     """
 
-    rounds: tuple[pd.DataFrame | ClassRound, ...]
+    rounds: tuple[pd.DataFrame | ClassRound | Path | tuple[Path, ...], ...]
 
-    def __init__(self, rounds: Sequence[pd.DataFrame | ClassRound]) -> None:
+    def __init__(
+        self,
+        rounds: Sequence[
+            pd.DataFrame | ClassRound | str | os.PathLike[str] | Sequence[str | os.PathLike[str]]
+        ],
+    ) -> None:
         if isinstance(
             rounds, pd.DataFrame | ClassRound | str | bytes | bytearray | os.PathLike
         ) or not isinstance(rounds, Sequence):
             raise TypeError(
-                "SimulationRounds.rounds must be a non-empty sequence of DataFrame or ClassRound entries."
+                "SimulationRounds.rounds must be a non-empty sequence of DataFrame/ClassRound "
+                "or Parquet path entries."
             )
-        rounds_tuple = tuple(rounds)
-        if not rounds_tuple:
+        raw_rounds = tuple(rounds)
+        if not raw_rounds:
             raise ValueError("SimulationRounds.rounds must be non-empty.")
 
-        for idx, entry in enumerate(rounds_tuple):
+        normalized: list[pd.DataFrame | ClassRound | Path | tuple[Path, ...]] = []
+        has_memory = False
+        has_file = False
+        for idx, entry in enumerate(raw_rounds):
             if isinstance(entry, pd.DataFrame | ClassRound):
-                continue
-            if isinstance(entry, os.PathLike | str) or is_path_sequence(entry):
-                raise NotImplementedError(
-                    "Parquet path inputs in SimulationRounds are not yet supported; "
-                    "pass in-memory DataFrames or ClassRound instances."
+                has_memory = True
+                normalized.append(entry)
+            elif isinstance(entry, str | os.PathLike):
+                has_file = True
+                normalized.append(normalize_path_arg(entry, name=f"SimulationRounds.rounds[{idx}]"))
+            elif isinstance(entry, Sequence) and not isinstance(entry, bytes | bytearray):
+                has_file = True
+                normalized.append(
+                    _normalize_path_sequence(
+                        entry,
+                        context=f"SimulationRounds.rounds[{idx}]",
+                        ambiguous_msg=(
+                            f"Ambiguous sequence of DataFrames at SimulationRounds.rounds[{idx}]: "
+                            "wrap multi-part in-memory DataFrames for one round in "
+                            "ClassRound((part0, part1, ...))."
+                        ),
+                    )
                 )
-            if (
-                isinstance(entry, Sequence)
-                and not isinstance(entry, bytes | bytearray)
-                and entry
-                and all(isinstance(item, pd.DataFrame) for item in entry)
-            ):
+            else:
                 raise TypeError(
-                    f"Ambiguous sequence of DataFrames at SimulationRounds.rounds[{idx}]: "
-                    "wrap multi-part in-memory DataFrames for one round in ClassRound((part0, part1, ...))."
+                    f"SimulationRounds.rounds[{idx}] must be a DataFrame, ClassRound, path, "
+                    f"or sequence of paths, got {type(entry).__name__}."
                 )
+
+        if has_memory and has_file:
             raise TypeError(
-                f"SimulationRounds.rounds[{idx}] must be a DataFrame or ClassRound, "
-                f"got {type(entry).__name__}."
+                "SimulationRounds cannot mix in-memory DataFrame/ClassRound entries with "
+                "file-path entries; either load files into memory or save frames to Parquet first."
             )
-        object.__setattr__(self, "rounds", rounds_tuple)
+        object.__setattr__(self, "rounds", tuple(normalized))
+
+    @property
+    def is_file_based(self) -> bool:
+        """Return whether this ``SimulationRounds`` holds file paths rather than in-memory frames.
+
+        Returns
+        -------
+        bool
+            True if every round entry is a ``Path`` or ``tuple[Path, ...]``; False if in-memory.
+        """
+        return isinstance(self.rounds[0], Path | tuple)
 
 
 def simulation_rounds_to_class_rounds(sim_rounds: SimulationRounds) -> tuple[ClassRound, ...]:
@@ -187,10 +231,47 @@ def simulation_rounds_to_class_rounds(sim_rounds: SimulationRounds) -> tuple[Cla
     tuple of ClassRound
         Normalized per-round ``ClassRound`` sequence suitable for
         :func:`build_component_table`.
+
+    Raises
+    ------
+    TypeError
+        If ``sim_rounds`` is file-backed rather than in-memory.
     """
+    if sim_rounds.is_file_based:
+        raise TypeError(
+            "simulation_rounds_to_class_rounds requires an in-memory SimulationRounds; "
+            "use simulation_rounds_to_file_rounds for file-backed rounds."
+        )
     return tuple(
-        entry if isinstance(entry, ClassRound) else ClassRound((entry,)) for entry in sim_rounds.rounds
+        entry if isinstance(entry, ClassRound) else ClassRound((cast(pd.DataFrame, entry),))
+        for entry in sim_rounds.rounds
     )
+
+
+def simulation_rounds_to_file_rounds(sim_rounds: SimulationRounds) -> tuple[tuple[Path, ...], ...]:
+    """Convert a file-backed ``SimulationRounds`` instance to per-round path tuples.
+
+    Parameters
+    ----------
+    sim_rounds : SimulationRounds
+        Validated file-backed sequence of independent simulation rounds.
+
+    Returns
+    -------
+    tuple of tuple of pathlib.Path
+        Normalized per-round tuple of ordered Parquet part paths.
+
+    Raises
+    ------
+    TypeError
+        If ``sim_rounds`` holds in-memory frames rather than file paths.
+    """
+    if not sim_rounds.is_file_based:
+        raise TypeError(
+            "simulation_rounds_to_file_rounds requires a file-backed SimulationRounds; "
+            "use simulation_rounds_to_class_rounds for in-memory rounds."
+        )
+    return tuple(entry if isinstance(entry, tuple) else (cast(Path, entry),) for entry in sim_rounds.rounds)
 
 
 def _slice_observations_by_truth_ids(
@@ -491,6 +572,53 @@ def _get_param_field_names(
     return tuple(sorted(keys))
 
 
+def _check_arrow_struct_non_null(arrow_arr: pa.Array | pa.ChunkedArray, pa_indices: pa.Array | None) -> None:
+    """Raise ``ValueError`` if any selected active row has a null outer ``params`` struct."""
+    if arrow_arr.null_count == 0:
+        return
+    null_mask = pc.is_null(arrow_arr)
+    if pa_indices is not None:
+        null_mask = pc.take(null_mask, pa_indices)
+    if bool(pc.any(null_mask).as_py()):
+        raise ValueError("Null entry in 'params' column.")
+
+
+def _arrow_series_to_pa(series: pd.Series) -> pa.Array | pa.ChunkedArray:
+    """Return the backing PyArrow array or ``ChunkedArray`` without forcing chunk combination."""
+    arr = series.array
+    if isinstance(arr, pd.arrays.ArrowExtensionArray):
+        return arr._pa_array
+    return pa.array(series)
+
+
+def _widen_narrow_dict_col(col: pa.Array | pa.ChunkedArray) -> pa.Array | pa.ChunkedArray:
+    """Widen ``dictionary<int8|int16, V>`` columns to ``int32`` before multi-chunk ``take``."""
+    dtype = col.type
+    if pa.types.is_dictionary(dtype) and dtype.index_type in (pa.int8(), pa.int16()):
+        return pc.cast(col, pa.dictionary(pa.int32(), dtype.value_type, ordered=dtype.ordered))
+    return col
+
+
+def _take_arrow_struct_field(
+    struct_col: pa.Array | pa.ChunkedArray,
+    field_name: str,
+    pa_indices: pa.Array | None,
+    *,
+    target_type: pa.DataType | None = None,
+) -> pa.Array | pa.ChunkedArray:
+    """Extract a struct field, widen or cast before ``take``, and unify dictionary chunks."""
+    child = pc.struct_field(struct_col, field_name)
+    prepped = (
+        _widen_narrow_dict_col(child)
+        if target_type is None
+        else (child if child.type == target_type else pc.cast(child, target_type))
+    )
+    taken = prepped if pa_indices is None else pc.take(prepped, pa_indices)
+    if isinstance(taken, pa.ChunkedArray) and pa.types.is_dictionary(taken.type):
+        taken = taken.unify_dictionaries()
+    return taken
+
+
 def extract_params_columns(
     frame: pd.DataFrame,
     field_names: Sequence[str],
@@ -529,22 +657,16 @@ def extract_params_columns(
             raise ValueError(f"row_indices must lie in [0, {len(frame)}).")
 
     if _is_arrow_struct_series(params_col):
-        arrow_arr: pa.Array | pa.ChunkedArray = pa.array(params_col)
+        arrow_arr = _arrow_series_to_pa(params_col)
         available = {field.name for field in arrow_arr.type}
         missing = [name for name in names if name not in available]
         if missing:
             raise ValueError(f"Requested params fields not found in Arrow struct: {missing}.")
         pa_indices = pa.array(idx_arr, type=pa.int64()) if idx_arr is not None else None
-        if arrow_arr.null_count > 0:
-            null_mask = pc.is_null(arrow_arr)
-            if pa_indices is not None:
-                null_mask = pc.take(null_mask, pa_indices)
-            if bool(pc.any(null_mask).as_py()):
-                raise ValueError("Null entry in 'params' column.")
+        _check_arrow_struct_non_null(arrow_arr, pa_indices)
         result: dict[str, pd.Series] = {}
         for name in names:
-            child = pc.struct_field(arrow_arr, name)
-            taken = pc.take(child, pa_indices) if pa_indices is not None else child
+            taken = _take_arrow_struct_field(arrow_arr, name, pa_indices)
             result[name] = pd.Series(taken, dtype=pd.ArrowDtype(taken.type))
         return result
 
@@ -614,6 +736,10 @@ def _is_sequence_param(val: Any) -> bool:
 
 def _param_values_equal(a: Any, b: Any) -> bool:
     """Compare two extracted parameter values with ``NaN == NaN`` and logical list equality."""
+    if isinstance(a, np.ndarray) and a.ndim == 0:
+        a = a.item()
+    if isinstance(b, np.ndarray) and b.ndim == 0:
+        b = b.item()
     a_seq, b_seq = _is_sequence_param(a), _is_sequence_param(b)
     if a_seq or b_seq:
         if not (a_seq and b_seq):
@@ -633,6 +759,38 @@ def _param_values_equal(a: Any, b: Any) -> bool:
         b_py: int | float = int(b) if isinstance(b, int | np.integer) else float(b)
         return bool(a_py == b_py)
     return type(a) is type(b) and bool(a == b)
+
+
+def _canonical_param_digest(value: Any) -> bytes:
+    """Return a 32-byte SHA-256 digest matching ``_param_values_equal`` semantics."""
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    if is_missing_scalar(value):
+        return hashlib.sha256(b"NA").digest()
+    if isinstance(value, bool | np.bool_):
+        return hashlib.sha256(b"B1" if bool(value) else b"B0").digest()
+    if isinstance(value, int | np.integer):
+        ival = int(value)
+        return hashlib.sha256(b"NUM:0" if ival == 0 else f"NUM:{ival}/1".encode("ascii")).digest()
+    if isinstance(value, float | np.floating):
+        fval = float(value)
+        if math.isinf(fval):
+            return hashlib.sha256(b"INF+" if fval > 0.0 else b"INF-").digest()
+        if fval == 0.0:
+            return hashlib.sha256(b"NUM:0").digest()
+        num, den = fval.as_integer_ratio()
+        return hashlib.sha256(f"NUM:{num}/{den}".encode("ascii")).digest()
+    if isinstance(value, str):
+        return hashlib.sha256(b"STR:" + value.encode("utf-8")).digest()
+    if isinstance(value, bytes):
+        return hashlib.sha256(b"BYT:" + value).digest()
+    if isinstance(value, list | tuple):
+        h = hashlib.sha256(b"SEQ:")
+        h.update(len(value).to_bytes(8, "big"))
+        for item in value:
+            h.update(_canonical_param_digest(item))
+        return h.digest()
+    raise TypeError(f"Unsupported non-canonical parameter value of type {type(value).__name__}.")
 
 
 def _find_first_group_mismatch(
@@ -669,6 +827,38 @@ def _find_first_group_mismatch(
         if not _param_values_equal(col_values[rpos], col_values[pos]):
             return int(pos)
     return None
+
+
+def _check_aligned_group_invariants(
+    gid_series: pd.Series,
+    field_series: Mapping[str, pd.Series],
+    *,
+    class_label: str,
+) -> tuple[pd.Index, NDArray[np.int64]]:
+    """Validate aligned per-group invariant fields and return ``(unique_group_ids, first_pos)``."""
+    n_cls = len(gid_series)
+    codes_raw, uniques = pd.factorize(gid_series, sort=False)
+    codes = np.asarray(codes_raw, dtype=np.int64)
+    if n_cls > 0 and int(np.min(codes)) < 0:
+        raise ValueError("components['group_id'] cannot contain null values.")
+    if len(uniques) == n_cls:
+        return uniques, np.arange(n_cls, dtype=np.int64)
+    row_positions = np.arange(n_cls, dtype=np.int64)
+    first_pos = np.full(len(uniques), n_cls, dtype=np.int64)
+    np.minimum.at(first_pos, codes, row_positions)
+    row_ref_positions = first_pos[codes]
+    check_pos = np.flatnonzero(row_positions != row_ref_positions).astype(np.int64, copy=False)
+    ref_pos = row_ref_positions[check_pos]
+    for field_name, series in field_series.items():
+        bad_pos = _find_first_group_mismatch(series, check_pos, ref_pos)
+        if bad_pos is not None:
+            gid = uniques[codes[bad_pos]]
+            node_name = field_name.split(".", 1)[0]
+            raise ValueError(
+                f"Group-invariant parameter mismatch for node '{node_name}', "
+                f"field '{field_name}', class '{class_label}', group_id '{gid}'."
+            )
+    return uniques, first_pos
 
 
 def validate_group_invariant_params(
@@ -716,19 +906,6 @@ def validate_group_invariant_params(
         if n_cls < 2:
             continue
 
-        codes_raw, uniques = pd.factorize(cls_comps["group_id"], sort=False)
-        codes = np.asarray(codes_raw, dtype=np.int64)
-        if int(np.min(codes)) < 0:
-            raise ValueError("components['group_id'] cannot contain null values.")
-        if len(uniques) == n_cls:
-            continue
-        row_positions = np.arange(n_cls, dtype=np.int64)
-        first_pos = np.full(len(uniques), n_cls, dtype=np.int64)
-        np.minimum.at(first_pos, codes, row_positions)
-        row_ref_positions = first_pos[codes]
-        check_pos = np.flatnonzero(row_positions != row_ref_positions).astype(np.int64, copy=False)
-        ref_pos = row_ref_positions[check_pos]
-
         cls_truth_ids = cls_comps["truth_id"].to_numpy(dtype=np.int64)
         if (
             len(cls_params) == n_cls
@@ -739,15 +916,11 @@ def validate_group_invariant_params(
         else:
             aligned_params = cls_params.loc[cls_truth_ids]
 
-        for field_name in matched_fields:
-            bad_pos = _find_first_group_mismatch(aligned_params[field_name], check_pos, ref_pos)
-            if bad_pos is not None:
-                gid = uniques[codes[bad_pos]]
-                node_name = field_name.split(".", 1)[0]
-                raise ValueError(
-                    f"Group-invariant parameter mismatch for node '{node_name}', "
-                    f"field '{field_name}', class '{class_label}', group_id '{gid}'."
-                )
+        _check_aligned_group_invariants(
+            cls_comps["group_id"],
+            {f: aligned_params[f] for f in matched_fields},
+            class_label=class_label,
+        )
 
 
 def _flatten_lightcurve_positional(frame: pd.DataFrame) -> pd.DataFrame:
@@ -765,13 +938,44 @@ def _flatten_lightcurve_positional(frame: pd.DataFrame) -> pd.DataFrame:
     return lc_series.nest.to_flat(columns=cols)[cols]
 
 
+def _resolve_arrow_concat_type(
+    types: Sequence[pa.DataType], *, class_label: str, field_name: str
+) -> pa.DataType:
+    """Resolve a unified Arrow type across active parts (including list and dictionary widening)."""
+    first_type = types[0]
+    if all(pa.types.is_dictionary(t) for t in types):
+        if len({t.value_type for t in types}) == 1 and len({t.ordered for t in types}) == 1:
+            # Widen int8/int16 dictionary indices to int32 so cross-part/RG unification never overflows.
+            idx_type = pa.int64() if any(t.index_type == pa.int64() for t in types) else pa.int32()
+            return pa.dictionary(idx_type, first_type.value_type, ordered=first_type.ordered)
+        raise ValueError(
+            f"Incompatible cross-part Arrow dtypes for class '{class_label}' field '{field_name}': "
+            f"{list(types)}."
+        )
+    if all(t == first_type for t in types):
+        return first_type
+    if (
+        all(pa.types.is_list(t) or pa.types.is_fixed_size_list(t) or pa.types.is_large_list(t) for t in types)
+        and len({t.value_type for t in types}) == 1
+    ):
+        val_type = first_type.value_type
+        return (
+            pa.large_list(val_type) if any(pa.types.is_large_list(t) for t in types) else pa.list_(val_type)
+        )
+    raise ValueError(
+        f"Incompatible cross-part Arrow dtypes for class '{class_label}' field '{field_name}': {list(types)}."
+    )
+
+
 def _concat_param_series(
     parts_series: Sequence[pd.Series], *, truth_ids: NDArray[np.int64], class_label: str, field_name: str
 ) -> pd.Series:
-    """Concatenate a parameter field across active parts with Arrow list unification."""
+    """Concatenate a parameter field across active parts with Arrow list and dictionary unification."""
     idx = pd.Index(truth_ids, name="truth_id")
     if len(parts_series) == 1:
-        return parts_series[0].set_axis(idx)
+        s0 = parts_series[0]
+        if not (isinstance(s0.dtype, pd.ArrowDtype) and pa.types.is_dictionary(s0.dtype.pyarrow_dtype)):
+            return s0.set_axis(idx)
 
     arrow_flags = [isinstance(s.dtype, pd.ArrowDtype) for s in parts_series]
     if any(arrow_flags) and not all(arrow_flags):
@@ -780,35 +984,21 @@ def _concat_param_series(
         )
 
     if all(arrow_flags):
-        arrays = [pa.array(s) for s in parts_series]
-        types = [arr.type for arr in arrays]
-        first_type = types[0]
-        if all(t == first_type for t in types):
-            target_type = first_type
-        elif (
-            all(
-                pa.types.is_list(t) or pa.types.is_fixed_size_list(t) or pa.types.is_large_list(t)
-                for t in types
-            )
-            and len({t.value_type for t in types}) == 1
-        ):
-            val_type = first_type.value_type
-            target_type = (
-                pa.large_list(val_type)
-                if any(pa.types.is_large_list(t) for t in types)
-                else pa.list_(val_type)
-            )
-        else:
-            raise ValueError(
-                f"Incompatible cross-part Arrow dtypes for class '{class_label}' "
-                f"field '{field_name}': {types}."
-            )
+        arrays = [_arrow_series_to_pa(s) for s in parts_series]
+        target_type = _resolve_arrow_concat_type(
+            [arr.type for arr in arrays], class_label=class_label, field_name=field_name
+        )
         chunks: list[pa.Array] = []
         for arr in arrays:
             casted = arr if arr.type == target_type else pc.cast(arr, target_type)
             chunks.extend(casted.chunks if isinstance(casted, pa.ChunkedArray) else [casted])
-        combined = pa.concat_arrays(chunks) if chunks else pa.array([], type=target_type)
-        return pd.Series(combined, dtype=pd.ArrowDtype(target_type), index=idx)
+        if pa.types.is_dictionary(target_type):
+            combined: pa.Array = (
+                pa.chunked_array(chunks, type=target_type).unify_dictionaries().combine_chunks()
+            )
+        else:
+            combined = pa.concat_arrays(chunks)
+        return pd.Series(combined, dtype=pd.ArrowDtype(combined.type), index=idx)
 
     return _build_dict_param_series(
         [val for series in parts_series for val in series.tolist()],
@@ -861,6 +1051,38 @@ class _IngestedPart(NamedTuple):
     group_val_kind: str | None
 
 
+def _validate_and_sort_obs_arrays(
+    obs_idx_vals: NDArray[np.int64],
+    mjd_vals: NDArray[np.float64],
+    flux_raw: NDArray[np.float64],
+    filter_is_null: bool,
+    comp_keys: NDArray[np.int64],
+    *,
+    class_label: str,
+    part_idx: int,
+) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
+    """Validate observations and return ``(sort_order, flux_sorted)`` by ``(comp_key, mjd, obs_idx)``."""
+    if int(np.min(obs_idx_vals)) < 0:
+        raise ValueError(f"Negative obs_idx in class '{class_label}' part {part_idx}.")
+    if not np.all(np.isfinite(mjd_vals)):
+        raise ValueError(f"Non-finite mjd in class '{class_label}' part {part_idx}.")
+    if not np.all(np.isfinite(flux_raw)):
+        raise ValueError(f"Non-finite flux_perfect in class '{class_label}' part {part_idx}.")
+    if filter_is_null:
+        raise ValueError(f"Null filter value in class '{class_label}' part {part_idx}.")
+    if comp_keys.size > 1:
+        pair_order = np.lexsort((obs_idx_vals, comp_keys))
+        c_s, o_s = comp_keys[pair_order], obs_idx_vals[pair_order]
+        if bool(np.any((c_s[1:] == c_s[:-1]) & (o_s[1:] == o_s[:-1]))):
+            raise ValueError(
+                f"Duplicate (component, obs_idx) observation in class '{class_label}' part {part_idx}."
+            )
+    obs_order = np.asarray(np.lexsort((obs_idx_vals, mjd_vals, comp_keys)), dtype=np.int64)
+    flux_s = flux_raw[obs_order]
+    flux_sorted = np.asarray(np.where(flux_s > 0.0, flux_s, 0.0), dtype=np.float64)
+    return obs_order, flux_sorted
+
+
 def _build_part_observations(
     sub_lc: pd.DataFrame,
     *,
@@ -874,29 +1096,19 @@ def _build_part_observations(
     part_idx: int,
 ) -> pd.DataFrame:
     """Validate filtered light-curve rows and build the sorted observations frame."""
-    if int(np.min(obs_idx_vals)) < 0:
-        raise ValueError(f"Negative obs_idx in class '{class_label}' part {part_idx}.")
     mjd_vals = coerce_float64_array(sub_lc["mjd"], name="mjd")
     flux_raw = coerce_float64_array(sub_lc["flux_perfect"], name="flux_perfect")
-    if not np.all(np.isfinite(mjd_vals)):
-        raise ValueError(f"Non-finite mjd in class '{class_label}' part {part_idx}.")
-    if not np.all(np.isfinite(flux_raw)):
-        raise ValueError(f"Non-finite flux_perfect in class '{class_label}' part {part_idx}.")
-    if bool(sub_lc["filter"].isna().any()):
-        raise ValueError(f"Null filter value in class '{class_label}' part {part_idx}.")
-    flux_clamped = np.where(flux_raw > 0.0, flux_raw, 0.0)
-    filter_vals = sub_lc["filter"].astype(pd.StringDtype()).reset_index(drop=True)
-
     obs_truth_ids = part_truth_ids[obs_local]
-    if obs_truth_ids.size > 1:
-        pair_order = np.lexsort((obs_idx_vals, obs_truth_ids))
-        t_s, o_s = obs_truth_ids[pair_order], obs_idx_vals[pair_order]
-        if bool(np.any((t_s[1:] == t_s[:-1]) & (o_s[1:] == o_s[:-1]))):
-            raise ValueError(
-                f"Duplicate (component, obs_idx) observation in class '{class_label}' part {part_idx}."
-            )
-
-    obs_order = np.lexsort((obs_idx_vals, mjd_vals, obs_truth_ids))
+    obs_order, flux_sorted = _validate_and_sort_obs_arrays(
+        obs_idx_vals,
+        mjd_vals,
+        flux_raw,
+        bool(sub_lc["filter"].isna().any()),
+        obs_truth_ids,
+        class_label=class_label,
+        part_idx=part_idx,
+    )
+    filter_vals = sub_lc["filter"].astype(pd.StringDtype()).reset_index(drop=True)
     obs_local_s = obs_local[obs_order]
     return pd.DataFrame(
         {
@@ -908,7 +1120,7 @@ def _build_part_observations(
             "obs_idx": obs_idx_vals[obs_order],
             "mjd": mjd_vals[obs_order],
             "filter": filter_vals.iloc[obs_order].reset_index(drop=True),
-            "flux_perfect": flux_clamped[obs_order],
+            "flux_perfect": flux_sorted,
         }
     )
 
@@ -925,24 +1137,69 @@ class _ActivePartRows(NamedTuple):
     dec_vals: NDArray[np.float64]
 
 
-def _select_active_part_rows(
-    frame: pd.DataFrame, *, class_label: str, part_idx: int, target_survey: int
-) -> _ActivePartRows | None:
-    """Validate outer/light-curve keys and return sorted active rows for ``target_survey``."""
-    missing_outer = _REQUIRED_OUTER_COLUMNS - set(frame.columns)
+def _validate_required_outer_columns(
+    col_names: Sequence[str] | pd.Index, *, class_label: str, part_idx: int
+) -> None:
+    """Validate required outer component columns are present in one input part."""
+    missing_outer = _REQUIRED_OUTER_COLUMNS - set(col_names)
     if missing_outer:
         raise ValueError(
             f"Class '{class_label}' part {part_idx} is missing required columns: {sorted(missing_outer)}."
         )
+
+
+def _validate_part_ids(all_ids: NDArray[np.int64], *, class_label: str, part_idx: int) -> None:
+    """Validate component ``id`` values are non-negative and unique within one part."""
+    if int(np.min(all_ids)) < 0:
+        raise ValueError(f"Class '{class_label}' part {part_idx} contains negative 'id' values.")
+    if np.unique(all_ids).size != all_ids.size:
+        raise ValueError(f"Duplicate 'id' values in class '{class_label}' part {part_idx}.")
+
+
+def _validate_ra_dec_arrays(
+    ra_vals: NDArray[np.float64], dec_vals: NDArray[np.float64], *, class_label: str, part_idx: int
+) -> None:
+    """Validate sky coordinates are finite and declinations lie within ``[-90, 90]`` degrees."""
+    if not (np.all(np.isfinite(ra_vals)) and np.all(np.isfinite(dec_vals))):
+        raise ValueError(f"Non-finite ra/dec in class '{class_label}' part {part_idx}.")
+    if bool(np.any((dec_vals < -90.0) | (dec_vals > 90.0))):
+        raise ValueError(f"Out-of-range dec (not in [-90, 90]) in class '{class_label}'.")
+
+
+def _resolve_class_param_fields(
+    part_available_fields: Sequence[tuple[int, Sequence[str]]],
+    *,
+    class_label: str,
+    req_param_pats: Sequence[str],
+    req_inv_pats: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Resolve and verify cross-part schema agreement for ``params`` and ``group_invariant_params``."""
+    final_param_fields: tuple[str, ...] = ()
+    final_inv_fields: tuple[str, ...] = ()
+    if req_param_pats or req_inv_pats:
+        for idx_p, (part_idx, avail) in enumerate(part_available_fields):
+            p_fields = resolve_param_patterns(avail, req_param_pats, class_label=class_label)
+            i_fields = resolve_param_patterns(avail, req_inv_pats, class_label=class_label)
+            if idx_p == 0:
+                final_param_fields, final_inv_fields = p_fields, i_fields
+            elif p_fields != final_param_fields or i_fields != final_inv_fields:
+                raise ValueError(
+                    f"Cross-part params schema mismatch in class '{class_label}' at part {part_idx}."
+                )
+    return final_param_fields, final_inv_fields
+
+
+def _select_active_part_rows(
+    frame: pd.DataFrame, *, class_label: str, part_idx: int, target_survey: int
+) -> _ActivePartRows | None:
+    """Validate outer/light-curve keys and return sorted active rows for ``target_survey``."""
+    _validate_required_outer_columns(frame.columns, class_label=class_label, part_idx=part_idx)
     if len(frame) == 0:
         return None
 
     flat_lc = _flatten_lightcurve_positional(frame)
     all_ids = series_to_int64(frame["id"], name="id")
-    if int(np.min(all_ids)) < 0:
-        raise ValueError(f"Class '{class_label}' part {part_idx} contains negative 'id' values.")
-    if np.unique(all_ids).size != all_ids.size:
-        raise ValueError(f"Duplicate 'id' values in class '{class_label}' part {part_idx}.")
+    _validate_part_ids(all_ids, class_label=class_label, part_idx=part_idx)
     if len(flat_lc) == 0:
         return None
 
@@ -964,10 +1221,7 @@ def _select_active_part_rows(
 
     ra_vals = coerce_float64_array(frame["ra"].iloc[sorted_pos], name="ra")
     dec_vals = coerce_float64_array(frame["dec"].iloc[sorted_pos], name="dec")
-    if not (np.all(np.isfinite(ra_vals)) and np.all(np.isfinite(dec_vals))):
-        raise ValueError(f"Non-finite ra/dec in class '{class_label}' part {part_idx}.")
-    if bool(np.any((dec_vals < -90.0) | (dec_vals > 90.0))):
-        raise ValueError(f"Out-of-range dec (not in [-90, 90]) in class '{class_label}'.")
+    _validate_ra_dec_arrays(ra_vals, dec_vals, class_label=class_label, part_idx=part_idx)
     return _ActivePartRows(sub_lc, obs_idx_vals, obs_pos, sorted_pos, sorted_row_ids, ra_vals, dec_vals)
 
 
@@ -1086,7 +1340,7 @@ def _ingest_class_rounds(
 
 def _validate_group_cols_spec(
     group_cols: Mapping[str, str] | None,
-    normalized_inputs: Mapping[str, tuple[ClassRound, ...]],
+    normalized_inputs: Mapping[str, Any],
 ) -> dict[str, str]:
     """Validate ``group_cols`` class keys and exact ``<node>.<param>`` names."""
     resolved: dict[str, str] = {}
@@ -1115,19 +1369,14 @@ def _project_class_params(
     req_inv_pats: Sequence[str],
 ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """Resolve and concatenate projected and group-invariant params for one class."""
-    final_param_fields: tuple[str, ...] = ()
-    final_inv_fields: tuple[str, ...] = ()
-    if req_param_pats or req_inv_pats:
-        for idx_p, part in enumerate(active_parts):
-            avail = _get_param_field_names(part.frame, row_indices=part.sorted_pos)
-            p_fields = resolve_param_patterns(avail, req_param_pats, class_label=class_label)
-            i_fields = resolve_param_patterns(avail, req_inv_pats, class_label=class_label)
-            if idx_p == 0:
-                final_param_fields, final_inv_fields = p_fields, i_fields
-            elif p_fields != final_param_fields or i_fields != final_inv_fields:
-                raise ValueError(
-                    f"Cross-part params schema mismatch in class '{class_label}' at part {part.part_idx}."
-                )
+    part_avail = (
+        [(p.part_idx, _get_param_field_names(p.frame, row_indices=p.sorted_pos)) for p in active_parts]
+        if (req_param_pats or req_inv_pats)
+        else []
+    )
+    final_param_fields, final_inv_fields = _resolve_class_param_fields(
+        part_avail, class_label=class_label, req_param_pats=req_param_pats, req_inv_pats=req_inv_pats
+    )
 
     combined_fields = tuple(sorted(set(final_param_fields) | set(final_inv_fields)))
     truth_index = pd.Index(cls_truth_ids, name="truth_id")

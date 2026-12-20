@@ -881,6 +881,156 @@ def test_default_class_label_and_simulation_rounds(make_nested_frame: Callable[.
         with pytest.raises(TypeError):
             SimulationRounds(bad)  # type: ignore[arg-type]
 
-    for path_input in ([Path("part0.parquet")], ["part0.parquet"], [[Path("part0.parquet")]]):
-        with pytest.raises(NotImplementedError, match="Parquet"):
-            SimulationRounds(path_input)  # type: ignore[arg-type]
+
+def test_simulation_rounds_file_based_and_mixed_rejection(
+    tmp_path: Path, make_nested_frame: Callable[..., NestedFrame], comp_row: Callable[..., dict[str, Any]]
+) -> None:
+    """File-backed SimulationRounds normalizes path rounds and rejects empty/mixed inputs."""
+    from emulynx.components import simulation_rounds_to_file_rounds
+
+    p0 = tmp_path / "r0.parquet"
+    p1 = tmp_path / "r1_p0.parquet"
+    p2 = tmp_path / "r1_p1.parquet"
+    df = make_nested_frame([comp_row()])
+
+    sr_files = SimulationRounds([p0, [str(p1), p2], str(p0)])
+    assert sr_files.is_file_based is True
+    assert sr_files.rounds == (p0, (p1, p2), p0)
+    assert simulation_rounds_to_file_rounds(sr_files) == ((p0,), (p1, p2), (p0,))
+    with pytest.raises(TypeError, match="file-backed|in-memory"):
+        simulation_rounds_to_class_rounds(sr_files)
+
+    sr_mem = SimulationRounds([df, ClassRound((df,))])
+    assert sr_mem.is_file_based is False
+    with pytest.raises(TypeError, match="file-backed|in-memory"):
+        simulation_rounds_to_file_rounds(sr_mem)
+
+    bad_empty_cases: tuple[Any, ...] = ([], [[]], [""], ["   "])
+    for bad_empty in bad_empty_cases:
+        with pytest.raises(ValueError):
+            SimulationRounds(bad_empty)
+
+    bad_mixed_cases: tuple[Any, ...] = ([df, p0], [ClassRound((df,)), [p0, p1]], [[df, df]], [[p0, df]])
+    for bad_mixed in bad_mixed_cases:
+        with pytest.raises(TypeError):
+            SimulationRounds(bad_mixed)
+
+
+def test_resolve_arrow_concat_type_and_dictionary_unification() -> None:
+    """_resolve_arrow_concat_type unifies list/dict variants and widens narrow int8 dictionaries."""
+    from emulynx.components import _concat_param_series, _resolve_arrow_concat_type
+
+    assert (
+        _resolve_arrow_concat_type([pa.float64(), pa.float64()], class_label="SNIa", field_name="sn.z")
+        == pa.float64()
+    )
+    assert _resolve_arrow_concat_type(
+        [pa.list_(pa.float64(), 2), pa.list_(pa.float64())], class_label="SNIa", field_name="host.vec"
+    ) == pa.list_(pa.float64())
+    assert _resolve_arrow_concat_type(
+        [pa.list_(pa.float64()), pa.large_list(pa.float64())], class_label="SNIa", field_name="host.vec"
+    ) == pa.large_list(pa.float64())
+    with pytest.raises(ValueError, match="Incompatible cross-part Arrow dtypes"):
+        _resolve_arrow_concat_type([pa.int64(), pa.float64()], class_label="SNIa", field_name="sn.x")
+
+    # Narrow dictionary<int8, string> parts whose union exceeds 127 values widen to int32 without overflow.
+    int8_dict = pa.dictionary(pa.int8(), pa.string())
+    c0_100 = pa.array([f"a_{i}" for i in range(100)]).dictionary_encode().cast(int8_dict)
+    c1_100 = pa.array([f"b_{i}" for i in range(100)]).dictionary_encode().cast(int8_dict)
+    expected_200 = [f"a_{i}" for i in range(100)] + [f"b_{i}" for i in range(100)]
+    s_i8_0 = pd.Series(c0_100, dtype=pd.ArrowDtype(int8_dict))
+    s_i8_1 = pd.Series(c1_100, dtype=pd.ArrowDtype(int8_dict))
+    out_i8 = _concat_param_series(
+        [s_i8_0, s_i8_1],
+        truth_ids=np.arange(200, dtype=np.int64),
+        class_label="SNIa",
+        field_name="host.cat",
+    )
+    assert out_i8.tolist() == expected_200
+    assert out_i8.dtype == pd.ArrowDtype(pa.dictionary(pa.int32(), pa.string()))
+
+    # Multi-chunk dictionary<int8, string> Series (>127 keys across chunks) works for 1-part & multi-part.
+    s_i8_2chunk = pd.Series(pa.chunked_array([c0_100, c1_100]), dtype=pd.ArrowDtype(int8_dict))
+    out_i8_1part = _concat_param_series(
+        [s_i8_2chunk],
+        truth_ids=np.arange(200, dtype=np.int64),
+        class_label="SNIa",
+        field_name="host.cat",
+    )
+    assert out_i8_1part.tolist() == expected_200
+    assert out_i8_1part.dtype == pd.ArrowDtype(pa.dictionary(pa.int32(), pa.string()))
+
+    s_i8_extra = pd.Series(
+        pa.array(["c_0", "a_0"]).dictionary_encode().cast(int8_dict),
+        dtype=pd.ArrowDtype(int8_dict),
+    )
+    out_i8_multi = _concat_param_series(
+        [s_i8_2chunk, s_i8_extra],
+        truth_ids=np.arange(202, dtype=np.int64),
+        class_label="SNIa",
+        field_name="host.cat",
+    )
+    assert out_i8_multi.tolist() == [*expected_200, "c_0", "a_0"]
+    assert out_i8_multi.dtype == pd.ArrowDtype(pa.dictionary(pa.int32(), pa.string()))
+
+    # extract_params_columns on a multi-chunk Arrow struct with a 2-chunk 100+100-key int8 dict field.
+    struct_c0 = pa.StructArray.from_arrays([c0_100], names=["host.cat"])
+    struct_c1 = pa.StructArray.from_arrays([c1_100], names=["host.cat"])
+    df_2chunk_struct = pd.DataFrame(
+        {"params": pd.Series(pa.chunked_array([struct_c0, struct_c1]), dtype=pd.ArrowDtype(struct_c0.type))}
+    )
+    ext_all = extract_params_columns(df_2chunk_struct, ["host.cat"])["host.cat"]
+    assert ext_all.tolist() == expected_200
+    assert ext_all.dtype == pd.ArrowDtype(pa.dictionary(pa.int32(), pa.string()))
+    assert ext_all.iloc[[150, 0, 1]].tolist() == ["b_50", "a_0", "a_1"]
+    ext_sub = extract_params_columns(
+        df_2chunk_struct, ["host.cat"], row_indices=np.array([150, 0, 1], dtype=np.int64)
+    )["host.cat"]
+    assert ext_sub.tolist() == ["b_50", "a_0", "a_1"]
+    assert ext_sub.dtype == pd.ArrowDtype(pa.dictionary(pa.int32(), pa.string()))
+
+    dict_type = pa.dictionary(pa.int32(), pa.string())
+    s0 = pd.Series(pa.array(["alpha", "beta"], type=dict_type), dtype=pd.ArrowDtype(dict_type))
+    s1 = pd.Series(pa.array(["gamma", "alpha"], type=dict_type), dtype=pd.ArrowDtype(dict_type))
+    # Also test a multi-chunk Series whose chunks carry distinct dictionaries.
+    s_multi = pd.Series(
+        pa.chunked_array(
+            [pa.array(["delta"], type=dict_type), pa.array(["epsilon", "alpha"], type=dict_type)]
+        ),
+        dtype=pd.ArrowDtype(dict_type),
+    )
+    out = _concat_param_series(
+        [s0, s1, s_multi],
+        truth_ids=np.arange(7, dtype=np.int64),
+        class_label="SNIa",
+        field_name="host.tag",
+    )
+    assert out.tolist() == ["alpha", "beta", "gamma", "alpha", "delta", "epsilon", "alpha"]
+    assert isinstance(out.dtype, pd.ArrowDtype) and pa.types.is_dictionary(out.dtype.pyarrow_dtype)
+
+
+def test_canonical_param_digest_matches_param_values_equal() -> None:
+    """Canonical SHA-256 parameter digest matches _param_values_equal across all value types."""
+    from emulynx.components import _canonical_param_digest, _param_values_equal
+
+    assert len(_canonical_param_digest(None)) == 32
+    assert _canonical_param_digest(None) == _canonical_param_digest(pd.NA)
+    assert _canonical_param_digest(None) == _canonical_param_digest(float("nan"))
+    assert _canonical_param_digest(0) == _canonical_param_digest(0.0)
+    assert _canonical_param_digest(0.0) == _canonical_param_digest(-0.0)
+    assert _canonical_param_digest(1) == _canonical_param_digest(1.0)
+    assert _canonical_param_digest((1 << 53) + 1) != _canonical_param_digest(float(1 << 53))
+    assert _canonical_param_digest(float("inf")) != _canonical_param_digest(float("-inf"))
+    assert _canonical_param_digest([1, float("nan")]) == _canonical_param_digest(np.array([1.0, np.nan]))
+    assert _canonical_param_digest(np.array(3.5)) == _canonical_param_digest(3.5)
+    assert _param_values_equal(np.array(3.5), 3.5) and _param_values_equal(np.array(3.5), np.array(3.5))
+    assert _canonical_param_digest([[1, 2], [3]]) == _canonical_param_digest(((1.0, 2.0), (3.0,)))
+
+    assert _canonical_param_digest(True) != _canonical_param_digest(1)
+    assert _canonical_param_digest(False) != _canonical_param_digest(0)
+    assert _canonical_param_digest("1") != _canonical_param_digest(1)
+    assert _canonical_param_digest(b"1") != _canonical_param_digest("1")
+    assert _canonical_param_digest([1, 2]) != _canonical_param_digest([2, 1])
+
+    with pytest.raises(TypeError):
+        _canonical_param_digest(object())
