@@ -14,7 +14,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
 import pytest
 from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedFrame
@@ -1157,6 +1156,8 @@ def test_lsst_preset_full_10stage_e2e_extendedness_expand_and_apdb_docs(
     comp_row: Callable[..., dict[str, Any]],
     obs_dict: Callable[..., dict[str, Any]],
     assert_catalog_blinded: Callable[[NestedFrame], None],
+    assert_emulated_catalogs_equal: Callable[..., None],
+    assert_final_object_state_matches: Callable[..., None],
 ) -> None:
     """Full 10-stage LSSTAlertEmulator emits extendedness, expands identically blinded, and finishes docs."""
     # 1" seeing at 0.2"/px: isolated source near 0 extendedness vs 0.8" equal-flux blend elevated (~0.815),
@@ -1209,33 +1210,11 @@ def test_lsst_preset_full_10stage_e2e_extendedness_expand_and_apdb_docs(
     # expand_object_state matches blinded output bit-for-bit and matches top-level 55 cols on final alert.
     exp_full = expand_object_state(out)
     exp_blinded = expand_object_state(out.drop(columns=["truth"]))
-    arr_full = pa.array(exp_full["object_state"].array)
-    arr_blind = pa.array(exp_blinded["object_state"].array)
-    assert arr_full.equals(arr_blind)
-
-    dia_cols = [
-        "ra",
-        "dec",
-        "ra_err",
-        "dec_err",
-        "n_detections",
-        "first_mjd",
-        "last_mjd",
-        *(f"{b}_{m}" for b in LSST_BANDS for m in BAND_FLUX_METRICS),
-    ]
-    assert len(dia_cols) == 55
+    assert_emulated_catalogs_equal(exp_full.drop(columns=["truth"]), exp_blinded)
     for i in range(len(out)):
         assert len(out["band_updates"].iloc[i]) == 1
-        st_df = exp_full["object_state"].iloc[i]
-        assert len(st_df) == 3
-        last_row = st_df.iloc[-1]
-        for col in dia_cols:
-            top_v = out[col].iloc[i]
-            snap_v = last_row[col]
-            if pd.isna(top_v):
-                assert pd.isna(snap_v)
-            else:
-                assert snap_v == top_v
+        assert len(exp_full["object_state"].iloc[i]) == 3
+    assert_final_object_state_matches(exp_full, out)
 
     # APDB correspondence docs have no remaining forthcoming markers.
     assert "forthcoming" not in (LSSTAlertEmulator.__doc__ or "").lower()

@@ -56,11 +56,11 @@ def test_extendedness_init_validation_and_pickle() -> None:
         stage.exponent = 1.0  # type: ignore[misc]
 
     for valid_exp in (1.0, -0.5, 0.0, 2, np.float64(0.75)):
-        custom = Extendedness(exponent=valid_exp)
-        assert custom.exponent == float(valid_exp)
-        rt = pickle.loads(pickle.dumps(custom))
-        assert isinstance(rt, Extendedness)
-        assert rt.exponent == custom.exponent
+        assert Extendedness(exponent=valid_exp).exponent == float(valid_exp)
+
+    custom = Extendedness(exponent=0.75)
+    rt = pickle.loads(pickle.dumps(custom))
+    assert isinstance(rt, Extendedness) and rt.exponent == 0.75
 
     for bad_exp in (True, float("nan"), math.inf, "0.5"):
         with pytest.raises(ValueError, match="exponent"):
@@ -95,9 +95,7 @@ def test_extendedness_scale_symmetry_and_nonfinite_quiet(
         index=[11, 27, 42, 55, 68],
     )
 
-    def _run_ext(
-        stage: Extendedness, det: pd.DataFrame | None, *, pixel_scale: float = 0.2
-    ) -> pd.DataFrame | None:
+    def _run_ext(stage: Extendedness, det: pd.DataFrame | None, *, pixel_scale: float) -> pd.DataFrame | None:
         work = make_workspace(
             survey_info=simple_survey_info,
             visit=make_lsst_visit(obs_idx=0, mjd=60000.0, pixel_scale=pixel_scale),

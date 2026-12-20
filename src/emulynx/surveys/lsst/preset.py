@@ -43,7 +43,7 @@ class _LSSTVersionDefaults:
 
 def _resolve_lsst_version(version: str | datetime.date | None) -> _LSSTVersionDefaults:
     """Resolve historical LSST version key (``None``, ``'latest'``, ISO date, or ``date``)."""
-    if version is None:
+    if version is None or (isinstance(version, str) and version == "latest"):
         return _LSSTVersionDefaults(use_bipartite=True, min_score=0.5)
     if isinstance(version, datetime.datetime):
         raise TypeError(
@@ -53,16 +53,13 @@ def _resolve_lsst_version(version: str | datetime.date | None) -> _LSSTVersionDe
     if isinstance(version, datetime.date):
         v_date = version
     elif isinstance(version, str):
-        if version == "latest":
-            return _LSSTVersionDefaults(use_bipartite=True, min_score=0.5)
+        err_msg = f"version must be 'latest' or a strict ISO 'YYYY-MM-DD' calendar date, got {version!r}."
+        if not _ISO_DATE_RE.fullmatch(version):
+            raise ValueError(err_msg)
         try:
-            if not _ISO_DATE_RE.fullmatch(version):
-                raise ValueError
             v_date = datetime.date.fromisoformat(version)
         except ValueError as exc:
-            raise ValueError(
-                f"version must be 'latest' or a strict ISO 'YYYY-MM-DD' calendar date, got {version!r}."
-            ) from exc
+            raise ValueError(err_msg) from exc
     else:
         raise TypeError(
             "version must be None, 'latest', a strict ISO 'YYYY-MM-DD' string, or datetime.date, "
