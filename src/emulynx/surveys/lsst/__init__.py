@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ...emulate import register_default_emulator
 from .association import BipartiteAssociation, NearestNeighbourAssociation
+from .extendedness import Extendedness
 from .forced import ForcedSelection
 from .object_update import ObjectUpdate
 from .preset import LSSTAlertEmulator
@@ -12,6 +13,7 @@ from .vetting import ReliabilityStep
 
 __all__ = [
     "BipartiteAssociation",
+    "Extendedness",
     "ForcedSelection",
     "LSSTAlertEmulator",
     "NearestNeighbourAssociation",
