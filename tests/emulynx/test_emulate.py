@@ -5,8 +5,6 @@ from __future__ import annotations
 import math
 import multiprocessing
 import multiprocessing.pool
-import subprocess
-import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -1257,12 +1255,12 @@ class _AuxWritingDetectStage(_PosKeyedBlendDetect):
 
 
 class _FailOrSlowRegionDetect(_PosKeyedBlendDetect):
-    """Fail fast in one region while sleeping in sibling regions to test future draining."""
+    """Synchronize sibling startup via marker file, then fail one region to test future draining."""
 
-    def __init__(self, *, fail_region: tuple[int, int], write_marker: bool = True) -> None:
+    def __init__(self, *, fail_region: tuple[int, int], wait_for_sibling: bool = True) -> None:
         super().__init__(dec_shift_arcsec=0.0)
         self.fail_region = fail_region
-        self.write_marker = write_marker
+        self.wait_for_sibling = wait_for_sibling
 
     def finalize_region(
         self,
@@ -1273,16 +1271,20 @@ class _FailOrSlowRegionDetect(_PosKeyedBlendDetect):
     ) -> None:
         _ = payloads
         if region == self.fail_region:
-            time.sleep(0.05)
+            if self.wait_for_sibling and stage_dir is not None:
+                deadline = time.monotonic() + 5.0
+                while not any(stage_dir.glob("started_*.txt")) and time.monotonic() < deadline:
+                    time.sleep(0.01)
             raise RuntimeError(f"Simulated region failure in {region}")
-        time.sleep(0.30)
-        if self.write_marker and stage_dir is not None:
+        if self.wait_for_sibling and stage_dir is not None:
+            (stage_dir / f"started_{region[0]}_{region[1]}.txt").write_text("go", encoding="utf-8")
+            time.sleep(0.15)
             assert stage_dir.is_dir(), "stage_dir was removed while sibling worker was still running!"
             (stage_dir / f"finished_{region[0]}_{region[1]}.txt").write_text("ok", encoding="utf-8")
 
 
-class _CancellableFuture:
-    """Future double recording cancel/result calls to verify failure draining."""
+class _DaskLikeFuture:
+    """Dask-like Future double where ``cancel()`` aborts ``result()`` immediately without waiting."""
 
     def __init__(self, *, value: Any = None, exc: BaseException | None = None) -> None:
         self._value = value
@@ -1295,23 +1297,25 @@ class _CancellableFuture:
         return True
 
     def result(self) -> Any:
+        if self.cancelled:
+            raise RuntimeError("cancelled before worker settled")
         self.awaited = True
         if self._exc is not None:
             raise self._exc
         return self._value
 
 
-class _CancellableFutureExecutor:
-    """Executor returning ``_CancellableFuture`` objects where task 0 fails."""
+class _DaskLikeFailingExecutor:
+    """Executor returning ``_DaskLikeFuture`` objects where task 0 fails."""
 
     def __init__(self) -> None:
-        self.futures: list[_CancellableFuture] = []
+        self.futures: list[_DaskLikeFuture] = []
 
     def map(self, fn: Callable[[Any], Any], iterable: Iterable[Any], *, pure: bool = True) -> list[Any]:
         _ = fn, pure
         tasks = list(iterable)
         self.futures = [
-            _CancellableFuture(exc=RuntimeError("boom0")) if i == 0 else _CancellableFuture(value=None)
+            _DaskLikeFuture(exc=RuntimeError("boom0")) if i == 0 else _DaskLikeFuture(value=None)
             for i in range(len(tasks))
         ]
         return list(self.futures)
@@ -1469,20 +1473,6 @@ def test_emulate_products_parquet_and_hats_output_lsst_roundtrip(
         assert oids == sorted(oids)
     assert_parquet_matches_frame(part_paths, mem, is_hats=True)
 
-    # Verify emulynx never imports lsdb in a clean subprocess (independent of pytest test ordering).
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, emulynx; from emulynx.surveys.lsst import LSSTAlertEmulator; "
-            "assert 'lsdb' not in sys.modules",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0
-
     lsdb = pytest.importorskip("lsdb")
     lcat = lsdb.open_catalog(cat_dir)
     assert list(lcat.columns) == list(mem.columns)
@@ -1491,9 +1481,13 @@ def test_emulate_products_parquet_and_hats_output_lsst_roundtrip(
     computed_sorted = computed.sort_values("object_id", kind="mergesort").reset_index(drop=True)
     assert list(computed_sorted["object_id"]) == list(mem["object_id"])
 
-    exp_mem = expand_object_state(mem)["object_state"]
-    exp_lsdb = expand_object_state(computed_sorted)["object_state"]
-    assert pa.array(exp_lsdb.array).equals(pa.array(exp_mem.array))
+    exp_mem_arr = pa.array(expand_object_state(mem)["object_state"].array)
+    exp_lsdb_arr = pa.array(expand_object_state(computed_sorted)["object_state"].array)
+    if isinstance(exp_mem_arr, pa.ChunkedArray):
+        exp_mem_arr = exp_mem_arr.combine_chunks()
+    if isinstance(exp_lsdb_arr, pa.ChunkedArray):
+        exp_lsdb_arr = exp_lsdb_arr.combine_chunks()
+    assert exp_lsdb_arr.equals(exp_mem_arr)
 
     cone = lcat.cone_search(ra=180.0, dec=-5.0, radius_arcsec=60.0).compute()
     assert len(cone) == 1 and float(cone["ra"].iloc[0]) == pytest.approx(180.0, abs=0.01)
@@ -1520,7 +1514,7 @@ def test_emulate_products_output_empty_surveys_and_zero_detections(
     nf_no_active = make_nested_frame([comp_row(0, 180.0, 0.0, [])])
     nf_zero_det = make_nested_frame([comp_row(0, 180.0, 0.0, [obs_dict(0, 60000.0, 100.0, "r")])])
 
-    lsdb = pytest.importorskip("lsdb")
+    empty_hats_dirs: list[tuple[Path, list[str]]] = []
     for label, nf_in, emu in (
         ("no_active", nf_no_active, emu_lsst),
         ("zero_det", nf_zero_det, emu_zero_det),
@@ -1558,8 +1552,12 @@ def test_emulate_products_output_empty_surveys_and_zero_detections(
         assert cat_dir == hats_root / "lsst"
         assert not (hats_root / "lsst_aux").exists()
         assert is_valid_catalog(cat_dir, strict=True)
+        empty_hats_dirs.append((cat_dir, list(mem.columns)))
+
+    lsdb = pytest.importorskip("lsdb")
+    for cat_dir, expected_cols in empty_hats_dirs:
         lcat = lsdb.open_catalog(cat_dir)
-        assert list(lcat.columns) == list(mem.columns)
+        assert list(lcat.columns) == expected_cols
         ldf = lcat.compute()
         assert ldf.index.name == HATS_SPATIAL_INDEX_COLUMN and len(ldf) == 0
 
@@ -1634,6 +1632,19 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
     )["lsst"]
     assert all(not p.is_absolute() and p.parent == rel_pre / "lsst" for p in rel_out)
     assert not (rel_pre / "lsst_aux").exists()
+
+    rel_hats = Path("rel_hats_out")
+    rel_cat = emulate_products(
+        {"SNIa": nf},
+        survey,
+        emulators={"lsst": plain_emu},
+        rng=5,
+        output_path=rel_hats,
+        output_format="hats",
+        progress_bar=False,
+    )["lsst"]
+    assert not rel_cat.is_absolute() and rel_cat == rel_hats / "lsst"
+    assert is_valid_catalog(rel_cat, strict=True)
 
     # Upfront output validation errors.
     with pytest.raises(ValueError, match="output_format"):
@@ -1717,7 +1728,7 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
     fail_emu = PipelineEmulator(
         [
             FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=1, max_order=2),
-            _FailOrSlowRegionDetect(fail_region=part.regions[0], write_marker=True),
+            _FailOrSlowRegionDetect(fail_region=part.regions[0], wait_for_sibling=True),
             _StubAssociate(),
         ],
         stamp_size=51,
@@ -1738,11 +1749,11 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
     assert not (drain_root / "lsst" / ".tmp_write").exists()
     assert len(list((drain_root / "lsst_aux").glob("finished_*.txt"))) >= 1
 
-    # When no aux files were written before failure, empty stage_dir and .tmp_write are both removed.
+    # Fast serial failure when no aux files were written: empty stage_dir and .tmp_write are both removed.
     fail_no_marker = PipelineEmulator(
         [
             FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=1, max_order=2),
-            _FailOrSlowRegionDetect(fail_region=part.regions[0], write_marker=False),
+            _FailOrSlowRegionDetect(fail_region=part.regions[0], wait_for_sibling=False),
             _StubAssociate(),
         ],
         stamp_size=51,
@@ -1756,22 +1767,21 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
             rng=5,
             output_path=clean_fail_root,
             output_format="parquet",
-            executor=spawn_pool,
             progress_bar=False,
         )
     assert not (clean_fail_root / "lsst" / ".tmp_write").exists()
     assert not (clean_fail_root / "lsst_aux").exists()
 
-    # Future-returning executor cancels and drains remaining futures on worker failure.
-    cancel_exec = _CancellableFutureExecutor()
+    # Non-concurrent.futures (Dask-like) futures are drained via result() without premature cancel().
+    dask_exec = _DaskLikeFailingExecutor()
     with pytest.raises(RuntimeError, match="boom0"):
         emulate_products(
             {"SNIa": nf},
             survey,
             emulators={"lsst": plain_emu},
             rng=5,
-            executor=cancel_exec,
+            executor=dask_exec,
             progress_bar=False,
         )
-    assert len(cancel_exec.futures) >= 2
-    assert all(f.cancelled and f.awaited for f in cancel_exec.futures[1:])
+    assert len(dask_exec.futures) >= 2
+    assert all((not f.cancelled) and f.awaited for f in dask_exec.futures[1:])

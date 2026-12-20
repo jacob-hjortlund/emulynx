@@ -7,6 +7,7 @@ HEALPix order bounds, partitioning, and catalog-writing primitives without circu
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import shutil
@@ -716,6 +717,9 @@ def partition_sky(
     )
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 @dataclass(frozen=True)
 class RegionWriteResult:
     """Picklable metadata returned after writing one HEALPix region to disk.
@@ -734,6 +738,8 @@ class RegionWriteResult:
         Sorted unique HEALPix pixel indices at ``skymap_order`` (HATS mode only).
     skymap_counts : numpy.ndarray of int64 or None
         Object counts per entry of ``skymap_pixels`` (HATS mode only).
+    skymap_order : int or None
+        HEALPix order of ``skymap_pixels`` (HATS mode only).
     """
 
     region: tuple[int, int]
@@ -742,6 +748,7 @@ class RegionWriteResult:
     file_bytes: int
     skymap_pixels: NDArray[np.int64] | None
     skymap_counts: NDArray[np.int64] | None
+    skymap_order: int | None = None
 
 
 def _type_contains_fixed_size_list(dtype: pa.DataType) -> bool:
@@ -752,8 +759,6 @@ def _type_contains_fixed_size_list(dtype: pa.DataType) -> bool:
         return _type_contains_fixed_size_list(dtype.value_type)
     if pa.types.is_struct(dtype):
         return any(_type_contains_fixed_size_list(dtype[i].type) for i in range(dtype.num_fields))
-    if pa.types.is_dictionary(dtype):
-        return _type_contains_fixed_size_list(dtype.value_type)
     return False
 
 
@@ -773,12 +778,10 @@ def _check_no_null_fixed_size_list(arr: pa.Array, col_path: str) -> None:
         if _type_contains_fixed_size_list(dtype.value_type):
             _check_no_null_fixed_size_list(arr.flatten(), col_path)
     elif pa.types.is_struct(dtype):
-        for i in range(dtype.num_fields):
-            field = dtype[i]
+        # flatten() propagates parent struct validity bitmaps onto child arrays.
+        for field, child in zip(dtype, arr.flatten(), strict=True):
             if _type_contains_fixed_size_list(field.type):
-                _check_no_null_fixed_size_list(arr.field(i), f"{col_path}.{field.name}")
-    elif pa.types.is_dictionary(dtype) and _type_contains_fixed_size_list(dtype.value_type):
-        _check_no_null_fixed_size_list(arr.dictionary, col_path)
+                _check_no_null_fixed_size_list(child, f"{col_path}.{field.name}")
 
 
 def _nested_frame_to_arrow_table(
@@ -814,7 +817,10 @@ def _write_arrow_table_atomic(table: pa.Table, target_path: Path, *, tmp_dir: Pa
         pq.write_table(table, tmp_path)
         os.replace(tmp_path, target_path)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError as exc:
+            _LOGGER.warning("Failed to remove temporary file '%s': %s", tmp_path, exc)
         raise
     return int(target_path.stat().st_size)
 
@@ -852,8 +858,9 @@ def write_region_output(
         Output layout format. ``'hats'`` appends canonical order-29 ``_healpix_29``
         and returns sparse skymap counts at ``skymap_order``.
     skymap_order : int, optional
-        HEALPix order for sparse skymap counts in ``'hats'`` mode (defaults to
-        :data:`DEFAULT_HATS_SKYMAP_ORDER`).
+        HEALPix order in ``[0, MAX_HATS_ORDER]`` for sparse skymap counts in ``'hats'``
+        mode (defaults to :data:`DEFAULT_HATS_SKYMAP_ORDER`; dense finalization scales
+        as ``12 * 4**skymap_order`` int64 entries).
 
     Returns
     -------
@@ -870,7 +877,13 @@ def write_region_output(
         raise ValueError(f"output_format must be 'parquet' or 'hats', got {output_format!r}.")
     if len(frame) == 0:
         return RegionWriteResult(
-            region=region, path=None, n_rows=0, file_bytes=0, skymap_pixels=None, skymap_counts=None
+            region=region,
+            path=None,
+            n_rows=0,
+            file_bytes=0,
+            skymap_pixels=None,
+            skymap_counts=None,
+            skymap_order=None,
         )
 
     tmp_dir = survey_dir / _TMP_WRITE_DIRNAME
@@ -885,6 +898,7 @@ def write_region_output(
             file_bytes=n_bytes,
             skymap_pixels=None,
             skymap_counts=None,
+            skymap_order=None,
         )
 
     eff_skymap_order = (
@@ -894,12 +908,12 @@ def write_region_output(
             skymap_order,
             name="skymap_order",
             min_val=0,
-            max_val=HATS_SPATIAL_INDEX_ORDER,
+            max_val=MAX_HATS_ORDER,
             exc_type=ValueError,
         )
     )
     target = Path(
-        paths.new_pixel_catalog_file(survey_dir, HealpixPixel(region[0], region[1]), create_dirs=True).path
+        paths.new_pixel_catalog_file(survey_dir, HealpixPixel(region[0], region[1]), create_dirs=False).path
     )
     table, hpx29 = _nested_frame_to_arrow_table(frame, add_healpix_29=True)
     assert hpx29 is not None
@@ -913,6 +927,7 @@ def write_region_output(
         file_bytes=n_bytes,
         skymap_pixels=np.asarray(uniq_pix, dtype=np.int64),
         skymap_counts=np.asarray(counts, dtype=np.int64),
+        skymap_order=eff_skymap_order,
     )
 
 
@@ -933,7 +948,20 @@ def write_empty_parquet_region(empty_frame: NestedFrame, *, survey_dir: Path) ->
     """
     target = survey_dir / "region_0_0.parquet"
     table, _ = _nested_frame_to_arrow_table(empty_frame, add_healpix_29=False)
-    _write_arrow_table_atomic(table, target, tmp_dir=survey_dir / _TMP_WRITE_DIRNAME)
+    had_exc = False
+    try:
+        _write_arrow_table_atomic(table, target, tmp_dir=survey_dir / _TMP_WRITE_DIRNAME)
+    except BaseException:
+        had_exc = True
+        raise
+    finally:
+        try:
+            _remove_tmp_write_dir(survey_dir)
+        except OSError as exc:
+            if had_exc:
+                _LOGGER.warning("Failed to remove temporary staging dir under '%s': %s", survey_dir, exc)
+            else:
+                raise
     return target
 
 
@@ -965,7 +993,8 @@ def finalize_hats_catalog(
         Canonical 0-row ``NestedFrame`` required when ``region_results`` contains zero
         written rows so schema-bearing ``_metadata`` and ``_common_metadata`` can be emitted.
     skymap_order : int, default DEFAULT_HATS_SKYMAP_ORDER
-        HEALPix order matching the sparse histograms in ``region_results``.
+        HEALPix order in ``[0, MAX_HATS_ORDER]`` matching the sparse histograms in
+        ``region_results`` (dense FITS histogram scales as ``12 * 4**skymap_order``).
     builder : str, default 'emulynx'
         Builder string recorded in HATS provenance metadata.
 
@@ -977,20 +1006,35 @@ def finalize_hats_catalog(
     Raises
     ------
     ValueError
-        If ``catalog_name`` or ``skymap_order`` is invalid, or if the catalog has zero
-        rows and ``empty_frame`` is ``None``.
+        If ``catalog_name`` or ``skymap_order`` is invalid, if any region result has a
+        mismatched or missing skymap histogram, or if the catalog has zero rows and
+        ``empty_frame`` is ``None``.
     """
     cat_name = require_nonempty_str(catalog_name, name="catalog_name")
     sky_order = require_int(
-        skymap_order, name="skymap_order", min_val=0, max_val=HATS_SPATIAL_INDEX_ORDER, exc_type=ValueError
+        skymap_order, name="skymap_order", min_val=0, max_val=MAX_HATS_ORDER, exc_type=ValueError
     )
+    non_empty = sorted((r for r in region_results if r.path is not None), key=lambda r: r.region)
+    if not non_empty and empty_frame is None:
+        raise ValueError("empty_frame is required to finalize a 0-row HATS catalog.")
+
+    aggregator = HistogramAggregator(sky_order)
+    for res in non_empty:
+        if res.skymap_pixels is None or res.skymap_counts is None:
+            raise ValueError(
+                f"Region {res.region} is missing HATS skymap histogram arrays; "
+                "write partitions with output_format='hats'."
+            )
+        if res.skymap_order is not None and res.skymap_order != sky_order:
+            raise ValueError(
+                f"Region {res.region} skymap_order ({res.skymap_order}) does not match "
+                f"finalize_hats_catalog skymap_order ({sky_order})."
+            )
+        aggregator.add(SparseHistogram(res.skymap_pixels, res.skymap_counts, sky_order))
+
     survey_dir.mkdir(parents=True, exist_ok=True)
     _remove_tmp_write_dir(survey_dir)
 
-    non_empty = sorted(
-        (r for r in region_results if r.path is not None and r.n_rows > 0),
-        key=lambda r: r.region,
-    )
     pixels = [HealpixPixel(r.region[0], r.region[1]) for r in non_empty]
     total_rows = sum(r.n_rows for r in non_empty)
     max_rows = max((r.n_rows for r in non_empty), default=0)
@@ -1001,8 +1045,7 @@ def finalize_hats_catalog(
             survey_dir, order_by_healpix=True, create_thumbnail=False, create_metadata=True
         )
     else:
-        if empty_frame is None:
-            raise ValueError("empty_frame is required to finalize a 0-row HATS catalog.")
+        assert empty_frame is not None
         dataset_dir = survey_dir / "dataset"
         dataset_dir.mkdir(parents=True, exist_ok=True)
         empty_schema = _nested_frame_to_arrow_table(empty_frame, add_healpix_29=True)[0].schema
@@ -1011,14 +1054,6 @@ def finalize_hats_catalog(
 
     PartitionInfo(pixels).write_to_file(survey_dir / "partition_info.csv")
 
-    aggregator = HistogramAggregator(sky_order)
-    for res in non_empty:
-        if res.skymap_pixels is None or res.skymap_counts is None:
-            raise ValueError(
-                f"Region {res.region} is missing HATS skymap histogram arrays; "
-                "write partitions with output_format='hats'."
-            )
-        aggregator.add(SparseHistogram(res.skymap_pixels, res.skymap_counts, sky_order))
     full_hist = aggregator.full_histogram
     file_io.write_fits_image(full_hist, paths.get_point_map_file_pointer(survey_dir))
     write_skymap(full_hist, survey_dir)

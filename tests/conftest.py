@@ -542,10 +542,6 @@ def _assert_parquet_matches_frame(
 
     mem_table, _ = _nested_frame_to_arrow_table(mem_frame, add_healpix_29=is_hats)
     paths_list = list(parquet_paths)
-    if not paths_list:
-        assert is_hats and len(mem_frame) == 0
-        return
-
     schemas = [pq.read_schema(p) for p in paths_list]
     for schema in schemas[1:]:
         assert schemas[0].equals(schema), f"Cross-file Arrow schema mismatch:\n{schemas[0]}\nvs\n{schema}"
@@ -564,6 +560,9 @@ def _assert_parquet_matches_frame(
     disk_check = disk_nf.drop(columns=[HATS_SPATIAL_INDEX_COLUMN]) if is_hats else disk_nf
     assert list(disk_check.columns) == list(mem_frame.columns)
     assert len(disk_check) == len(mem_frame)
+    for key_col in ("object_id", "ra", "dec"):
+        if key_col in mem_frame.columns:
+            assert np.array_equal(disk_check[key_col].to_numpy(), mem_frame[key_col].to_numpy())
 
     mem_nested = [c for c in mem_frame.columns if isinstance(mem_frame[c].dtype, NestedDtype)]
     disk_nested = [c for c in disk_check.columns if isinstance(disk_check[c].dtype, NestedDtype)]

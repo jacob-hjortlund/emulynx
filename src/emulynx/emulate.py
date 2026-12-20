@@ -427,17 +427,15 @@ def _map_accepts_pure(executor: Any) -> bool:
 
 
 def _cancel_and_drain_futures(futures: Sequence[Any]) -> None:
-    """Cancel pending Future-like objects and wait for in-flight ones to settle."""
+    """Cancel pending stdlib futures and wait for all remaining futures to settle."""
+    # Only cancel stdlib futures (running ones refuse cancel); Dask cancel() invalidates result() immediately.
     for fut in futures:
-        cancel = getattr(fut, "cancel", None)
-        if callable(cancel):
-            with contextlib.suppress(BaseException):
-                cancel()
+        if isinstance(fut, concurrent.futures.Future):
+            with contextlib.suppress(Exception):
+                fut.cancel()
     for fut in futures:
-        result_fn = getattr(fut, "result", None)
-        if callable(result_fn):
-            with contextlib.suppress(BaseException):
-                result_fn()
+        with contextlib.suppress(Exception, concurrent.futures.CancelledError):
+            fut.result()
 
 
 def _drain_futures(
@@ -447,14 +445,18 @@ def _drain_futures(
     unit: str,
     progress_bar: bool,
 ) -> list[Any]:
-    """Resolve ``futures`` in order with progress, cancelling and draining siblings on error."""
+    """Resolve ``futures`` in order with progress, draining siblings on error or interrupt."""
     collected: list[Any] = []
     with tqdm(total=len(futures), desc=desc, unit=unit, disable=not progress_bar) as pbar:
         for idx, fut in enumerate(futures):
             try:
                 collected.append(fut.result())
-            except BaseException:
+            except Exception:
                 _cancel_and_drain_futures(futures[idx + 1 :])
+                raise
+            except BaseException:
+                # Non-Exception (e.g., KeyboardInterrupt) may leave fut itself still running.
+                _cancel_and_drain_futures(futures[idx:])
                 raise
             pbar.update(1)
     return collected
@@ -485,32 +487,25 @@ def _collect_mapped_tasks(
         if _map_accepts_pure(active_executor)
         else active_executor.map(fn, tasks)
     )
-    if isinstance(raw_results, Sequence):
-        if raw_results and hasattr(raw_results[0], "result") and callable(raw_results[0].result):
-            return cast(
-                list[_R], _drain_futures(raw_results, desc=desc, unit=unit, progress_bar=progress_bar)
-            )
-        collected: list[_R] = []
-        with tqdm(total=len(tasks), desc=desc, unit=unit, disable=not progress_bar) as pbar:
-            for item in raw_results:
-                collected.append(item)
-                pbar.update(1)
-        return collected
-
-    collected = []
     it = iter(raw_results)
+    try:
+        first = next(it)
+    except StopIteration:
+        return []
+    if hasattr(first, "result") and callable(first.result):
+        futures = [first]
+        try:
+            futures.extend(it)
+        except BaseException:
+            _cancel_and_drain_futures(futures)
+            raise
+        return cast(list[_R], _drain_futures(futures, desc=desc, unit=unit, progress_bar=progress_bar))
+
+    collected: list[_R] = []
     with tqdm(total=len(tasks), desc=desc, unit=unit, disable=not progress_bar) as pbar:
+        collected.append(first)
+        pbar.update(1)
         for item in it:
-            if hasattr(item, "result") and callable(item.result):
-                remaining = [item, *it]
-                for idx, fut in enumerate(remaining):
-                    try:
-                        collected.append(fut.result())
-                    except BaseException:
-                        _cancel_and_drain_futures(remaining[idx + 1 :])
-                        raise
-                    pbar.update(1)
-                return collected
             collected.append(item)
             pbar.update(1)
     return collected
@@ -571,7 +566,7 @@ def _build_region_tasks(
     )
     skymap_order: int | None = (
         max(max(r[0] for r in partition.regions), DEFAULT_HATS_SKYMAP_ORDER)
-        if output_dir is not None and output_format == "hats" and partition.regions
+        if output_dir is not None and output_format == "hats"
         else None
     )
     single_region = len(partition.regions) == 1
@@ -654,7 +649,7 @@ def _resolve_active_surveys(
 def _validate_survey_dir_name(survey_name: str) -> str:
     """Validate that ``survey_name`` is a safe single directory segment for output paths."""
     name = require_nonempty_str(survey_name, name="survey_name", reject_outer_ws=True)
-    if name in (".", "..") or "/" in name or "\\" in name or Path(name).name != name:
+    if name in (".", "..") or "/" in name or "\\" in name:
         raise ValueError(
             f"survey_name {survey_name!r} must be a single safe directory name without path separators "
             "or '.'/'..' segments when output_path is specified."
@@ -668,7 +663,7 @@ def _validate_output_settings(
     active_surveys: Sequence[tuple[int, SurveyInfo, PipelineEmulator]],
 ) -> tuple[Path | None, Literal["parquet", "hats"]]:
     """Validate output format, path, survey directory names, collisions, and non-empty targets."""
-    if not isinstance(output_format, str) or output_format not in ("parquet", "hats"):
+    if output_format not in ("parquet", "hats"):
         raise ValueError(f"output_format must be 'parquet' or 'hats', got {output_format!r}.")
     fmt: Literal["parquet", "hats"] = "hats" if output_format == "hats" else "parquet"
 
@@ -717,15 +712,25 @@ def _build_empty_survey_frame(emulator: PipelineEmulator, survey_info: SurveyInf
 
 def _cleanup_survey_output_dirs(survey_dir: Path, stage_dir: Path | None, *, had_exc: bool) -> None:
     """Clean ``.tmp_write/`` and empty ``stage_dir``, never masking an active exception."""
+    first_err: OSError | None = None
     try:
         _remove_tmp_write_dir(survey_dir)
-        if stage_dir is not None and stage_dir.is_dir() and not any(stage_dir.iterdir()):
-            stage_dir.rmdir()
     except OSError as exc:
         if had_exc:
-            _LOGGER.warning("Cleanup failed for output directories under '%s': %s", survey_dir, exc)
+            _LOGGER.warning("Failed to remove temporary staging dir under '%s': %s", survey_dir, exc)
         else:
-            raise
+            first_err = exc
+    if stage_dir is not None:
+        try:
+            if not any(stage_dir.iterdir()):
+                stage_dir.rmdir()
+        except OSError as exc:
+            if had_exc:
+                _LOGGER.warning("Failed to remove empty stage_dir '%s': %s", stage_dir, exc)
+            elif first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 def _verify_returned_regions(
@@ -779,7 +784,7 @@ def _finalize_survey_disk_outputs(
             return [write_empty_parquet_region(empty_frame, survey_dir=survey_dir)]
         return written
 
-    has_rows = any(res.path is not None and res.n_rows > 0 for res in write_results)
+    has_rows = any(res.path is not None for res in write_results)
     empty_frame_opt = None if has_rows else _build_empty_survey_frame(emulator, survey_info)
     eff_skymap = DEFAULT_HATS_SKYMAP_ORDER if skymap_order is None else skymap_order
     return finalize_hats_catalog(
@@ -800,29 +805,20 @@ def _emulate_empty_survey(
     output_format: Literal["parquet", "hats"],
 ) -> NestedFrame | list[Path] | Path:
     """Produce canonical 0-row in-memory, Parquet, or HATS output without creating ``stage_dir``."""
-    empty_frame = _build_empty_survey_frame(emulator, survey_info)
     if out_root is None:
-        return empty_frame
+        return _build_empty_survey_frame(emulator, survey_info)
 
     survey_dir = out_root / survey_info.survey_name
     survey_dir.mkdir(parents=True, exist_ok=True)
-    had_exc = False
-    try:
-        if output_format == "parquet":
-            return [write_empty_parquet_region(empty_frame, survey_dir=survey_dir)]
-        return finalize_hats_catalog(
-            survey_dir,
-            [],
-            catalog_name=survey_info.survey_name,
-            empty_frame=empty_frame,
-            skymap_order=DEFAULT_HATS_SKYMAP_ORDER,
-            builder=f"emulynx {__version__}",
-        )
-    except BaseException:
-        had_exc = True
-        raise
-    finally:
-        _cleanup_survey_output_dirs(survey_dir, None, had_exc=had_exc)
+    return _finalize_survey_disk_outputs(
+        [],
+        [],
+        survey_dir=survey_dir,
+        output_format=output_format,
+        skymap_order=DEFAULT_HATS_SKYMAP_ORDER,
+        emulator=emulator,
+        survey_info=survey_info,
+    )
 
 
 def _emulate_survey_regions(
@@ -857,28 +853,14 @@ def _emulate_survey_regions(
         output_format=output_format,
     )
     expected_regions = [task.region for task in tasks]
-    if survey_dir is None:
-        raw_mem = _map_tasks(
-            _run_region_task,
-            tasks,
-            executor=executor,
-            num_jobs=num_jobs,
-            desc=f"Emulating {survey_info.survey_name}",
-            unit="region",
-            progress_bar=progress_bar,
-        )
-        return _merge_region_outputs(
-            cast(list[tuple[tuple[int, int], NestedFrame]], raw_mem),
-            expected_regions,
-            survey_name=survey_info.survey_name,
-        )
+    if survey_dir is not None:
+        assert stage_dir is not None
+        survey_dir.mkdir(parents=True, exist_ok=True)
+        stage_dir.mkdir(parents=True, exist_ok=True)
 
-    assert stage_dir is not None
-    survey_dir.mkdir(parents=True, exist_ok=True)
-    stage_dir.mkdir(parents=True, exist_ok=True)
     had_exc = False
     try:
-        raw_disk = _map_tasks(
+        raw_results = _map_tasks(
             _run_region_task,
             tasks,
             executor=executor,
@@ -887,12 +869,18 @@ def _emulate_survey_regions(
             unit="region",
             progress_bar=progress_bar,
         )
+        if survey_dir is None:
+            return _merge_region_outputs(
+                cast(list[tuple[tuple[int, int], NestedFrame]], raw_results),
+                expected_regions,
+                survey_name=survey_info.survey_name,
+            )
         return _finalize_survey_disk_outputs(
-            cast(list[RegionWriteResult], raw_disk),
+            cast(list[RegionWriteResult], raw_results),
             expected_regions,
             survey_dir=survey_dir,
             output_format=output_format,
-            skymap_order=tasks[0].skymap_order if tasks else None,
+            skymap_order=tasks[0].skymap_order,
             emulator=emulator,
             survey_info=survey_info,
         )
@@ -900,7 +888,8 @@ def _emulate_survey_regions(
         had_exc = True
         raise
     finally:
-        _cleanup_survey_output_dirs(survey_dir, stage_dir, had_exc=had_exc)
+        if survey_dir is not None:
+            _cleanup_survey_output_dirs(survey_dir, stage_dir, had_exc=had_exc)
 
 
 @overload
@@ -963,7 +952,7 @@ def emulate_products(
     surveys: Sequence[str] | None = None,
     group_cols: str | Mapping[str, str] | None = None,
     rng: int | np.integer[Any] | np.random.Generator | None = None,
-    output_path: str | os.PathLike[str] | None = None,
+    output_path: str | os.PathLike[str] | None,
     output_format: Literal["parquet", "hats"] = "parquet",
     executor: Any = None,
     num_jobs: int | None = None,
@@ -1013,7 +1002,10 @@ def emulate_products(
         Root directory for out-of-core disk outputs. When ``None`` (default), returns
         in-memory ``NestedFrame``s. When set, each survey writes into
         ``<output_path>/<survey_name>/`` and receives ``stage_dir =
-        <output_path>/<survey_name>_aux/`` (automatically removed if empty).
+        <output_path>/<survey_name>_aux/`` (automatically removed if empty). Distributed
+        executors require ``output_path`` to live on a filesystem shared by all workers;
+        partial committed region outputs survive a mid-run failure rather than being
+        silently deleted.
     output_format : {'parquet', 'hats'}, default 'parquet'
         On-disk catalog format when ``output_path`` is set. ``'parquet'`` writes plain
         per-region Parquet files and returns ``list[Path]`` per survey; ``'hats'``
