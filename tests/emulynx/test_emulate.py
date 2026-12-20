@@ -1785,3 +1785,26 @@ def test_emulate_products_stage_dir_aux_and_output_validation(
         )
     assert len(dask_exec.futures) >= 2
     assert all((not f.cancelled) and f.awaited for f in dask_exec.futures[1:])
+
+    # Worker-raised BaseException (e.g. SystemExit) still drains running sibling stdlib futures.
+    sibling_done: list[bool] = []
+
+    def _sys_exit_or_wait(idx: int) -> int:
+        if idx == 0:
+            time.sleep(0.05)
+            raise SystemExit(1)
+        time.sleep(0.15)
+        sibling_done.append(True)
+        return idx
+
+    with ThreadPoolExecutor(max_workers=2) as tpool, pytest.raises(SystemExit):
+        emulate_mod._map_tasks(
+            _sys_exit_or_wait,
+            [0, 1],
+            executor=tpool,
+            num_jobs=None,
+            desc="test",
+            unit="task",
+            progress_bar=False,
+        )
+    assert sibling_done == [True]

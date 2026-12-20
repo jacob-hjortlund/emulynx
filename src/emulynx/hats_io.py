@@ -79,6 +79,7 @@ _FULL_SKY_ARCSEC: float = 180.0 * 3600.0
 _MAX_CDSHEALPIX_ORDER: int = 29
 _STAGE2_BATCH_SIZE: int = 4096
 _TMP_WRITE_DIRNAME: str = ".tmp_write"
+_LOGGER = logging.getLogger(__name__)
 
 # Scale-invariant analytic HEALPix bounds across all orders (0-29): worst-case distance
 # from a sheared polar-cap seam cell to outside its 1-ring is >= 0.673 * resol (> 0.5),
@@ -717,9 +718,6 @@ def partition_sky(
     )
 
 
-_LOGGER = logging.getLogger(__name__)
-
-
 @dataclass(frozen=True)
 class RegionWriteResult:
     """Picklable metadata returned after writing one HEALPix region to disk.
@@ -1015,8 +1013,11 @@ def finalize_hats_catalog(
         skymap_order, name="skymap_order", min_val=0, max_val=MAX_HATS_ORDER, exc_type=ValueError
     )
     non_empty = sorted((r for r in region_results if r.path is not None), key=lambda r: r.region)
-    if not non_empty and empty_frame is None:
-        raise ValueError("empty_frame is required to finalize a 0-row HATS catalog.")
+    empty_schema: pa.Schema | None = None
+    if not non_empty:
+        if empty_frame is None:
+            raise ValueError("empty_frame is required to finalize a 0-row HATS catalog.")
+        empty_schema = _nested_frame_to_arrow_table(empty_frame, add_healpix_29=True)[0].schema
 
     aggregator = HistogramAggregator(sky_order)
     for res in non_empty:
@@ -1045,10 +1046,9 @@ def finalize_hats_catalog(
             survey_dir, order_by_healpix=True, create_thumbnail=False, create_metadata=True
         )
     else:
-        assert empty_frame is not None
+        assert empty_schema is not None
         dataset_dir = survey_dir / "dataset"
         dataset_dir.mkdir(parents=True, exist_ok=True)
-        empty_schema = _nested_frame_to_arrow_table(empty_frame, add_healpix_29=True)[0].schema
         pq.write_metadata(empty_schema, dataset_dir / "_common_metadata")
         pq.write_metadata(empty_schema, dataset_dir / "_metadata")
 

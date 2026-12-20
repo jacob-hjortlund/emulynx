@@ -429,12 +429,19 @@ def _map_accepts_pure(executor: Any) -> bool:
 def _cancel_and_drain_futures(futures: Sequence[Any]) -> None:
     """Cancel pending stdlib futures and wait for all remaining futures to settle."""
     # Only cancel stdlib futures (running ones refuse cancel); Dask cancel() invalidates result() immediately.
+    stdlib_futs: list[concurrent.futures.Future[Any]] = []
+    other_futs: list[Any] = []
     for fut in futures:
         if isinstance(fut, concurrent.futures.Future):
             with contextlib.suppress(Exception):
                 fut.cancel()
-    for fut in futures:
-        with contextlib.suppress(Exception, concurrent.futures.CancelledError):
+            stdlib_futs.append(fut)
+        else:
+            other_futs.append(fut)
+    if stdlib_futs:
+        concurrent.futures.wait(stdlib_futs)
+    for fut in other_futs:
+        with contextlib.suppress(Exception):
             fut.result()
 
 
@@ -455,7 +462,7 @@ def _drain_futures(
                 _cancel_and_drain_futures(futures[idx + 1 :])
                 raise
             except BaseException:
-                # Non-Exception (e.g., KeyboardInterrupt) may leave fut itself still running.
+                # Non-Exception (e.g., KeyboardInterrupt/SystemExit): wait() handles done/running safely.
                 _cancel_and_drain_futures(futures[idx:])
                 raise
             pbar.update(1)
@@ -487,25 +494,17 @@ def _collect_mapped_tasks(
         if _map_accepts_pure(active_executor)
         else active_executor.map(fn, tasks)
     )
-    it = iter(raw_results)
-    try:
-        first = next(it)
-    except StopIteration:
-        return []
-    if hasattr(first, "result") and callable(first.result):
-        futures = [first]
-        try:
-            futures.extend(it)
-        except BaseException:
-            _cancel_and_drain_futures(futures)
-            raise
-        return cast(list[_R], _drain_futures(futures, desc=desc, unit=unit, progress_bar=progress_bar))
+    if (
+        isinstance(raw_results, Sequence)
+        and raw_results
+        and hasattr(raw_results[0], "result")
+        and callable(raw_results[0].result)
+    ):
+        return cast(list[_R], _drain_futures(raw_results, desc=desc, unit=unit, progress_bar=progress_bar))
 
     collected: list[_R] = []
     with tqdm(total=len(tasks), desc=desc, unit=unit, disable=not progress_bar) as pbar:
-        collected.append(first)
-        pbar.update(1)
-        for item in it:
+        for item in raw_results:
             collected.append(item)
             pbar.update(1)
     return collected
@@ -649,7 +648,7 @@ def _resolve_active_surveys(
 def _validate_survey_dir_name(survey_name: str) -> str:
     """Validate that ``survey_name`` is a safe single directory segment for output paths."""
     name = require_nonempty_str(survey_name, name="survey_name", reject_outer_ws=True)
-    if name in (".", "..") or "/" in name or "\\" in name:
+    if name in (".", "..") or "/" in name or "\\" in name or Path(name).name != name:
         raise ValueError(
             f"survey_name {survey_name!r} must be a single safe directory name without path separators "
             "or '.'/'..' segments when output_path is specified."
@@ -663,7 +662,7 @@ def _validate_output_settings(
     active_surveys: Sequence[tuple[int, SurveyInfo, PipelineEmulator]],
 ) -> tuple[Path | None, Literal["parquet", "hats"]]:
     """Validate output format, path, survey directory names, collisions, and non-empty targets."""
-    if output_format not in ("parquet", "hats"):
+    if not isinstance(output_format, str) or output_format not in ("parquet", "hats"):
         raise ValueError(f"output_format must be 'parquet' or 'hats', got {output_format!r}.")
     fmt: Literal["parquet", "hats"] = "hats" if output_format == "hats" else "parquet"
 
