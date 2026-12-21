@@ -10,19 +10,27 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.special import gammainc, roots_legendre
 
+from .._validation import normalize_str_tuple
 from ..exceptions import CompatibilityError
 from ._optional import import_astrophot, import_torch
-from ._sersic import sersic_truncation_radius, sersic_unit_flux_ie
+from ._sersic import sersic_b_n, sersic_truncation_radius, sersic_unit_flux_ie
 from .grid import ImagePlane, SceneGrid
 
 _AP_SAMPLING_MODE: str = "simpsons"
 _AP_INTEGRATE_MODE: str = "bright"
 _AP_INTEGRATE_MAX_DEPTH: int = 3
 _AP_INTEGRATE_FRACTION: float = 0.05
+_AP_INTEGRATE_MIN_REFINED_PX: float = 16.0
 _AP_INTEGRATE_GRIDDING: int = 5
 _AP_INTEGRATE_QUAD_ORDER: int = 3
 _AP_SOFTENING_ARCSEC: float = 1e-3
+_AP_SOFTENING_RE_FRAC: float = 1e-4
+_POLAR_GL_ORDER: int = 16
+_GL_NODES, _GL_WEIGHTS = roots_legendre(_POLAR_GL_ORDER)
+_POLAR_GL_T: NDArray[np.float64] = np.asarray(0.5 * (_GL_NODES + 1.0), dtype=np.float64)
+_POLAR_GL_W: NDArray[np.float64] = np.asarray(0.5 * _GL_WEIGHTS, dtype=np.float64)
 
 
 @dataclass(frozen=True)
@@ -42,7 +50,11 @@ class _ComponentJob:
     name: str
     fluxes: Mapping[str, float]
     morph: _MorphParams | Mapping[str, _MorphParams]
-    achromatic: bool
+
+    @property
+    def achromatic(self) -> bool:
+        """Return True when morphology is band-independent across all bands."""
+        return isinstance(self.morph, _MorphParams)
 
 
 @dataclass(frozen=True)
@@ -105,16 +117,86 @@ def _compute_unlensed_window(
     s = grid.pixel_scale
     nx_f = float(grid.nx)
     ny_f = float(grid.ny)
-    # Pixel index i spans [i - 0.5, i + 0.5]; clamp floats before int() to avoid overflow.
+    # Pixel index i spans [i - 0.5, i + 0.5]; clamp floats before floor/ceil to avoid overflow.
     i_lo = min(max((cx - r_trunc) / s - grid.origin_i + 0.5, 0.0), nx_f)
     i_hi = min(max((cx + r_trunc) / s - grid.origin_i + 0.5, 0.0), nx_f)
     j_lo = min(max((cy - r_trunc) / s - grid.origin_j + 0.5, 0.0), ny_f)
     j_hi = min(max((cy + r_trunc) / s - grid.origin_j + 0.5, 0.0), ny_f)
-    i0, i1 = int(math.floor(i_lo)), int(math.ceil(i_hi))
-    j0, j1 = int(math.floor(j_lo)), int(math.ceil(j_hi))
+    i0, i1 = math.floor(i_lo), math.ceil(i_hi)
+    j0, j1 = math.floor(j_lo), math.ceil(j_hi)
     if i1 <= i0 or j1 <= j0:
         return None
     return (i0, i1, j0, j1)
+
+
+def _core_pixel_bounds(
+    grid: SceneGrid,
+    bounds: tuple[int, int, int, int],
+    cx: float,
+    cy: float,
+) -> tuple[int, int, int, int] | None:
+    """Return bounds of central pixels within 1 pixel of ``(cx, cy)`` clamped to ``bounds``."""
+    i0, i1, j0, j1 = bounds
+    s = grid.pixel_scale
+    ic = cx / s - grid.origin_i
+    jc = cy / s - grid.origin_j
+    if not (i0 - 2.0 <= ic <= i1 + 1.0 and j0 - 2.0 <= jc <= j1 + 1.0):
+        return None
+    ci0, ci1 = max(i0, math.floor(ic) - 1), min(i1, math.ceil(ic) + 2)
+    cj0, cj1 = max(j0, math.floor(jc) - 1), min(j1, math.ceil(jc) + 2)
+    if ci1 <= ci0 or cj1 <= cj0:
+        return None
+    return (ci0, ci1, cj0, cj1)
+
+
+def _integrate_sersic_core_pixels(
+    grid: SceneGrid,
+    bounds: tuple[int, int, int, int],
+    *,
+    cx: float,
+    cy: float,
+    morph: _MorphParams,
+) -> NDArray[np.float64]:
+    """Integrate a unit-flux elliptical Sersic profile over a pixel block via polar Green's theorem."""
+    i0, i1, j0, j1 = bounds
+    s = grid.pixel_scale
+    nx_c, ny_c = i1 - i0, j1 - j0
+    x0_arr = (np.arange(i0, i1, dtype=np.float64) - 0.5 + grid.origin_i) * s
+    y0_arr = (np.arange(j0, j1, dtype=np.float64) - 0.5 + grid.origin_j) * s
+    xs0 = np.broadcast_to(x0_arr[None, :] - cx, (ny_c, nx_c))
+    ys0 = np.broadcast_to(y0_arr[:, None] - cy, (ny_c, nx_c))
+    dx = np.stack((xs0, xs0 + s, xs0 + s, xs0), axis=-1)
+    dy = np.stack((ys0, ys0, ys0 + s, ys0 + s), axis=-1)
+
+    pa = math.radians(morph.pa_deg)
+    sp, cp = math.sin(pa), math.cos(pa)
+    u = (dx * cp - dy * sp) / morph.q
+    v = dx * sp + dy * cp
+    bx, by = np.roll(u, -1, axis=-1), np.roll(v, -1, axis=-1)
+    ex, ey = bx - u, by - v
+    elen = np.hypot(ex, ey)
+    cross = u * by - v * bx
+    active = np.abs(cross) > 1e-14 * elen * (np.hypot(u, v) + np.hypot(bx, by))
+    if not np.any(active):
+        return np.zeros((ny_c, nx_c), dtype=np.float64)
+
+    ax_a, ay_a = u[active], v[active]
+    bx_a, by_a = bx[active], by[active]
+    ex_a, ey_a = ex[active], ey[active]
+    elen_a = elen[active]
+    cross_a = cross[active]
+    d = np.abs(cross_a) / elen_a
+    tx, ty = ex_a / elen_a, ey_a / elen_a
+    alpha_a = np.arctan2(ax_a * tx + ay_a * ty, d)
+    alpha_b = np.arctan2(bx_a * tx + by_a * ty, d)
+    dalpha = alpha_b - alpha_a
+    alpha = alpha_a[:, None] + dalpha[:, None] * _POLAR_GL_T[None, :]
+    r = d[:, None] / np.cos(alpha)
+    bn = sersic_b_n(morph.n)
+    frac = gammainc(2.0 * morph.n, bn * np.power(r / morph.r_eff, 1.0 / morph.n))
+    edge_vals = np.zeros_like(cross)
+    edge_vals[active] = np.sign(cross_a) * (dalpha / (2.0 * math.pi)) * (frac @ _POLAR_GL_W)
+    return np.asarray(np.maximum(np.sum(edge_vals, axis=-1), 0.0), dtype=np.float64)
 
 
 def _render_unlensed_component(
@@ -133,8 +215,14 @@ def _render_unlensed_component(
         if window_bounds is None
         else window_bounds
     )
-    if bounds is None or bounds[1] <= bounds[0] or bounds[3] <= bounds[2]:
+    if bounds is None:
         return None
+    core_bounds = _core_pixel_bounds(grid, bounds, cx, cy)
+    if core_bounds == bounds:
+        return bounds, _integrate_sersic_core_pixels(grid, bounds, cx=cx, cy=cy, morph=morph)
+    i0, i1, j0, j1 = bounds
+    n_px = (i1 - i0) * (j1 - j0)
+    integrate_fraction = min(1.0, max(_AP_INTEGRATE_FRACTION, math.sqrt(_AP_INTEGRATE_MIN_REFINED_PX / n_px)))
     pa_ap = (-math.radians(morph.pa_deg)) % math.pi
     ie = sersic_unit_flux_ie(morph.n, morph.r_eff, morph.q)
     model = ap.models.SersicGalaxy(
@@ -151,12 +239,19 @@ def _render_unlensed_component(
         sampling_mode=_AP_SAMPLING_MODE,
         integrate_mode=_AP_INTEGRATE_MODE,
         integrate_max_depth=_AP_INTEGRATE_MAX_DEPTH,
-        integrate_fraction=_AP_INTEGRATE_FRACTION,
+        integrate_fraction=integrate_fraction,
         integrate_gridding=_AP_INTEGRATE_GRIDDING,
         integrate_quad_order=_AP_INTEGRATE_QUAD_ORDER,
-        softening=_AP_SOFTENING_ARCSEC,
+        softening=min(_AP_SOFTENING_ARCSEC, _AP_SOFTENING_RE_FRAC * morph.r_eff),
     )
-    return bounds, np.asarray(model().data, dtype=np.float64)
+    stamp = np.asarray(model().data, dtype=np.float64)
+    if core_bounds is not None:
+        ci0, ci1, cj0, cj1 = core_bounds
+        stamp = stamp.copy()
+        stamp[cj0 - j0 : cj1 - j0, ci0 - i0 : ci1 - i0] = _integrate_sersic_core_pixels(
+            grid, core_bounds, cx=cx, cy=cy, morph=morph
+        )
+    return bounds, stamp
 
 
 def _try_resolve_band_key(comp: _ComponentJob, survey_name: str, band: str) -> str | None:
@@ -189,18 +284,19 @@ def _resolve_band_key(
 
 
 def _select_achromatic_targets(
-    achromatic: Sequence[tuple[_GalaxyJob, _ComponentJob]],
+    achromatic: Sequence[tuple[_GalaxyJob, _ComponentJob, _MorphParams, str]],
     survey_name: str,
     band: str,
     survey_bands: tuple[str, ...] | None,
-) -> list[str]:
-    """Determine resolvable target bands to accumulate together for achromatic components."""
+    excluded: set[str],
+) -> list[tuple[str, list[str]]]:
+    """Return uncovered resolvable target bands paired with per-component resolved flux keys."""
     if survey_bands is not None:
         candidates = list(dict.fromkeys((*survey_bands, band)))
     else:
         prefix = f"{survey_name}_"
         inferred: list[str] = []
-        for _, comp in achromatic:
+        for _, comp, _, _ in achromatic:
             for key in comp.fluxes:
                 if key.startswith(prefix) and len(key) > len(prefix):
                     inferred.append(key[len(prefix) :])
@@ -208,21 +304,23 @@ def _select_achromatic_targets(
                     inferred.append(key)
         inferred.append(band)
         candidates = list(dict.fromkeys(inferred))
-    return [
-        cand
-        for cand in candidates
-        if all(_try_resolve_band_key(comp, survey_name, cand) is not None for _, comp in achromatic)
-    ]
 
-
-def _morph_for_key(comp: _ComponentJob, key: str) -> _MorphParams:
-    """Return the morphology parameters corresponding to ``key`` for one component job."""
-    return comp.morph if isinstance(comp.morph, _MorphParams) else comp.morph[key]
+    targets: list[tuple[str, list[str]]] = []
+    for cand in candidates:
+        if cand != band and cand in excluded:
+            continue
+        if cand == band:
+            targets.append((cand, [key for _, _, _, key in achromatic]))
+            continue
+        keys = [_try_resolve_band_key(comp, survey_name, cand) for _, comp, _, _ in achromatic]
+        if all(k is not None for k in keys):
+            targets.append((cand, [k for k in keys if k is not None]))
+    return targets
 
 
 def _make_readonly_rfft2(plane: NDArray[np.float64]) -> NDArray[np.complex128]:
     """Compute a read-only ``complex128`` ``rfft2`` transform of a 2D real array."""
-    arr = np.asarray(np.fft.rfft2(plane), dtype=np.complex128)
+    arr: NDArray[np.complex128] = np.fft.rfft2(plane)
     arr.flags.writeable = False
     return arr
 
@@ -245,9 +343,14 @@ class StaticLightPlane:
     survey_name : str
         Survey prefix used when resolving ``<survey_name>_<band>`` keys before ``<band>``.
     survey_bands : sequence of str or None, optional
-        Optional survey bands to accumulate together during the first achromatic render.
+        Optional survey bands to accumulate together during achromatic rendering.
         When ``None``, candidate bands are inferred across achromatic components and
         filtered to those resolvable on every achromatic component.
+
+    Raises
+    ------
+    ValueError
+        If ``survey_bands`` is not ``None`` and is a bare string or contains invalid entries.
     """
 
     def __init__(
@@ -261,10 +364,15 @@ class StaticLightPlane:
         self._grid = grid
         self._jobs: tuple[_GalaxyJob, ...] = tuple(jobs)
         self._survey_name = survey_name
-        self._survey_bands: tuple[str, ...] | None = None if survey_bands is None else tuple(survey_bands)
+        self._survey_bands: tuple[str, ...] | None = (
+            None
+            if survey_bands is None
+            else normalize_str_tuple(survey_bands, name="survey_bands", deduplicate=True)
+        )
         self._fourier_cache: dict[str, NDArray[np.complex128]] = {}
         self._achromatic_fourier: dict[str, NDArray[np.complex128]] = {}
-        self._achromatic_done = False
+        self._achromatic_covered: set[str] = set()
+        self._zero_fft: NDArray[np.complex128] | None = None
 
     @property
     def grid(self) -> SceneGrid:
@@ -281,77 +389,75 @@ class StaticLightPlane:
         self,
         ap: Any,
         target: Any,
-        achromatic: Sequence[tuple[_GalaxyJob, _ComponentJob]],
+        achromatic: Sequence[tuple[_GalaxyJob, _ComponentJob, _MorphParams, str]],
         band: str,
     ) -> None:
-        """Render each achromatic component once and cache read-only per-band ``rfft2`` planes."""
-        target_bands = _select_achromatic_targets(achromatic, self._survey_name, band, self._survey_bands)
-        per_comp: list[tuple[_GalaxyJob, _ComponentJob, str, list[tuple[str, float]]]] = []
+        """Render each active achromatic component once and cache read-only per-band ``rfft2`` planes."""
+        excluded = self._achromatic_covered | self._fourier_cache.keys()
+        target_specs = _select_achromatic_targets(
+            achromatic, self._survey_name, band, self._survey_bands, excluded
+        )
+        target_bands = [tb for tb, _ in target_specs]
+        per_comp: list[tuple[_GalaxyJob, _MorphParams, list[tuple[str, float]]]] = []
         active_bands: set[str] = set()
-        for job, comp in achromatic:
-            band_key = _resolve_band_key(
-                comp, self._survey_name, band, node_label=job.node_label, class_label=job.class_label
-            )
+        for comp_idx, (job, comp, morph, _) in enumerate(achromatic):
             flux_entries: list[tuple[str, float]] = []
-            for tb in target_bands:
-                key = _resolve_band_key(
-                    comp, self._survey_name, tb, node_label=job.node_label, class_label=job.class_label
-                )
-                flux = comp.fluxes[key]
+            for tb, keys in target_specs:
+                flux = comp.fluxes[keys[comp_idx]]
                 if flux != 0.0:
                     flux_entries.append((tb, flux))
                     active_bands.add(tb)
-            per_comp.append((job, comp, band_key, flux_entries))
+            if flux_entries:
+                per_comp.append((job, morph, flux_entries))
 
         accum: dict[str, NDArray[np.float64]] = {
             tb: np.zeros(self._grid.shape, dtype=np.float64) for tb in target_bands if tb in active_bands
         }
-        for job, comp, band_key, flux_entries in per_comp:
-            if not flux_entries:
-                continue
-            rendered = _render_unlensed_component(
-                ap, target, self._grid, cx=job.cx, cy=job.cy, morph=_morph_for_key(comp, band_key)
-            )
+        for job, morph, flux_entries in per_comp:
+            rendered = _render_unlensed_component(ap, target, self._grid, cx=job.cx, cy=job.cy, morph=morph)
             if rendered is None:
                 continue
             (i0, i1, j0, j1), stamp = rendered
             for tb, flux in flux_entries:
                 accum[tb][j0:j1, i0:i1] += flux * stamp
+            del stamp, rendered
 
-        for tb, plane in accum.items():
+        while accum:
+            tb, plane = accum.popitem()
             if np.any(plane):
                 self._achromatic_fourier[tb] = _make_readonly_rfft2(plane)
-        accum.clear()
-        self._achromatic_done = True
+            del plane
+        self._achromatic_covered.update(target_bands)
 
     def _render_band_varying(
         self,
         ap: Any,
         target: Any,
-        active_varying: Sequence[tuple[_GalaxyJob, _ComponentJob, str, float]],
+        active_varying: Sequence[tuple[_GalaxyJob, _MorphParams, float]],
     ) -> NDArray[np.complex128] | None:
         """Render active band-varying components into one real-space sum and return its ``rfft2``."""
         band_accum = np.zeros(self._grid.shape, dtype=np.float64)
         rendered_any = False
-        for job, comp, key, flux in active_varying:
-            rendered = _render_unlensed_component(
-                ap, target, self._grid, cx=job.cx, cy=job.cy, morph=_morph_for_key(comp, key)
-            )
+        for job, morph, flux in active_varying:
+            rendered = _render_unlensed_component(ap, target, self._grid, cx=job.cx, cy=job.cy, morph=morph)
             if rendered is None:
                 continue
             (i0, i1, j0, j1), stamp = rendered
             band_accum[j0:j1, i0:i1] += flux * stamp
+            del stamp, rendered
             rendered_any = True
         if not rendered_any:
             return None
-        return np.asarray(np.fft.rfft2(band_accum), dtype=np.complex128)
+        return np.fft.rfft2(band_accum)
 
     def _cache_zero(self, band: str) -> NDArray[np.complex128]:
-        """Allocate, cache, and return a read-only zero ``rfft2`` array for ``band``."""
-        zero = np.zeros((self._grid.ny, self._grid.nx // 2 + 1), dtype=np.complex128)
-        zero.flags.writeable = False
-        self._fourier_cache[band] = zero
-        return zero
+        """Cache and return the shared read-only zero ``rfft2`` array for ``band``."""
+        if self._zero_fft is None:
+            zero = np.zeros((self._grid.ny, self._grid.nx // 2 + 1), dtype=np.complex128)
+            zero.flags.writeable = False
+            self._zero_fft = zero
+        self._fourier_cache[band] = self._zero_fft
+        return self._zero_fft
 
     def fourier(self, band: str) -> NDArray[np.complex128]:
         """Return the cached read-only ``rfft2`` static-light plane for ``band``.
@@ -379,8 +485,10 @@ class StaticLightPlane:
         if cached is not None:
             return cached
 
-        resolved_in_band: list[tuple[_GalaxyJob, _ComponentJob, str, float]] = []
+        achromatic: list[tuple[_GalaxyJob, _ComponentJob, _MorphParams, str]] = []
+        active_varying: list[tuple[_GalaxyJob, _MorphParams, float]] = []
         has_nonzero = False
+        has_nonzero_achrom = False
         for job in self._jobs:
             for comp in job.components:
                 key = _resolve_band_key(
@@ -389,34 +497,33 @@ class StaticLightPlane:
                 flux = comp.fluxes[key]
                 if flux != 0.0:
                     has_nonzero = True
-                resolved_in_band.append((job, comp, key, flux))
+                if isinstance(comp.morph, _MorphParams):
+                    if flux != 0.0:
+                        has_nonzero_achrom = True
+                    achromatic.append((job, comp, comp.morph, key))
+                elif flux != 0.0:
+                    active_varying.append((job, comp.morph[key], flux))
 
         if not has_nonzero:
             return self._cache_zero(band)
 
-        achromatic = [(job, comp) for job in self._jobs for comp in job.components if comp.achromatic]
-        active_varying = [
-            (job, comp, key, flux)
-            for job, comp, key, flux in resolved_in_band
-            if not comp.achromatic and flux != 0.0
-        ]
-        need_achromatic = (not self._achromatic_done) and bool(achromatic)
-
+        need_achromatic = (band not in self._achromatic_covered) and has_nonzero_achrom
         if need_achromatic or active_varying:
             with _render_context() as (ap, _):
                 target = _make_target_image(ap, self._grid)
                 if need_achromatic:
                     self._render_achromatic(ap, target, achromatic, band)
-                achrom_fft = self._achromatic_fourier.get(band)
                 if active_varying:
                     var_fft = self._render_band_varying(ap, target, active_varying)
                     if var_fft is not None:
-                        result = var_fft if achrom_fft is None else achrom_fft + var_fft
-                        result.flags.writeable = False
-                        self._fourier_cache[band] = result
-                        return result
+                        achrom_fft = self._achromatic_fourier.pop(band, None)
+                        if achrom_fft is not None:
+                            var_fft += achrom_fft
+                        var_fft.flags.writeable = False
+                        self._fourier_cache[band] = var_fft
+                        return var_fft
 
-        achrom_fft = self._achromatic_fourier.get(band)
+        achrom_fft = self._achromatic_fourier.pop(band, None)
         if achrom_fft is not None:
             self._fourier_cache[band] = achrom_fft
             return achrom_fft
