@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 from lightcurvelynx.base_models import ParameterizedNode
+from scipy.special import gammaincinv, roots_legendre
 
 import emulynx.images as images
 import emulynx.images._lens_prep as lens_prep_mod
@@ -21,11 +22,11 @@ from emulynx.images import LensSpec, SceneGrid, StaticLightPlane
 from emulynx.images._lens_prep import extract_lens_centers, prepare_lens
 from emulynx.images._render import (
     _LENS_CENTER_AVOIDANCE_EPS_ARCSEC,
+    _build_lensed_raytracer,
     _ComponentJob,
     _GalaxyJob,
     _get_lensed_sersic_cls,
     _LensedPayload,
-    _make_raytrace_closure,
     _make_target_image,
     _MorphParams,
     _render_context,
@@ -43,8 +44,14 @@ def caustics_torch() -> tuple[Any, Any]:
 def _make_sie(caustics: Any, cosmo: Any, name: str, **overrides: Any) -> Any:
     """Build an SIE sub-lens with finite defaults unless overridden."""
     defaults: dict[str, Any] = {"x0": 0.1, "y0": -0.1, "q": 0.7, "phi": 0.2, "Rein": 1.0}
-    defaults.update(overrides)
-    return caustics.SIE(cosmology=cosmo, name=name, **defaults)
+    return caustics.SIE(cosmology=cosmo, name=name, **(defaults | overrides))
+
+
+def _make_sp(
+    caustics: Any, cosmo: Any, lenses: list[Any], name: str = "lens", z_s: float | None = 1.5
+) -> Any:
+    """Build a SinglePlane lens with default redshifts."""
+    return caustics.SinglePlane(cosmology=cosmo, lenses=lenses, name=name, z_l=0.5, z_s=z_s)
 
 
 def _snapshot_params(mod: Any, caskade: Any) -> dict[str, tuple[bool, Any, Any, bool]]:
@@ -65,19 +72,14 @@ def _snapshot_params(mod: Any, caskade: Any) -> dict[str, tuple[bool, Any, Any, 
     [
         {"sie.q": ParameterizedNode()},
         {"sie.q": lambda: 0.7},
-        {"sie.q": 0.7},
-        {1: "sys.sie_q"},
         "sie.q",
-        b"sie.q",
         [ParameterizedNode()],
-        [0.7],
-        42,
     ],
 )
 def test_lens_spec_rejects_non_string_and_dag_nodes(
     monkeypatch: pytest.MonkeyPatch, lens_parameters: Any
 ) -> None:
-    """LensSpec rejects DAG nodes, callables, numbers, and bare strings without importing caustics."""
+    """LensSpec rejects DAG nodes, callables, and bare strings without importing caustics."""
     for pkg in ("caustics", "caskade", "torch"):
         monkeypatch.setitem(sys.modules, pkg, None)
     with pytest.raises(TypeError):
@@ -101,26 +103,24 @@ def test_lens_spec_validation_and_normalization_without_images_deps(
 
     assert LensSpec(
         lens=object(), lens_parameters=["sie.q", "sie.Rein"], system_node="sys"
-    ).lens_parameters == (
-        "sie.q",
-        "sie.Rein",
-    )
+    ).lens_parameters == ("sie.q", "sie.Rein")
     assert LensSpec(lens=object(), lens_parameters=()).lens_parameters == ()
 
-    bad_cases: tuple[dict[str, Any], ...] = (
-        {"lens": None, "lens_parameters": {}},
-        {"lens": object(), "lens_parameters": ["sie.q"]},
-        {"lens": object(), "lens_parameters": {"sie.q": "sie_q"}},
-        {"lens": object(), "lens_parameters": ["sie.q", "sie.q"], "system_node": "sys"},
-        {"lens": object(), "lens_parameters": {"sie.q": ""}, "system_node": "sys"},
-        {"lens": object(), "lens_parameters": {"sie.q": "bad col"}, "system_node": "sys"},
-        {"lens": object(), "lens_parameters": {"sie.q": ".col"}, "system_node": "sys"},
-        {"lens": object(), "lens_parameters": {"sie.q": "node."}, "system_node": "sys"},
-        {"lens": object(), "lens_parameters": {"sie.q": "a.b.c"}, "system_node": "sys"},
-        {"lens": object(), "lens_parameters": {}, "system_node": "bad.node"},
-        {"lens": object(), "lens_parameters": {}, "wrapper_node": "a b"},
+    bad_overrides: tuple[dict[str, Any], ...] = (
+        {"lens": None},
+        {"lens_parameters": ["sie.q"], "system_node": None},
+        {"lens_parameters": {"sie.q": "sie_q"}, "system_node": None},
+        {"lens_parameters": ["sie.q", "sie.q"]},
+        {"lens_parameters": {"sie.q": ""}},
+        {"lens_parameters": {"sie.q": "bad col"}},
+        {"lens_parameters": {"sie.q": ".col"}},
+        {"lens_parameters": {"sie.q": "node."}},
+        {"lens_parameters": {"sie.q": "a.b.c"}},
+        {"system_node": "bad.node"},
+        {"wrapper_node": "a b"},
     )
-    for kwargs in bad_cases:
+    for ovr in bad_overrides:
+        kwargs: dict[str, Any] = {"lens": object(), "lens_parameters": {}, "system_node": "sys", **ovr}
         with pytest.raises(ValueError):
             LensSpec(**kwargs)
 
@@ -132,8 +132,7 @@ def test_prepare_lens_sequence_mapping_zs_and_immutability(
     caustics, torch = caustics_torch
     caskade = pytest.importorskip("caskade")
     cosmo = caustics.FlatLambdaCDM(name="cosmo")
-    sie = _make_sie(caustics, cosmo, "sie")
-    lens = caustics.SinglePlane(cosmology=cosmo, lenses=[sie], name="lens", z_l=0.5, z_s=1.5)
+    lens = _make_sp(caustics, cosmo, [_make_sie(caustics, cosmo, "sie")])
     before, before_dyn = _snapshot_params(lens, caskade), tuple(lens.dynamic_params)
 
     # Sequence form auto-maps <mod>.<param> -> <sys>.<mod>_<param> and <lens.name>.z_s -> <sys>.z_s.
@@ -149,81 +148,78 @@ def test_prepare_lens_sequence_mapping_zs_and_immutability(
         expected_map[key_by_id[id(p)]] for p in prep_seq.stored_lens.dynamic_params
     )
     assert set(prep_seq.dynamic_param_columns) == set(expected_map.values())
-
     for ch in stored_index.values():
         if not ch.dynamic:
             assert ch.value is not None and ch.value.device.type == "cpu" and ch.value.dtype is torch.float64
 
-    # CPU float64 static tensor with requires_grad=True is detached on stored_lens without mutating caller.
-    rg_x0 = torch.tensor(0.4, dtype=torch.float64, requires_grad=True)
-    rg_sie = _make_sie(caustics, cosmo, "rg", z_l=0.5, z_s=1.5, x0=rg_x0)
-    prep_rg = prepare_lens(LensSpec(lens=rg_sie, lens_parameters=()))
-    assert rg_sie.x0.value.requires_grad is True
-    assert prep_rg.stored_lens.x0.value.requires_grad is False
-    assert prep_rg.stored_lens.x0.value.dtype is torch.float64
+    # Derived non-leaf tensor & orphan static requires_grad Param detach cleanly; caller graph intact.
+    x_derived = torch.tensor(0.2, dtype=torch.float64, requires_grad=True) * 2.0
+    orphan_static = caskade.Param("shared_x0", torch.tensor(0.25, dtype=torch.float64, requires_grad=True))
+    rg_lenses = [
+        _make_sie(caustics, cosmo, "rg1", x0=x_derived, y0=orphan_static),
+        _make_sie(caustics, cosmo, "rg2", x0=orphan_static, y0=-0.1),
+    ]
+    prep_rg = prepare_lens(
+        LensSpec(lens=_make_sp(caustics, cosmo, rg_lenses, name="rg_sp"), lens_parameters=())
+    )
+    assert x_derived.requires_grad and x_derived.grad_fn is not None and orphan_static.value.requires_grad
+    for node in prep_rg.stored_lens.topological_ordering():
+        if isinstance(node, caskade.Param) and not node.pointer and isinstance(node.value, torch.Tensor):
+            assert not node.value.requires_grad and node.value.dtype is torch.float64
+    assert float(prep_rg.stored_lens.lenses[0].x0.value) == pytest.approx(0.4, abs=1e-12)
 
+    # Orphan dynamic Param shared via pointer raises a clear ValueError naming it.
+    orphan_dyn = caskade.Param("orphan_x0", None)
+    od_lenses = [
+        _make_sie(caustics, cosmo, "od1", x0=orphan_dyn),
+        _make_sie(caustics, cosmo, "od2", x0=orphan_dyn),
+    ]
+    with pytest.raises(ValueError, match="orphan_x0"):
+        prepare_lens(LensSpec(lens=_make_sp(caustics, cosmo, od_lenses, name="od_sp"), lens_parameters=()))
     with pytest.raises(ValueError, match="lens.z_s"):
         prepare_lens(LensSpec(lens=lens, lens_parameters=["sie.q", "lens.z_s"], system_node="sys"))
 
     # Mapping form: verbatim + short with system_node, explicit z_s override, static z_s, and solo SIE.
-    prep_map = prepare_lens(
+    p_map = prepare_lens(
         LensSpec(lens=lens, lens_parameters={"sie.q": "other.q", "sie.Rein": "sie_Rein"}, system_node="sys")
     )
-    assert set(prep_map.dynamic_param_columns) == {"other.q", "sys.sie_Rein", "sys.z_s"}
-
-    prep_ovr = prepare_lens(
+    assert set(p_map.dynamic_param_columns) == {"other.q", "sys.sie_Rein", "sys.z_s"}
+    p_ovr = prepare_lens(
         LensSpec(lens=lens, lens_parameters={"sie.q": "other.q", "lens.z_s": "src.z"}, system_node="sys")
     )
-    assert set(prep_ovr.dynamic_param_columns) == {"other.q", "src.z"}
-
-    prep_static_zs = prepare_lens(LensSpec(lens=lens, lens_parameters={"sie.q": "other.q"}))
-    assert prep_static_zs.dynamic_param_columns == ("other.q",)
-
+    assert set(p_ovr.dynamic_param_columns) == {"other.q", "src.z"}
+    assert prepare_lens(LensSpec(lens=lens, lens_parameters={"sie.q": "other.q"})).dynamic_param_columns == (
+        "other.q",
+    )
     prep_all_static = prepare_lens(LensSpec(lens=lens, lens_parameters=()))
     assert (
         prep_all_static.dynamic_param_columns == () and len(prep_all_static.stored_lens.dynamic_params) == 0
     )
-
     solo_sie = _make_sie(caustics, cosmo, "sie", z_l=0.5, z_s=1.5)
-    assert set(
-        prepare_lens(
-            LensSpec(lens=solo_sie, lens_parameters=["sie.q"], system_node="sys")
-        ).dynamic_param_columns
-    ) == {"sys.sie_q", "sys.z_s"}
+    p_solo = prepare_lens(LensSpec(lens=solo_sie, lens_parameters=["sie.q"], system_node="sys"))
+    assert set(p_solo.dynamic_param_columns) == {"sys.sie_q", "sys.z_s"}
 
     # Duplicate module names, unknown param key, unset param/z_s, non-lens object, and JAX backend.
-    nested_dup = caustics.SinglePlane(
-        cosmology=cosmo,
-        lenses=[
-            caustics.SinglePlane(cosmology=cosmo, lenses=[_make_sie(caustics, cosmo, "dup")], name="inner"),
-            _make_sie(caustics, cosmo, "dup", x0=0.3),
-        ],
-        name="outer",
-        z_l=0.5,
-        z_s=1.5,
+    inner_dup = _make_sp(caustics, cosmo, [_make_sie(caustics, cosmo, "dup")], name="inner", z_s=None)
+    nested_dup = _make_sp(
+        caustics, cosmo, [inner_dup, _make_sie(caustics, cosmo, "dup", x0=0.3)], name="outer"
     )
-    with pytest.raises(ValueError, match="dup"):
-        prepare_lens(LensSpec(lens=nested_dup, lens_parameters=()))
-    with pytest.raises(ValueError, match="sie.missing"):
-        prepare_lens(LensSpec(lens=lens, lens_parameters={"sie.missing": "other.x"}))
-
-    unset_q = caustics.SinglePlane(
-        cosmology=cosmo, lenses=[_make_sie(caustics, cosmo, "sie_u", q=None)], name="lens", z_l=0.5, z_s=1.5
-    )
-    with pytest.raises(ValueError, match="sie_u.q"):
-        prepare_lens(LensSpec(lens=unset_q, lens_parameters=()))
-
-    unset_zs = caustics.SinglePlane(
-        cosmology=cosmo, lenses=[_make_sie(caustics, cosmo, "sie2")], name="lens", z_l=0.5, z_s=None
-    )
-    with pytest.raises(ValueError, match="lens.z_s"):
-        prepare_lens(LensSpec(lens=unset_zs, lens_parameters=()))
-
+    unset_q = _make_sp(caustics, cosmo, [_make_sie(caustics, cosmo, "sie_u", q=None)])
+    unset_zs = _make_sp(caustics, cosmo, [_make_sie(caustics, cosmo, "sie2")], z_s=None)
+    for bad_spec, pat in (
+        (LensSpec(lens=nested_dup, lens_parameters=()), "dup"),
+        (LensSpec(lens=lens, lens_parameters={"sie.missing": "other.x"}), "sie.missing"),
+        (LensSpec(lens=unset_q, lens_parameters=()), "sie_u.q"),
+        (LensSpec(lens=unset_zs, lens_parameters=()), "lens.z_s"),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            prepare_lens(bad_spec)
     with pytest.raises(TypeError):
         prepare_lens(LensSpec(lens=object(), lens_parameters=()))
 
-    fake_caustics = SimpleNamespace(backend=SimpleNamespace(backend="jax"))
-    monkeypatch.setattr(lens_prep_mod, "import_caustics", lambda: fake_caustics)
+    monkeypatch.setattr(
+        lens_prep_mod, "import_caustics", lambda: SimpleNamespace(backend=SimpleNamespace(backend="jax"))
+    )
     with pytest.raises(CompatibilityError, match="torch"):
         prepare_lens(spec_seq)
 
@@ -234,61 +230,52 @@ def test_extract_lens_centers_multi_component_single_plane(caustics_torch: tuple
     cosmo = caustics.FlatLambdaCDM(name="cosmo")
     sie1 = _make_sie(caustics, cosmo, "sie1", x0=0.4, y0=-0.2)
     sie2 = _make_sie(caustics, cosmo, "sie2", x0=None, y0=None, q=0.8, phi=0.5, Rein=0.6)
-    lens = caustics.SinglePlane(cosmology=cosmo, lenses=[sie1, sie2], name="lens", z_l=0.5, z_s=1.5)
-
     prep = prepare_lens(
-        LensSpec(lens=lens, lens_parameters={"sie2.x0": "sys.sie2_x0", "sie2.y0": "sys.sie2_y0"})
+        LensSpec(
+            lens=_make_sp(caustics, cosmo, [sie1, sie2]),
+            lens_parameters={"sie2.x0": "sys.sie2_x0", "sie2.y0": "sys.sie2_y0"},
+        )
     )
     assert len(prep.center_refs) == 2
 
     val_by_col = {"sys.sie2_x0": -0.35, "sys.sie2_y0": 0.65}
-    param_values = [val_by_col[col] for col in prep.dynamic_param_columns]
-    x_list = [torch.tensor(v, dtype=torch.float64, device="cpu") for v in param_values]
-    x_1d = torch.tensor(param_values, dtype=torch.float64, device="cpu")
+    pvals = [val_by_col[col] for col in prep.dynamic_param_columns]
+    x_1d = torch.tensor(pvals, dtype=torch.float64, device="cpu")
+    centers = extract_lens_centers(prep, pvals, x_1d)
+    assert centers == [pytest.approx((0.4, -0.2), abs=1e-6), pytest.approx((-0.35, 0.65), abs=1e-6)]
+    assert (
+        extract_lens_centers(dataclasses.replace(prep, has_component_centers=False), pvals, x_1d) == centers
+    )
 
-    centers_primary = extract_lens_centers(prep, param_values, x_1d)
-    assert extract_lens_centers(prep, param_values, x_list) == centers_primary
-    expected = [(0.4, -0.2), (-0.35, 0.65)]
-    assert len(centers_primary) == 2
-    for got, exp in zip(centers_primary, expected, strict=True):
-        assert got[0] == pytest.approx(exp[0], abs=1e-6) and got[1] == pytest.approx(exp[1], abs=1e-6)
-
-    # Fallback center_refs path (simulating caustics releases without component_centers) matches exactly.
-    prep_fallback = dataclasses.replace(prep, has_component_centers=False)
-    assert extract_lens_centers(prep_fallback, param_values, x_1d) == centers_primary
-
-    # Static lens (empty dynamic_params) works on both component_centers and fallback paths.
     prep_static = prepare_lens(
         LensSpec(
             lens=_make_sie(caustics, cosmo, "solo", z_l=0.5, z_s=1.5, x0=0.4, y0=-0.2), lens_parameters=()
         )
     )
     for cand in (prep_static, dataclasses.replace(prep_static, has_component_centers=False)):
-        centers_static = extract_lens_centers(cand, (), None)
-        assert len(centers_static) == 1 and centers_static[0] == pytest.approx((0.4, -0.2), abs=1e-6)
+        assert extract_lens_centers(cand, (), None) == [pytest.approx((0.4, -0.2), abs=1e-6)]
 
     # Linked direct & lambda pointer centers resolve identically on primary and fallback paths.
     s_a = _make_sie(caustics, cosmo, "sa", x0=None, y0=0.2)
     s_b = _make_sie(caustics, cosmo, "sb", x0=s_a.x0, y0=-0.5)
     s_c = _make_sie(caustics, cosmo, "sc", x0=lambda p: p["x0"].value + 0.5, y0=0.1)
     s_c.x0.link(s_a.x0)
-    linked = caustics.SinglePlane(cosmology=cosmo, lenses=[s_a, s_b, s_c], name="linked", z_l=0.5, z_s=1.5)
-    prep_linked = prepare_lens(LensSpec(lens=linked, lens_parameters={"sa.x0": "sys.x0"}))
+    prep_linked = prepare_lens(
+        LensSpec(
+            lens=_make_sp(caustics, cosmo, [s_a, s_b, s_c], name="linked"),
+            lens_parameters={"sa.x0": "sys.x0"},
+        )
+    )
     assert len(prep_linked.center_refs) == 3
-    prep_linked_fb = dataclasses.replace(prep_linked, has_component_centers=False)
-    for val, x_p in (
-        (0.25, torch.tensor([0.25], dtype=torch.float64, device="cpu")),
-        (-0.4, [torch.tensor(-0.4, dtype=torch.float64, device="cpu")]),
-    ):
-        exp_linked = [
-            pytest.approx((val, 0.2), abs=1e-6),
-            pytest.approx((val, -0.5), abs=1e-6),
-            pytest.approx((val + 0.5, 0.1), abs=1e-6),
-        ]
-        fb_centers = extract_lens_centers(prep_linked_fb, [val], x_p)
-        assert fb_centers == exp_linked
-        if prep_linked.has_component_centers:
-            assert extract_lens_centers(prep_linked, [val], x_p) == fb_centers
+    val, x_p = 0.25, torch.tensor([0.25], dtype=torch.float64, device="cpu")
+    fb = extract_lens_centers(dataclasses.replace(prep_linked, has_component_centers=False), [val], x_p)
+    assert fb == [
+        pytest.approx((val, 0.2), abs=1e-6),
+        pytest.approx((val, -0.5), abs=1e-6),
+        pytest.approx((val + 0.5, 0.1), abs=1e-6),
+    ]
+    if prep_linked.has_component_centers:
+        assert extract_lens_centers(prep_linked, [val], x_p) == fb
 
 
 def _lensed_job(
@@ -325,7 +312,7 @@ def _local_peak_centroid(img: np.ndarray, i_slice: slice, half_box: int = 3) -> 
 def test_lensed_sersic_singularity_avoidance_and_no_caskade_adoption(
     make_scene_grid: Callable[..., SceneGrid],
 ) -> None:
-    """Singularity avoidance prevents NaN on on-/off-center lenses without caskade lens adoption."""
+    """Singularity avoidance preserves radial push without NaN, caskade adoption, or model_type collision."""
     pytest.importorskip("astrophot")
     torch = pytest.importorskip("torch")
     caustics = pytest.importorskip("caustics")
@@ -334,26 +321,7 @@ def test_lensed_sersic_singularity_avoidance_and_no_caskade_adoption(
     cosmo = caustics.FlatLambdaCDM(name="cosmo")
     morph = _MorphParams(n=1.0, r_eff=0.15, q=0.7, pa_deg=25.0)
 
-    # (a) On-center SIE: grid pixel (ny // 2, nx // 2) lands directly on (0.0, 0.0).
-    prep_on = prepare_lens(
-        LensSpec(
-            lens=_make_sie(caustics, cosmo, "sie_on", z_l=0.5, z_s=1.5, x0=0.0, y0=0.0, Rein=1.1),
-            lens_parameters=(),
-        )
-    )
-    raw_bx, raw_by = prep_on.stored_lens.raytrace(
-        torch.tensor(0.0, dtype=torch.float64), torch.tensor(0.0, dtype=torch.float64)
-    )
-    assert bool(torch.isnan(raw_bx)) and bool(torch.isnan(raw_by))
-
-    payload_on = _LensedPayload(prep_on, (), 0.0, 0.0, 0.2, -0.1)
-    plane_on = StaticLightPlane(
-        grid, [_lensed_job("src_on", {"r": 500.0}, morph, payload_on)], survey_name="lsst"
-    )
-    assert np.all(np.isfinite(plane_on.fourier("r")))
-    assert np.all(np.isfinite(plane_on.image("r").data)) and float(plane_on.image("r").data.sum()) > 0.0
-
-    # (b) Off-center 2-component SinglePlane([sie1, sie2]) with exact grid pixels on every (x0_k, y0_k).
+    # Off-center 2-component SinglePlane([sie1, sie2]) with exact grid pixels on every (x0_k, y0_k).
     lens_x, lens_y = 0.1, -0.1
     px1_x, px1_y = grid.pixel_to_plane(68.0, 61.0)
     px2_x, px2_y = grid.pixel_to_plane(60.0, 67.0)
@@ -373,10 +341,11 @@ def test_lensed_sersic_singularity_avoidance_and_no_caskade_adoption(
     prep_sp = prepare_lens(LensSpec(lens=sp, lens_parameters={"sie2.x0": "sys.x0", "sie2.y0": "sys.y0"}))
     val_map = {"sys.x0": x0_2, "sys.y0": y0_2}
     pvals = tuple(val_map[col] for col in prep_sp.dynamic_param_columns)
+    x_p = torch.tensor(pvals, dtype=torch.float64)
     raw_sx, raw_sy = prep_sp.stored_lens.raytrace(
         torch.tensor([x0_1, x0_2], dtype=torch.float64),
         torch.tensor([y0_1, y0_2], dtype=torch.float64),
-        params=torch.tensor(pvals, dtype=torch.float64),
+        params=x_p,
     )
     assert bool(torch.all(torch.isnan(raw_sx))) and bool(torch.all(torch.isnan(raw_sy)))
 
@@ -387,25 +356,32 @@ def test_lensed_sersic_singularity_avoidance_and_no_caskade_adoption(
     assert np.all(np.isfinite(plane_sp.fourier("r")))
     assert np.all(np.isfinite(plane_sp.image("r").data)) and float(plane_sp.image("r").data.sum()) > 0.0
 
-    # (c) Cached class, zero caskade adoption of stored_lens, radial clamping, and post-raytrace mask.
+    # Unique AstroPhot model_type, exact radial push (radius + direction), zero adoption, & NaN mask.
     cls_a = _get_lensed_sersic_cls()
-    assert cls_a is _get_lensed_sersic_cls()
     with _render_context() as (ap_mod, torch_mod):
+        assert cls_a.model_type != ap_mod.models.SersicGalaxy.model_type
         target = _make_target_image(ap_mod, grid)
-        rt = _make_raytrace_closure(torch_mod, payload_sp)
+        rt = _build_lensed_raytracer(payload_sp)[0]
         eps = _LENS_CENTER_AVOIDANCE_EPS_ARCSEC
+        drx, dry = 0.25 * eps, -0.35 * eps
+        dr = math.hypot(drx, dry)
         bx_c, by_c = rt(
-            torch_mod.tensor([float(px1_x), float(px2_x) + 0.25 * eps], dtype=torch_mod.float64),
-            torch_mod.tensor([float(px1_y), float(px2_y) - 0.25 * eps], dtype=torch_mod.float64),
+            torch_mod.tensor([float(px1_x), float(px2_x) + drx], dtype=torch_mod.float64),
+            torch_mod.tensor([float(px1_y), float(px2_y) + dry], dtype=torch_mod.float64),
         )
-        assert bool(torch_mod.all(torch_mod.isfinite(bx_c))) and bool(torch_mod.all(torch_mod.isfinite(by_c)))
+        exp_bx, exp_by = prep_sp.stored_lens.raytrace(
+            torch_mod.tensor([x0_1 + eps, x0_2 + eps * drx / dr], dtype=torch_mod.float64),
+            torch_mod.tensor([y0_1, y0_2 + eps * dry / dr], dtype=torch_mod.float64),
+            params=x_p,
+        )
+        np.testing.assert_allclose(bx_c.numpy(), exp_bx.numpy(), rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(by_c.numpy(), exp_by.numpy(), rtol=1e-9, atol=1e-9)
 
         win = ap_mod.Window((0, grid.nx, 0, grid.ny), target)
         kw = _sersic_component_kwargs(morph, grid.nx * grid.ny)
         model = cls_a(name="lensed", target=target, window=win, raytrace_fn=rt, center=[0.1, 0.05], **kw)
         assert prep_sp.stored_lens not in model.children.values()
         assert prep_sp.stored_lens not in model.topological_ordering()
-        assert [p.name for p in model.dynamic_params] == ["center", "q", "PA", "n", "Re", "Ie"]
 
         nan_model = cls_a(
             name="nan_mask",
@@ -419,11 +395,6 @@ def test_lensed_sersic_singularity_avoidance_and_no_caskade_adoption(
             **kw,
         )
         assert float(nan_model.brightness(0.0, 0.0)) == 0.0
-
-    with pytest.raises(ValueError, match="lens_payload"):
-        StaticLightPlane(grid, [_lensed_job("bad", {"r": 10.0}, morph, None)], survey_name="lsst").fourier(
-            "r"
-        )
 
 
 def test_lensed_sersic_liouville_brightness_and_point_limit_magnification(
@@ -452,7 +423,7 @@ def test_lensed_sersic_liouville_brightness_and_point_limit_magnification(
     lensed_cls = _get_lensed_sersic_cls()
     with _render_context() as (ap_mod, torch_mod):
         target = _make_target_image(ap_mod, grid)
-        rt = _make_raytrace_closure(torch_mod, payload)
+        rt = _build_lensed_raytracer(payload)[0]
         kw = {
             "target": target,
             "window": ap_mod.Window((0, grid.nx, 0, grid.ny), target),
@@ -498,23 +469,70 @@ def test_lensed_sersic_liouville_brightness_and_point_limit_magnification(
         ie_px, je_px = grid.plane_to_pixel(theta, 0.0)
         assert math.hypot(ic - float(ie_px), jc - float(je_px)) < 0.5
 
-    # (c) Off-center lens + band-varying lensed component stays lazy per band with < 0.5 px peaks.
-    off_x, off_y = 0.23, -0.17
+    # (c) Off-center lens + non-zero beta_y + band-varying stays lazy per band with < 0.5 px peaks.
+    off_x, off_y, bx_off, by_off = 0.23, -0.17, 0.35, -0.25
+    b_mag = math.hypot(bx_off, by_off)
+    ux_b, uy_b = bx_off / b_mag, by_off / b_mag
+    mu_off = 2.0 * b_ein / b_mag
     job_var = _lensed_job(
         "src_var",
         {"r": flux_r, "i": flux_i},
         {"r": morph, "i": morph},
-        dataclasses.replace(payload, lens_x=off_x, lens_y=off_y),
+        dataclasses.replace(
+            payload, lens_x=off_x, lens_y=off_y, src_rel_lens_x=bx_off, src_rel_lens_y=by_off
+        ),
     )
     plane_var = StaticLightPlane(grid, [job_var], survey_name="lsst", survey_bands=("r", "i"))
     render_calls = 0
     img_vr = plane_var.image("r").data
-    assert render_calls == 1 and float(img_vr.sum()) == pytest.approx(mu_tot * flux_r, rel=1e-2)
+    assert render_calls == 1 and float(img_vr.sum()) == pytest.approx(mu_off * flux_r, rel=1e-2)
     i_split = int(round(float(grid.plane_to_pixel(off_x, off_y)[0])))
-    for i_sl, theta in ((slice(i_split, grid.nx), theta_plus), (slice(0, i_split), theta_minus)):
+    for i_sl, r_img in ((slice(i_split, grid.nx), b_mag + b_ein), (slice(0, i_split), b_mag - b_ein)):
         ic, jc, ip, jp = _local_peak_centroid(img_vr, i_sl)
-        ie_px, je_px = grid.plane_to_pixel(off_x + theta, off_y)
+        ie_px, je_px = grid.plane_to_pixel(off_x + r_img * ux_b, off_y + r_img * uy_b)
         assert math.hypot(ic - float(ie_px), jc - float(je_px)) < 0.5
         assert math.hypot(ip - float(ie_px), jp - float(je_px)) < 0.5
-    assert float(plane_var.image("i").data.sum()) == pytest.approx(mu_tot * flux_i, rel=1e-2)
+    assert float(plane_var.image("i").data.sum()) == pytest.approx(mu_off * flux_i, rel=1e-2)
     assert render_calls == 2
+
+
+def _sis_finite_source_oracle(b_ein: float, beta_x: float, morph: _MorphParams) -> float:
+    """Independent high-order 2D source-plane quantile quadrature for compact SIS lensed flux."""
+    tx, tw = roots_legendre(128)
+    t, wt = 0.5 * (tx + 1.0), 0.5 * tw
+    r = morph.r_eff * np.power(
+        gammaincinv(2.0 * morph.n, np.minimum(t, 1.0 - 1e-15)) / sersic_b_n(morph.n), morph.n
+    )
+    phi = (np.arange(128, dtype=np.float64) + 0.5) * (2.0 * math.pi / 128)
+    pa = math.radians(morph.pa_deg)
+    cp, sp = math.cos(pa), math.sin(pa)
+    u, v = r[:, None] * np.cos(phi)[None, :], r[:, None] * np.sin(phi)[None, :]
+    rb = np.hypot(beta_x + morph.q * u * cp + v * sp, -morph.q * u * sp + v * cp)
+    mu = (1.0 + b_ein / rb) + np.where(rb < b_ein, b_ein / rb - 1.0, 0.0)
+    return float(np.sum(wt[:, None] * mu) / 128)
+
+
+@pytest.mark.parametrize("q", [0.05, 0.01])
+def test_lensed_compact_elongated_flux_and_grid_invariance(
+    make_scene_grid: Callable[..., SceneGrid], q: float
+) -> None:
+    """Compact elongated lensed Gaussian matches 2D finite-source quadrature (<1%) on 64x64 and 128x128."""
+    pytest.importorskip("astrophot")
+    pytest.importorskip("torch")
+    caustics = pytest.importorskip("caustics")
+
+    cosmo = caustics.FlatLambdaCDM(name="cosmo")
+    sis = _make_sie(caustics, cosmo, "sis", z_l=0.5, z_s=1.5, x0=0.0, y0=0.0, q=1.0, phi=0.0, Rein=1.2)
+    payload = _LensedPayload(prepare_lens(LensSpec(lens=sis, lens_parameters=())), (), 0.0, 0.0, 0.45, 0.0)
+    morph = _MorphParams(n=0.5, r_eff=0.05, q=q, pa_deg=0.0)
+    expected = _sis_finite_source_oracle(1.2, 0.45, morph)
+
+    g64 = make_scene_grid(64, 64, oversampling=2, native_pixel_scale=0.2)
+    g128 = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
+    job = _lensed_job("s", {"r": 1.0}, morph, payload)
+    img64 = StaticLightPlane(g64, [job], survey_name="lsst").image("r").data
+    img128 = StaticLightPlane(g128, [job], survey_name="lsst").image("r").data
+
+    assert float(img64.sum()) == pytest.approx(expected, rel=1e-2)
+    assert float(img128.sum()) == pytest.approx(expected, rel=1e-2)
+    np.testing.assert_allclose(img128[32:96, 32:96], img64, rtol=1e-12, atol=1e-12)

@@ -30,16 +30,14 @@ def _validate_token(val: Any, *, name: str, hint: str = "") -> str:
 def _validate_col_ref(val: Any, *, key: str, system_node: str | None) -> str:
     """Validate one mapping value as ``'<node>.<col>'`` or short ``'<col>'``."""
     col = _validate_token(val, name=f"LensSpec lens_parameters[{key!r}]", hint=_NO_DAG_HINT)
-    if "." in col:
-        node_part, _, col_part = col.partition(".")
+    node_part, sep, col_part = col.partition(".")
+    if sep:
         if not node_part or not col_part or "." in col_part:
             raise ValueError(
-                f"LensSpec lens_parameters[{key!r}] must be '<node>.<col>' or '<col>', got {col!r}."
+                f"Invalid ref {col!r} for lens_parameters[{key!r}]; use '<node>.<col>' or '<col>'."
             )
     elif system_node is None:
-        raise ValueError(
-            f"LensSpec lens_parameters[{key!r}]={col!r} omits '<node>.' and requires system_node."
-        )
+        raise ValueError(f"Short ref {col!r} for lens_parameters[{key!r}] requires system_node.")
     return col
 
 
@@ -55,22 +53,19 @@ class LensSpec:
     lens : Any
         ``caustics`` lens model (e.g., ``SIE`` or ``SinglePlane``); never mutated.
     lens_parameters : Mapping[str, str] or Sequence[str]
-        Mapping from ``"<mod>.<param>"`` to ``"<node>.<col>"`` or short ``"<col>"``, or a
-        non-string sequence of lens keys mapped to ``"<system_node>.<mod>_<param>"``.
+        Mapping from ``"<mod>.<param>"`` to ``"<node>.<col>"`` or ``"<col>"``, or a
+        non-string sequence mapped to ``"<system_node>.<mod>_<param>"``.
     system_node : str or None, optional
-        Upstream lens system node label (e.g., ``CausticsStrongLensSystem``). Required for
-        non-empty sequences and short column names; auto-maps ``"<lens.name>.z_s"`` to
-        ``"<system_node>.z_s"`` unless explicitly overridden in a mapping.
+        Upstream lens system node label; auto-maps ``"<lens.name>.z_s"`` unless overridden.
     wrapper_node : str or None, optional
-        Optional wrapper node label supplying ``<wrapper>.lens_ra`` and ``<wrapper>.lens_dec`` [deg].
+        Optional wrapper node supplying ``<wrapper>.lens_ra`` and ``<wrapper>.lens_dec`` [deg].
 
     Raises
     ------
     TypeError
-        If ``lens_parameters`` is not a ``Mapping`` or non-string ``Sequence``, or has non-``str`` items.
+        If ``lens_parameters`` is invalid or contains non-``str`` entries.
     ValueError
-        If ``lens`` is ``None``, identifiers/column refs are malformed, sequence keys repeat,
-        or ``system_node`` is missing when required.
+        If ``lens`` is ``None``, keys/refs are malformed, sequence keys repeat, or ``system_node`` is missing.
     """
 
     lens: Any
@@ -81,55 +76,34 @@ class LensSpec:
     def __post_init__(self) -> None:
         if self.lens is None:
             raise ValueError("LensSpec lens must not be None.")
-        sys_node = (
+        if self.system_node is not None:
             validate_galaxy_identifier(self.system_node, name="system_node")
-            if self.system_node is not None
-            else None
-        )
-        wrap_node = (
+        if self.wrapper_node is not None:
             validate_galaxy_identifier(self.wrapper_node, name="wrapper_node")
-            if self.wrapper_node is not None
-            else None
-        )
-        object.__setattr__(self, "system_node", sys_node)
-        object.__setattr__(self, "wrapper_node", wrap_node)
 
         raw = self.lens_parameters
         if isinstance(raw, Mapping):
             norm_map = {
-                (k := _validate_token(kr, name="LensSpec lens_parameters key")): _validate_col_ref(
-                    vr, key=k, system_node=sys_node
+                (k := _validate_token(kr, name="lens_parameters key")): _validate_col_ref(
+                    vr, key=k, system_node=self.system_node
                 )
                 for kr, vr in raw.items()
             }
             object.__setattr__(self, "lens_parameters", norm_map)
         elif isinstance(raw, Sequence) and not isinstance(raw, str | bytes | bytearray):
-            items = tuple(
-                _validate_token(entry, name="LensSpec lens_parameters entry", hint=_NO_DAG_HINT)
-                for entry in raw
-            )
+            items = tuple(_validate_token(e, name="lens_parameters entry", hint=_NO_DAG_HINT) for e in raw)
             if len(set(items)) != len(items):
                 raise ValueError("LensSpec lens_parameters sequence must not contain duplicate keys.")
-            if items and sys_node is None:
+            if items and self.system_node is None:
                 raise ValueError("LensSpec requires system_node for non-empty sequence lens_parameters.")
             object.__setattr__(self, "lens_parameters", items)
         else:
             raise TypeError(
-                "LensSpec lens_parameters must be a Mapping[str, str] or non-string Sequence[str], "
-                f"got {type(raw).__name__}."
+                f"lens_parameters must be Mapping[str, str] or Sequence[str], got {type(raw).__name__}."
             )
 
 
-@dataclass(frozen=True)
-class _CenterRef:
-    """Dynamic/pointer index or static coordinate [arcsec] for one sub-lens ``(x0, y0)``."""
-
-    x0_idx: int | None
-    x0_val: float
-    y0_idx: int | None
-    y0_val: float
-    x0_ptr_idx: int | None = None
-    y0_ptr_idx: int | None = None
+_CoordRef = tuple[int | None, float, int | None]
 
 
 @dataclass(frozen=True)
@@ -138,7 +112,7 @@ class _PreparedLens:
 
     stored_lens: Any
     dynamic_param_columns: tuple[str, ...]
-    center_refs: tuple[_CenterRef, ...]
+    center_refs: tuple[tuple[_CoordRef, _CoordRef], ...]
     has_component_centers: bool
 
 
@@ -150,12 +124,9 @@ def _lens_param_index(lens: Any, caskade: Any) -> dict[str, Any]:
             for key, child in node.children.items():
                 if isinstance(child, caskade.Param) and not child.pointer:
                     full_key = f"{node.name}.{key}"
-                    existing = index.get(full_key)
-                    if existing is not None and existing is not child:
-                        raise ValueError(
-                            f"Two different parameters share key {full_key!r}; give modules distinct `name=`."
-                        )
-                    index.setdefault(full_key, child)
+                    if (existing := index.get(full_key)) is not None and existing is not child:
+                        raise ValueError(f"Duplicate param key {full_key!r}; give modules distinct `name=`.")
+                    index[full_key] = child
     return index
 
 
@@ -167,77 +138,68 @@ def _resolve_lens_param_map(spec: LensSpec, lens_name: str, index: Mapping[str, 
     else:
         if z_s_key in spec.lens_parameters:
             raise ValueError(
-                f"Sequence lens_parameters may not include {z_s_key!r}; it auto-maps to "
-                f"'{spec.system_node}.z_s'. Pass a mapping to override it."
+                f"Sequence lens_parameters cannot include {z_s_key!r}; pass a mapping to override."
             )
         resolved = {k: f"{spec.system_node}.{k.replace('.', '_')}" for k in spec.lens_parameters}
-        if len(set(resolved.values())) != len(resolved):
-            raise ValueError("Sequence lens_parameters contains keys colliding on the same column name.")
 
     if spec.system_node is not None and z_s_key in index and z_s_key not in resolved:
-        auto_zs = f"{spec.system_node}.z_s"
-        if not isinstance(spec.lens_parameters, Mapping) and auto_zs in resolved.values():
-            raise ValueError(f"Sequence lens_parameters collides with auto-mapped {auto_zs!r}.")
-        resolved[z_s_key] = auto_zs
+        resolved[z_s_key] = f"{spec.system_node}.z_s"
     return resolved
 
 
-def _scalar_float(val: Any) -> float:
-    """Convert a scalar Python/NumPy/Torch value to ``float``, detaching tensors if needed."""
-    return float(val.detach() if hasattr(val, "detach") else val)
-
-
-def _resolve_center_coord(
-    param: Any, dynamic_idx_by_id: Mapping[int, int], topo_idx_by_id: Mapping[int, int]
-) -> tuple[int | None, float, int | None]:
+def _resolve_center_coord(param: Any, dyn_idx: Mapping[int, int], topo_idx: Mapping[int, int]) -> _CoordRef:
     """Resolve a sub-lens ``x0``/``y0`` Param to ``(dyn_idx, static_val, ptr_topo_idx)``."""
     pid = id(param)
-    if pid in dynamic_idx_by_id:
-        return dynamic_idx_by_id[pid], 0.0, None
-    if not param.pointer:
-        return None, _scalar_float(param.value), None
-    if any(id(node) in dynamic_idx_by_id for node in param.topological_ordering()):
-        return None, 0.0, topo_idx_by_id[pid]
-    val = param.value
-    if val is None:
-        return None, 0.0, topo_idx_by_id[pid]
-    return None, _scalar_float(val), None
+    if pid in dyn_idx:
+        return dyn_idx[pid], 0.0, None
+    if param.pointer and any(id(n) in dyn_idx for n in param.topological_ordering()):
+        return None, 0.0, topo_idx[pid]
+    return None, float(param.value), None
 
 
 def _extract_center_refs(
-    stored_lens: Any, caskade: Any, dynamic_idx_by_id: Mapping[int, int]
-) -> tuple[_CenterRef, ...]:
+    stored_lens: Any, caskade: Any, dyn_idx: Mapping[int, int]
+) -> tuple[tuple[_CoordRef, _CoordRef], ...]:
     """Extract fallback ``(x0, y0)`` center lookups for all sub-modules owning both params."""
     topo = stored_lens.topological_ordering()
-    topo_idx_by_id = {id(node): idx for idx, node in enumerate(topo)}
-    refs: list[_CenterRef] = []
+    topo_idx = {id(node): idx for idx, node in enumerate(topo)}
+    refs: list[tuple[_CoordRef, _CoordRef]] = []
     for node in topo:
-        if not isinstance(node, caskade.Module):
-            continue
-        x0_p, y0_p = node.children.get("x0"), node.children.get("y0")
-        if not (isinstance(x0_p, caskade.Param) and isinstance(y0_p, caskade.Param)):
-            continue
-        x0_idx, x0_val, x0_ptr = _resolve_center_coord(x0_p, dynamic_idx_by_id, topo_idx_by_id)
-        y0_idx, y0_val, y0_ptr = _resolve_center_coord(y0_p, dynamic_idx_by_id, topo_idx_by_id)
-        refs.append(_CenterRef(x0_idx, x0_val, y0_idx, y0_val, x0_ptr, y0_ptr))
+        if isinstance(node, caskade.Module):
+            x0_p, y0_p = node.children.get("x0"), node.children.get("y0")
+            if isinstance(x0_p, caskade.Param) and isinstance(y0_p, caskade.Param):
+                refs.append(
+                    (
+                        _resolve_center_coord(x0_p, dyn_idx, topo_idx),
+                        _resolve_center_coord(y0_p, dyn_idx, topo_idx),
+                    )
+                )
     return tuple(refs)
 
 
-def _resolve_ref_pair(
-    ref: _CenterRef, param_values: Sequence[float], topo: Sequence[Any] | None
-) -> tuple[float, float]:
-    """Resolve one ``_CenterRef`` pair to ``(x0, y0)`` [arcsec]."""
-    x0 = (
-        _scalar_float(topo[ref.x0_ptr_idx].value)
-        if ref.x0_ptr_idx is not None and topo is not None
-        else (float(param_values[ref.x0_idx]) if ref.x0_idx is not None else ref.x0_val)
-    )
-    y0 = (
-        _scalar_float(topo[ref.y0_ptr_idx].value)
-        if ref.y0_ptr_idx is not None and topo is not None
-        else (float(param_values[ref.y0_idx]) if ref.y0_idx is not None else ref.y0_val)
-    )
-    return x0, y0
+def _eval_coord(ref: _CoordRef, param_values: Sequence[float], topo: Sequence[Any] | None) -> float:
+    """Evaluate one ``_CoordRef`` tuple to a float coordinate [arcsec]."""
+    dyn_idx, static_val, ptr_idx = ref
+    if ptr_idx is not None and topo is not None:
+        return float(topo[ptr_idx].value)
+    return float(param_values[dyn_idx]) if dyn_idx is not None else static_val
+
+
+def _deepcopy_detached_lens(lens: Any, caskade: Any, torch: Any) -> Any:
+    """Deep-copy ``lens`` isolating upward ``_parents`` links and detaching all ``Param`` tensors."""
+    memo: dict[int, Any] = {}
+    for node in lens.topological_ordering():
+        if hasattr(node, "_parents"):
+            memo[id(node._parents)] = set()
+        if isinstance(node, caskade.Param) and not node.pointer:
+            for val in (node.value, *node.valid):
+                if isinstance(val, torch.Tensor):
+                    memo[id(val)] = val.detach().clone()
+    copied = copy.deepcopy(lens, memo)
+    for node in copied.topological_ordering():
+        for child in node.children.values():
+            child.parents.add(node)
+    return copied
 
 
 def prepare_lens(spec: LensSpec) -> _PreparedLens:
@@ -261,25 +223,20 @@ def prepare_lens(spec: LensSpec) -> _PreparedLens:
     CompatibilityError
         If ``caustics.backend.backend`` is not ``"torch"``.
     TypeError
-        If ``spec`` is not a :class:`LensSpec` or ``spec.lens`` is not a ray-tracing ``caskade.Module``.
+        If ``spec.lens`` is not a ray-tracing ``caskade.Module``.
     ValueError
         If module names collide, mapped keys are unknown, ``"<lens.name>.z_s"`` is in a
-        sequence, shared params conflict, or any unmapped param has ``value is None``.
+        sequence, shared params conflict, any unmapped param has ``value is None``, or any
+        unindexed/orphan dynamic ``Param`` remains unreachable from module children.
     """
-    if not isinstance(spec, LensSpec):
-        raise TypeError(f"prepare_lens expects a LensSpec, got {type(spec).__name__}.")
-
     caustics = import_caustics()
     if caustics.backend.backend != "torch":
-        raise CompatibilityError(
-            "StaticLight strong lensing requires CASKADE_BACKEND='torch' "
-            f"(caustics backend == 'torch'), got {caustics.backend.backend!r}."
-        )
+        raise CompatibilityError(f"Strong lensing requires torch backend, got {caustics.backend.backend!r}.")
 
     caskade, torch = import_caskade(), import_torch()
     if not isinstance(spec.lens, caskade.Module) or not callable(getattr(spec.lens, "raytrace", None)):
         raise TypeError(
-            f"LensSpec lens must be a caustics lens Module with raytrace(), got {type(spec.lens).__name__}."
+            f"LensSpec lens must be a caustics Module with raytrace(), got {type(spec.lens).__name__}."
         )
 
     index = _lens_param_index(spec.lens, caskade)
@@ -291,28 +248,26 @@ def prepare_lens(spec: LensSpec) -> _PreparedLens:
     for key, col in resolved_map.items():
         pid = id(index[key])
         if (prev := mapped_ids.get(pid)) is not None and prev[1] != col:
-            raise ValueError(
-                f"Shared Param {prev[0]!r}/{key!r} maps to conflicting columns {prev[1]!r} and {col!r}."
-            )
+            raise ValueError(f"Shared Param {prev[0]!r}/{key!r} conflicts: {prev[1]!r} vs {col!r}.")
         mapped_ids[pid] = (key, col)
 
     if unset := sorted(k for k, p in index.items() if p.value is None and id(p) not in mapped_ids):
         raise ValueError(f"Unmapped lens parameter(s) {unset} have value=None. Available: {sorted(index)}.")
 
-    stored_lens = copy.deepcopy(spec.lens)
+    stored_lens = _deepcopy_detached_lens(spec.lens, caskade, torch)
     stored_index = _lens_param_index(stored_lens, caskade)
     col_by_id = {id(stored_index[key]): col for key, col in resolved_map.items()}
-    unique_params = {id(p): p for p in stored_index.values()}
-    for pid, param in unique_params.items():
-        param.to_dynamic() if pid in col_by_id else param.to_static()
+    for pid, param in {id(p): p for p in stored_index.values()}.items():
+        if pid in col_by_id:
+            param.to_dynamic()
+        else:
+            param.to_static()
 
     with torch.no_grad():
         stored_lens.to(device="cpu", dtype=torch.float64)
-    for param in unique_params.values():
-        val = param.value
-        if isinstance(val, torch.Tensor) and val.requires_grad:
-            param.value = val.detach()
     dynamic_params = tuple(stored_lens.dynamic_params)
+    if unindexed := [p.name for p in dynamic_params if id(p) not in col_by_id]:
+        raise ValueError(f"Unindexed/orphan dynamic Param(s) {unindexed} cannot be bound by LensSpec.")
     dynamic_idx_by_id = {id(p): idx for idx, p in enumerate(dynamic_params)}
     return _PreparedLens(
         stored_lens=stored_lens,
@@ -323,9 +278,7 @@ def prepare_lens(spec: LensSpec) -> _PreparedLens:
 
 
 def extract_lens_centers(
-    prepared: _PreparedLens,
-    param_values: Sequence[float],
-    x_params: Any,
+    prepared: _PreparedLens, param_values: Sequence[float], x_params: Any
 ) -> list[tuple[float, float]]:
     """Extract sub-lens component centers ``(x0, y0)`` [arcsec] for singularity avoidance.
 
@@ -334,31 +287,35 @@ def extract_lens_centers(
     prepared : _PreparedLens
         Prepared lens returned by :func:`prepare_lens`.
     param_values : Sequence[float]
-        Dynamic parameter scalar values ordered identically to ``prepared.dynamic_param_columns``.
+        Dynamic parameter scalar values matching ``prepared.dynamic_param_columns``.
     x_params : Any
-        Backend tensor sequence (or 1D tensor) matching ``prepared.stored_lens.dynamic_params``;
-        ignored when ``prepared.dynamic_param_columns`` is empty.
+        Backend tensor matching ``prepared.stored_lens.dynamic_params``; ignored when static.
 
     Returns
     -------
     list of tuple of (float, float)
-        Sub-lens component centers ``[(x0_k, y0_k), ...]`` in lens-plane coordinates [arcsec].
+        Sub-lens centers ``[(x0_k, y0_k), ...]`` in lens-plane coordinates [arcsec].
     """
+    stored = prepared.stored_lens
     if prepared.has_component_centers:
         raw = (
-            prepared.stored_lens.component_centers(params=x_params)
+            stored.component_centers(params=x_params)
             if prepared.dynamic_param_columns
-            else prepared.stored_lens.component_centers()
+            else stored.component_centers()
         )
-        arr = np.asarray(raw.detach().cpu() if hasattr(raw, "detach") else raw, dtype=np.float64).reshape(
-            -1, 2
-        )
+        arr = np.asarray(raw, dtype=np.float64).reshape(-1, 2)
         return [(float(row[0]), float(row[1])) for row in arr]
-    if any(ref.x0_ptr_idx is not None or ref.y0_ptr_idx is not None for ref in prepared.center_refs):
+    if any(x0[2] is not None or y0[2] is not None for x0, y0 in prepared.center_refs):
         caskade = import_caskade()
-        topo = prepared.stored_lens.topological_ordering()
-        with caskade.ActiveContext(prepared.stored_lens):
+        topo = stored.topological_ordering()
+        with caskade.ActiveContext(stored):
             if prepared.dynamic_param_columns:
-                prepared.stored_lens.fill_params(x_params if x_params is not None else param_values)
-            return [_resolve_ref_pair(ref, param_values, topo) for ref in prepared.center_refs]
-    return [_resolve_ref_pair(ref, param_values, None) for ref in prepared.center_refs]
+                stored.fill_params(x_params)
+            return [
+                (_eval_coord(x0, param_values, topo), _eval_coord(y0, param_values, topo))
+                for x0, y0 in prepared.center_refs
+            ]
+    return [
+        (_eval_coord(x0, param_values, None), _eval_coord(y0, param_values, None))
+        for x0, y0 in prepared.center_refs
+    ]
