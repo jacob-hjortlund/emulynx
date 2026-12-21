@@ -5,8 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 import numpy as np
+import pandas as pd
+from numpy.typing import NDArray
 
-from ..._validation import coerce_float64_array, require_float
+from ..._validation import coerce_float64_array, require_float, series_to_int64
+from ...batch import BatchWorkspace
 from ...exceptions import CompatibilityError
 from ...stages import MeasurementStage
 from ...workspace import ColumnSpec, ProductSpec, Workspace
@@ -15,6 +18,34 @@ from ._common import _require_optional_frame
 __all__ = [
     "Extendedness",
 ]
+
+
+def _compute_extendedness_values(
+    detections: pd.DataFrame,
+    pixel_scale: float | NDArray[np.float64],
+    *,
+    exponent: float,
+) -> NDArray[np.float64]:
+    """Compute per-row ``extendedness`` [dimensionless] from second moments and ``pixel_scale``."""
+    n_det = len(detections)
+    ixx = coerce_float64_array(detections["ixx"], name="detections.ixx")
+    iyy = coerce_float64_array(detections["iyy"], name="detections.iyy")
+    ixx_psf = coerce_float64_array(detections["ixx_psf"], name="detections.ixx_psf")
+    iyy_psf = coerce_float64_array(detections["iyy_psf"], name="detections.iyy_psf")
+
+    ok = np.flatnonzero(np.isfinite(ixx) & np.isfinite(iyy) & np.isfinite(ixx_psf) & np.isfinite(iyy_psf))
+    ext = np.full(n_det, np.nan, dtype=np.float64)
+    if ok.size == 0:
+        return ext
+    ps_ok = pixel_scale[ok] if isinstance(pixel_scale, np.ndarray) else pixel_scale
+    inv_ps2 = 1.0 / (ps_ok * ps_ok)
+    t_obj = (ixx[ok] + iyy[ok]) * inv_ps2
+    t_psf = (ixx_psf[ok] + iyy_psf[ok]) * inv_ps2
+    pos = t_psf > 0.0
+    if bool(np.any(pos)):
+        chi = (t_obj[pos] - t_psf[pos]) / np.power(t_psf[pos], exponent)
+        ext[ok[pos]] = -np.expm1(-0.5 * chi * chi)
+    return ext
 
 
 class Extendedness(MeasurementStage):
@@ -105,20 +136,43 @@ class Extendedness(MeasurementStage):
             work["detections"] = out_empty
             return
 
-        ixx = coerce_float64_array(detections["ixx"], name="detections.ixx")
-        iyy = coerce_float64_array(detections["iyy"], name="detections.iyy")
-        ixx_psf = coerce_float64_array(detections["ixx_psf"], name="detections.ixx_psf")
-        iyy_psf = coerce_float64_array(detections["iyy_psf"], name="detections.iyy_psf")
-
-        ok = np.flatnonzero(np.isfinite(ixx) & np.isfinite(iyy) & np.isfinite(ixx_psf) & np.isfinite(iyy_psf))
-        ext = np.full(n_det, np.nan, dtype=np.float64)
-        inv_ps2 = 1.0 / (pixel_scale * pixel_scale)
-        t_obj = (ixx[ok] + iyy[ok]) * inv_ps2
-        t_psf = (ixx_psf[ok] + iyy_psf[ok]) * inv_ps2
-        pos = t_psf > 0.0
-        chi = (t_obj[pos] - t_psf[pos]) / np.power(t_psf[pos], self._exponent)
-        ext[ok[pos]] = -np.expm1(-0.5 * chi * chi)
-
+        ext = _compute_extendedness_values(detections, pixel_scale, exponent=self._exponent)
         out_det = detections.copy(deep=True)
         out_det["extendedness"] = ext
         work["detections"] = out_det
+
+    def run_batch(self, batch: BatchWorkspace) -> None:
+        """Compute size-based ``extendedness`` across all scenes and visits in ``batch["detections"]``.
+
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded multi-scene, multi-visit batch workspace containing ``detections``
+            with second moments in ``arcsec^2`` and ``obs_idx`` visit indices.
+
+        Raises
+        ------
+        CompatibilityError
+            If the survey ``ObsTable`` lacks valid positive finite ``pixel_scale`` [arcsec/px].
+        TypeError
+            If ``batch["detections"]`` is neither ``None`` nor a ``pandas.DataFrame``.
+        ValueError
+            If ``obs_idx`` is invalid or any required moment column contains boolean or
+            non-numeric values.
+        """
+        detections = _require_optional_frame(batch, "detections")
+        if detections is None:
+            batch["detections"] = None
+            return
+        if len(detections) == 0:
+            out_empty = detections.copy(deep=False)
+            out_empty["extendedness"] = np.empty(0, dtype=np.float64)
+            batch["detections"] = out_empty
+            return
+
+        obs_idx = series_to_int64(detections["obs_idx"], name="detections.obs_idx")
+        pixel_scale, _, _ = batch.context.visit_metadata(obs_idx)
+        ext = _compute_extendedness_values(detections, pixel_scale, exponent=self._exponent)
+        out_det = detections.copy(deep=False)
+        out_det["extendedness"] = ext
+        batch["detections"] = out_det

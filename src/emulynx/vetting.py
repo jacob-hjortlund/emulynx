@@ -22,11 +22,14 @@ from ._validation import (
     require_nonempty_str,
     series_to_int64,
 )
+from .batch import BatchContext, BatchWorkspace, _method_owner
 from .exceptions import CompatibilityError, WorkspaceAccessError
 from .sampler import (
     _TABULAR_DRAW_KEY_COLUMNS,
     KeyedSampler,
+    _has_duplicate_scene_obs,
     _resolve_tabular_draw_keys,
+    _resolve_tabular_draw_keys_batch,
     _validate_unique_draw_keys,
 )
 from .stages import BaseVettingStage
@@ -409,6 +412,51 @@ class VettingModel(ABC):
             ``pandas.Series`` is returned, its index must equal ``features.index``.
         """
 
+    def can_run_batch(self) -> bool:
+        """Return whether this model safely supports multi-scene, multi-visit batch evaluation.
+
+        Returns
+        -------
+        bool
+            ``True`` iff ``evaluate_batch`` is implemented on a subclass and is at least
+            as specialized in the MRO as ``evaluate``.
+        """
+        cls = type(self)
+        batch_owner = _method_owner(cls, "evaluate_batch")
+        if batch_owner is None or batch_owner is VettingModel:
+            return False
+        eval_owner = _method_owner(cls, "evaluate")
+        return eval_owner is None or issubclass(batch_owner, eval_owner)
+
+    def evaluate_batch(
+        self,
+        features: pd.DataFrame,
+        draws: DetectionDraws,
+    ) -> pd.Series | NDArray[Any]:
+        """Compute one scalar score or boolean decision per row across a multi-visit batch.
+
+        Parameters
+        ----------
+        features : pandas.DataFrame
+            Per-detection feature table of length ``len(draws)`` indexed by
+            ``RangeIndex(len(draws))``.
+        draws : DetectionDraws
+            Immutable multi-visit per-detection keyed draw handle bound to the active step.
+
+        Returns
+        -------
+        pandas.Series or numpy.ndarray
+            1D output of length ``len(draws)`` matching :attr:`output_dtype`.
+
+        Raises
+        ------
+        NotImplementedError
+            Always raised on the base class until overridden by a batch-capable subclass.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__}.evaluate_batch(features, draws) is not implemented."
+        )
+
 
 class ConstantVettingModel(VettingModel):
     """Vetting model emitting either a constant finite score or keyed Bernoulli booleans.
@@ -491,6 +539,28 @@ class ConstantVettingModel(VettingModel):
 
         assert self._score is not None
         return np.full(n, self._score, dtype=np.float64)
+
+    def evaluate_batch(
+        self,
+        features: pd.DataFrame,
+        draws: DetectionDraws,
+    ) -> pd.Series | NDArray[Any]:
+        """Evaluate constant scores or keyed Bernoulli pass/fail decisions across a batch.
+
+        Parameters
+        ----------
+        features : pandas.DataFrame
+            Per-detection feature table of length ``len(draws)``.
+        draws : DetectionDraws
+            Immutable multi-visit per-detection keyed draw handle.
+
+        Returns
+        -------
+        numpy.ndarray of float64 or pandas.Series of BooleanDtype
+            Constant score array (score mode) or nullable boolean Series preserving
+            ``features.index`` (pass-rate mode).
+        """
+        return self.evaluate(features, draws)
 
     def __repr__(self) -> str:
         """Return an unambiguous string representation of this model."""
@@ -861,6 +931,74 @@ class VettingStep:
         arr = values.to_numpy(dtype=np.float64, na_value=np.nan)
         return np.asarray(np.isfinite(arr) & (arr >= float(self._min_score)), dtype=np.bool_)
 
+    def can_run_batch(self, ctx: BatchContext) -> bool:
+        """Return whether this step safely supports multi-scene, multi-visit batch evaluation.
+
+        Parameters
+        ----------
+        ctx : BatchContext
+            Read-only batch execution context for the current chunk.
+
+        Returns
+        -------
+        bool
+            ``True`` iff the bound model supports batch evaluation and MRO overrides of
+            ``extract_features`` and ``filter_mask`` are matched by batch counterparts.
+        """
+        _ = ctx
+        if not self._model.can_run_batch():
+            return False
+        cls = type(self)
+        ext_owner = _method_owner(cls, "extract_features")
+        ext_batch_owner = _method_owner(cls, "extract_features_batch")
+        if ext_owner is None or ext_batch_owner is None or not issubclass(ext_batch_owner, ext_owner):
+            return False
+        flt_owner = _method_owner(cls, "filter_mask")
+        flt_batch_owner = _method_owner(cls, "filter_mask_batch")
+        return (
+            flt_owner is not None and flt_batch_owner is not None and issubclass(flt_batch_owner, flt_owner)
+        )
+
+    def extract_features_batch(
+        self,
+        batch: _StepBatchWorkspaceView,
+        detections: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """Extract per-detection model input features across a multi-scene, multi-visit batch.
+
+        Parameters
+        ----------
+        batch : _StepBatchWorkspaceView
+            Step-scoped read-only batch workspace view exposing ``context``, survey metadata,
+            ``component_for_rows`` (when ``'components'`` is declared in ``reads``), and
+            declared auxiliary products.
+        detections : pandas.DataFrame
+            Surviving detection rows indexed by ``RangeIndex(len(detections))``.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Feature DataFrame of length ``len(detections)`` aligned with ``detections.index``.
+        """
+        return VettingStep.extract_features(self, batch, detections)
+
+    def filter_mask_batch(self, values: pd.Series, detections: pd.DataFrame) -> NDArray[np.bool_]:
+        """Compute the boolean keep mask across a multi-visit batch when ``action == 'filter'``.
+
+        Parameters
+        ----------
+        values : pandas.Series
+            Validated, coerced step output Series aligned with ``detections.index``.
+        detections : pandas.DataFrame
+            Active detection table (including the newly attached step output column).
+
+        Returns
+        -------
+        numpy.ndarray of bool
+            1D boolean mask of length ``len(values)`` where ``True`` marks surviving rows.
+        """
+        return self.filter_mask(values, detections)
+
     def check_compatibility(
         self,
         survey_info: SurveyInfo,
@@ -899,6 +1037,35 @@ class VettingStep:
             f"{self.__class__.__name__}(name={self._name!r}, column={self.column!r}, "
             f"action={self._action!r}, min_score={self._min_score!r}, model={self._model!r})"
         )
+
+
+def _step_view_read(
+    source: Workspace | BatchWorkspace,
+    name: str,
+    *,
+    step_name: str,
+    allowed_reads: frozenset[str],
+    method_label: str,
+    source_label: str,
+) -> Any:
+    """Read a declared auxiliary product from ``source`` with read-only isolation for arrays/Series."""
+    if name == "detections":
+        raise WorkspaceAccessError(
+            f"VettingStep {step_name!r} {method_label} cannot read {source_label}['detections']; "
+            "read active detection rows from the 'detections' parameter instead."
+        )
+    if name not in allowed_reads:
+        raise WorkspaceAccessError(
+            f"VettingStep {step_name!r} attempted to read undeclared product {name!r}."
+        )
+    val = source[name]
+    if isinstance(val, np.ndarray):
+        view = val.view()
+        view.flags.writeable = False
+        return view
+    if isinstance(val, pd.Series):
+        return val.copy(deep=True)
+    return val
 
 
 class _StepWorkspaceView:
@@ -942,23 +1109,14 @@ class _StepWorkspaceView:
 
     def __getitem__(self, name: str) -> Any:
         """Read a declared auxiliary product (read-only view for arrays), rejecting ``'detections'``."""
-        if name == "detections":
-            raise WorkspaceAccessError(
-                f"VettingStep {self._step_name!r} extract_features cannot read work['detections']; "
-                "read active detection rows from the 'detections' parameter instead."
-            )
-        if name not in self._allowed_reads:
-            raise WorkspaceAccessError(
-                f"VettingStep {self._step_name!r} attempted to read undeclared product {name!r}."
-            )
-        val = self._work[name]
-        if isinstance(val, np.ndarray):
-            view = val.view()
-            view.flags.writeable = False
-            return view
-        if isinstance(val, pd.Series):
-            return val.copy(deep=True)
-        return val
+        return _step_view_read(
+            self._work,
+            name,
+            step_name=self._step_name,
+            allowed_reads=self._allowed_reads,
+            method_label="extract_features",
+            source_label="work",
+        )
 
     def __setitem__(self, name: str, value: Any) -> None:
         """Reject any workspace product write inside ``VettingStep.extract_features``."""
@@ -978,6 +1136,81 @@ class _StepWorkspaceView:
         """Reject nested row appends inside ``VettingStep.extract_features``."""
         raise WorkspaceAccessError(
             f"VettingStep {self._step_name!r} extract_features cannot append nested rows to {table_name!r}."
+        )
+
+
+class _StepBatchWorkspaceView:
+    """Read-only batch workspace proxy restricting a ``VettingStep`` to its own declared reads."""
+
+    def __init__(
+        self,
+        batch: BatchWorkspace,
+        *,
+        step_name: str,
+        allowed_reads: frozenset[str],
+    ) -> None:
+        """Bind a step-scoped read-only view over ``batch``."""
+        self._batch = batch
+        self._step_name = step_name
+        self._allowed_reads = allowed_reads
+
+    @property
+    def context(self) -> BatchContext:
+        """Return the read-only batch execution context."""
+        return self._batch.context
+
+    @property
+    def survey_info(self) -> SurveyInfo:
+        """Return the active survey metadata."""
+        return self._batch.survey_info
+
+    @property
+    def sampler(self) -> KeyedSampler:
+        """Return the survey keyed sampler."""
+        return self._batch.sampler
+
+    @property
+    def stamp_size(self) -> int:
+        """Return the emulator stamp width in pixels."""
+        return self._batch.stamp_size
+
+    @property
+    def region(self) -> tuple[int, int]:
+        """Return the active ``(order, pixel)`` region identifier."""
+        return self._batch.region
+
+    @property
+    def stage_dir(self) -> Path | None:
+        """Return the auxiliary stage output directory, or ``None``."""
+        return self._batch.stage_dir
+
+    def __getitem__(self, name: str) -> Any:
+        """Read a declared auxiliary product (read-only view for arrays), rejecting ``'detections'``."""
+        return _step_view_read(
+            self._batch,
+            name,
+            step_name=self._step_name,
+            allowed_reads=self._allowed_reads,
+            method_label="extract_features_batch",
+            source_label="batch",
+        )
+
+    def component_for_rows(
+        self, scene_id: ArrayLike, obs_idx: ArrayLike
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        """Look up ``(comp_ra, comp_dec, comp_flux)`` when ``'components'`` is declared in ``reads``."""
+        if "components" not in self._allowed_reads:
+            raise WorkspaceAccessError(
+                f"VettingStep {self._step_name!r} attempted to call component_for_rows without "
+                "declaring 'components' in reads."
+            )
+        return self._batch.component_for_rows(scene_id, obs_idx)
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        """Reject any batch workspace product write inside ``VettingStep.extract_features_batch``."""
+        raise WorkspaceAccessError(
+            f"VettingStep {self._step_name!r} extract_features_batch is read-only and cannot write "
+            f"workspace product {name!r}."
         )
 
 
@@ -1021,6 +1254,44 @@ def _extract_detection_draw_keys(
         sampler=work.sampler,
         obs_idx=visit.obs_idx,
         psf_sigma=visit.psf_sigma,
+        context="VettingStage",
+    )
+    if derived:
+        det_df["_draw_cell_i"] = ci
+        det_df["_draw_cell_j"] = cj
+        det_df["_draw_slot"] = slot
+    return (ci, cj, slot)
+
+
+def _extract_detection_draw_keys_batch(
+    det_df: pd.DataFrame,
+    *,
+    batch: BatchWorkspace,
+    scene_slots: NDArray[np.int64],
+    obs_idx: NDArray[np.int64],
+    key_mode: Literal["tabular", "image", "none"],
+) -> tuple[NDArray[np.int64], ...]:
+    """Extract, validate, or derive integer draw keys scoped strictly per ``(scene_id, obs_idx)``."""
+    ctx = batch.context
+    if key_mode == "image":
+        px_i, px_j = (
+            series_to_int64(det_df[col], name=f"Detections draw-key column {col!r}")
+            for col in _IMAGE_DRAW_KEY_COLS
+        )
+        if _has_duplicate_scene_obs(scene_slots, obs_idx, ctx._obs_stride):
+            _validate_unique_draw_keys((scene_slots, obs_idx, px_i, px_j), label="(_peak_px_i, _peak_px_j)")
+        return (px_i, px_j)
+
+    psf_sigma: NDArray[np.float64] | None = None
+    if key_mode == "none":
+        _, _, psf_sigma = ctx.visit_metadata(obs_idx)
+    ci, cj, slot, derived, _ = _resolve_tabular_draw_keys_batch(
+        det_df,
+        scene_slots=scene_slots,
+        obs_idx=obs_idx,
+        obs_stride=ctx._obs_stride,
+        psf_sigma=psf_sigma,
+        sampler=batch.sampler,
         context="VettingStage",
     )
     if derived:
@@ -1174,49 +1445,157 @@ class VettingStage(BaseVettingStage):
                 class_labels=class_labels,
             )
 
+    def can_run_batch(self, ctx: BatchContext) -> bool:
+        """Return whether this stage and all configured steps support batch evaluation.
+
+        Parameters
+        ----------
+        ctx : BatchContext
+            Read-only batch execution context for the current chunk.
+
+        Returns
+        -------
+        bool
+            ``True`` iff this stage class supports batch execution and every configured
+            :class:`VettingStep` returns ``True`` from :meth:`VettingStep.can_run_batch`.
+        """
+        return super().can_run_batch(ctx) and all(step.can_run_batch(ctx) for step in self._steps)
+
     def _attach_empty_step_columns(self, df: pd.DataFrame, start_idx: int = 0) -> None:
         """Attach typed zero-row Series for steps from ``start_idx`` onward onto an empty DataFrame."""
         for col, empty_ser in self._empty_step_cols[start_idx:]:
             df[col] = empty_ser.copy(deep=True)
 
-    def _extract_and_validate_step_features(
-        self,
-        work: Workspace,
+    @staticmethod
+    def _validate_extracted_features(
+        features: Any,
         det_df: pd.DataFrame,
-        step_idx: int,
+        step: VettingStep,
+        *,
+        method_label: str,
     ) -> pd.DataFrame:
-        """Extract features for step ``step_idx`` via a read-only view and validate alignment."""
-        step = self._steps[step_idx]
-        step_work = _StepWorkspaceView(
-            work,
-            step_name=step.name,
-            allowed_reads=self._step_allowed_reads[step_idx],
-        )
-        det_arg = (
-            det_df if type(step).extract_features is VettingStep.extract_features else det_df.copy(deep=True)
-        )
-        features = step.extract_features(step_work, det_arg)
+        """Validate shape, index alignment, and required columns returned by a feature extractor."""
         if not isinstance(features, pd.DataFrame):
             raise TypeError(
-                f"VettingStep {step.name!r} extract_features must return a pandas.DataFrame, "
+                f"VettingStep {step.name!r} {method_label} must return a pandas.DataFrame, "
                 f"got {type(features).__name__}."
             )
         if len(features) != len(det_df):
             raise ValueError(
-                f"VettingStep {step.name!r} extract_features returned {len(features)} rows, "
+                f"VettingStep {step.name!r} {method_label} returned {len(features)} rows, "
                 f"expected {len(det_df)}."
             )
         if not _indexes_match(features.index, det_df.index):
             raise ValueError(
-                f"VettingStep {step.name!r} extract_features returned DataFrame with mismatched index "
+                f"VettingStep {step.name!r} {method_label} returned DataFrame with mismatched index "
                 "(must preserve detections.index positionally)."
             )
         missing_req = [col for col in step.model.required_features if col not in features.columns]
         if missing_req:
             raise ValueError(
-                f"VettingStep {step.name!r} extract_features omitted model.required_features: {missing_req}."
+                f"VettingStep {step.name!r} {method_label} omitted model.required_features: {missing_req}."
             )
         return features
+
+    def _extract_and_validate_step_features(
+        self,
+        source: Workspace | BatchWorkspace,
+        det_df: pd.DataFrame,
+        step_idx: int,
+        *,
+        is_batch: bool,
+    ) -> pd.DataFrame:
+        """Extract loop or batch features for step ``step_idx`` via a read-only view and validate."""
+        step = self._steps[step_idx]
+        allowed = self._step_allowed_reads[step_idx]
+        if is_batch:
+            assert isinstance(source, BatchWorkspace)
+            step_view: Any = _StepBatchWorkspaceView(source, step_name=step.name, allowed_reads=allowed)
+            is_default = type(step).extract_features_batch is VettingStep.extract_features_batch
+            det_arg = det_df if is_default else det_df.copy(deep=True)
+            features = step.extract_features_batch(step_view, det_arg)
+            method_label = "extract_features_batch"
+        else:
+            assert isinstance(source, Workspace)
+            step_view = _StepWorkspaceView(source, step_name=step.name, allowed_reads=allowed)
+            is_default = type(step).extract_features is VettingStep.extract_features
+            det_arg = det_df if is_default else det_df.copy(deep=True)
+            features = step.extract_features(step_view, det_arg)
+            method_label = "extract_features"
+        return self._validate_extracted_features(features, det_df, step, method_label=method_label)
+
+    def _prepare_detections(
+        self, detections: Any, *, source_name: str
+    ) -> tuple[pd.DataFrame, Literal["tabular", "image", "none"]]:
+        """Validate ``detections`` container, draw-key structure, and output-column collisions."""
+        if detections is None:
+            detections = empty_detections_frame()
+        elif not isinstance(detections, pd.DataFrame):
+            raise TypeError(
+                f"{source_name}['detections'] must be a pandas.DataFrame or None, "
+                f"got {type(detections).__name__}."
+            )
+        key_mode = _check_draw_key_columns_structure(detections)
+        for step in self._steps:
+            if step.column in detections.columns:
+                raise ValueError(
+                    f"VettingStep {step.name!r} output column {step.column!r} already exists on detections."
+                )
+        det_df = detections.copy(deep=True)
+        if not has_default_range_index(det_df.index):
+            det_df = det_df.reset_index(drop=True)
+        return det_df, key_mode
+
+    def _run_vetting_steps(
+        self,
+        det_df: pd.DataFrame,
+        cur_draws: DetectionDraws,
+        *,
+        source: Workspace | BatchWorkspace,
+        is_batch: bool,
+    ) -> pd.DataFrame:
+        """Execute all configured vetting steps sequentially on ``det_df`` in loop or batch mode."""
+        for step_idx, step in enumerate(self._steps):
+            if len(det_df) == 0:
+                self._attach_empty_step_columns(det_df, step_idx)
+                break
+
+            features = self._extract_and_validate_step_features(source, det_df, step_idx, is_batch=is_batch)
+            step_draws = cur_draws.with_step_name(step.name)
+            raw_values = (
+                step.model.evaluate_batch(features, step_draws)
+                if is_batch
+                else step.model.evaluate(features, step_draws)
+            )
+            typed_series = _coerce_step_output(
+                raw_values, expected_index=det_df.index, spec=step.column_spec, step_name=step.name
+            )
+            det_df[step.column] = typed_series
+
+            if step.action != "filter":
+                continue
+            filter_fn = step.filter_mask_batch if is_batch else step.filter_mask
+            is_default_filter = (
+                type(step).filter_mask_batch is VettingStep.filter_mask_batch
+                if is_batch
+                else type(step).filter_mask is VettingStep.filter_mask
+            )
+            if is_default_filter:
+                keep_raw = filter_fn(typed_series, det_df)
+            else:
+                det_copy = det_df.copy(deep=True)
+                keep_raw = filter_fn(det_copy[step.column].copy(deep=True), det_copy)
+
+            keep_mask = _validate_filter_mask(keep_raw, expected_index=det_df.index, step_name=step.name)
+            if bool(keep_mask.all()):
+                continue
+            if not bool(keep_mask.any()):
+                det_df = det_df.take([]).reset_index(drop=True)
+                continue
+            det_df = det_df.loc[keep_mask].reset_index(drop=True)
+            if step_idx + 1 < len(self._steps):
+                cur_draws = cur_draws.slice(keep_mask)
+        return det_df
 
     def run(self, work: Workspace) -> None:
         """Score and optionally filter ``work["detections"]`` through all vetting steps.
@@ -1230,24 +1609,7 @@ class VettingStage(BaseVettingStage):
         if visit is None:
             raise CompatibilityError("VettingStage requires an active visit context (work.visit is None).")
 
-        detections = work["detections"]
-        if detections is None:
-            detections = empty_detections_frame()
-        elif not isinstance(detections, pd.DataFrame):
-            raise TypeError(
-                f"work['detections'] must be a pandas.DataFrame or None, got {type(detections).__name__}."
-            )
-
-        key_mode = _check_draw_key_columns_structure(detections)
-        for step in self._steps:
-            if step.column in detections.columns:
-                raise ValueError(
-                    f"VettingStep {step.name!r} output column {step.column!r} already exists on detections."
-                )
-
-        det_df = detections.copy(deep=True)
-        if not has_default_range_index(det_df.index):
-            det_df = det_df.reset_index(drop=True)
+        det_df, key_mode = self._prepare_detections(work["detections"], source_name="work")
         if len(det_df) == 0:
             self._attach_empty_step_columns(det_df)
             work["detections"] = det_df
@@ -1263,34 +1625,40 @@ class VettingStage(BaseVettingStage):
             obs_idx=visit.obs_idx,
             key_coords=key_coords,
         )
+        work["detections"] = self._run_vetting_steps(det_df, cur_draws, source=work, is_batch=False)
 
-        for step_idx, step in enumerate(self._steps):
-            if len(det_df) == 0:
-                self._attach_empty_step_columns(det_df, step_idx)
-                break
+    def run_batch(self, batch: BatchWorkspace) -> None:
+        """Score and optionally filter ``batch["detections"]`` across all scenes and visits.
 
-            features = self._extract_and_validate_step_features(work, det_df, step_idx)
-            raw_values = step.model.evaluate(features, cur_draws.with_step_name(step.name))
-            typed_series = _coerce_step_output(
-                raw_values, expected_index=det_df.index, spec=step.column_spec, step_name=step.name
-            )
-            det_df[step.column] = typed_series
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded multi-scene, multi-visit batch workspace containing ``detections``
+            and any step-declared auxiliary products.
+        """
+        det_df, key_mode = self._prepare_detections(batch["detections"], source_name="batch")
+        if len(det_df) == 0:
+            self._attach_empty_step_columns(det_df)
+            batch["detections"] = det_df
+            return
+        if not self._steps:
+            batch["detections"] = det_df
+            return
 
-            if step.action != "filter":
-                continue
-            if type(step).filter_mask is VettingStep.filter_mask:
-                keep_raw = step.filter_mask(typed_series, det_df)
-            else:
-                det_copy = det_df.copy(deep=True)
-                keep_raw = step.filter_mask(det_copy[step.column].copy(deep=True), det_copy)
-            keep_mask = _validate_filter_mask(keep_raw, expected_index=det_df.index, step_name=step.name)
-            if bool(keep_mask.all()):
-                continue
-            if not bool(keep_mask.any()):
-                det_df = det_df.take([]).reset_index(drop=True)
-                continue
-            det_df = det_df.loc[keep_mask].reset_index(drop=True)
-            if step_idx + 1 < len(self._steps):
-                cur_draws = cur_draws.slice(keep_mask)
-
-        work["detections"] = det_df
+        det_sids = series_to_int64(det_df["scene_id"], name="Detections column 'scene_id'")
+        det_obs = series_to_int64(det_df["obs_idx"], name="Detections column 'obs_idx'")
+        det_slots = batch.context._scene_slots(det_sids)
+        key_coords = _extract_detection_draw_keys_batch(
+            det_df,
+            batch=batch,
+            scene_slots=det_slots,
+            obs_idx=det_obs,
+            key_mode=key_mode,
+        )
+        cur_draws = DetectionDraws(
+            batch.sampler,
+            step_name=self._steps[0].name,
+            obs_idx=det_obs,
+            key_coords=key_coords,
+        )
+        batch["detections"] = self._run_vetting_steps(det_df, cur_draws, source=batch, is_batch=True)

@@ -9,6 +9,7 @@ import pandas as pd
 from numpy.typing import NDArray
 
 from ..._validation import coerce_float64_array, coerce_int64_array, require_float, series_to_int64
+from ...batch import BatchWorkspace
 from ...exceptions import CompatibilityError
 from ...workspace import Workspace
 
@@ -26,7 +27,7 @@ def _require_visit_mjd(work: Workspace, *, stage_name: str) -> tuple[float, int]
     return require_float(visit.mjd, name="visit.mjd"), visit.obs_idx
 
 
-def _require_optional_frame(work: Workspace, key: str) -> pd.DataFrame | None:
+def _require_optional_frame(work: Workspace | BatchWorkspace, key: str) -> pd.DataFrame | None:
     """Read ``work[key]`` and verify it is a ``pandas.DataFrame`` or ``None``."""
     val = work[key]
     if val is not None and not isinstance(val, pd.DataFrame):

@@ -33,7 +33,9 @@ from emulynx.stages import (
     SceneStage,
     Stage,
 )
+from emulynx.surveys.lsst import Extendedness, ReliabilityStep
 from emulynx.tabular import GaussianCandidates, GaussianDetection
+from emulynx.vetting import ConstantVettingModel, DetectionDraws, VettingModel, VettingStage, VettingStep
 from emulynx.workspace import (
     _EMPTY_HISTORY_DET_FRAME,
     _EMPTY_HISTORY_FORCED_FRAME,
@@ -1733,3 +1735,404 @@ def test_r2_handoff_unsorted_and_nonmonotonic_visits(
         ct_unsorted, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
     _assert_scene_results_equal(res_b_batch, res_b_loop, exact=True)
+
+
+def test_extendedness_and_vetting_batch_parity(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+    make_counting_stage: Callable[..., Stage],
+) -> None:
+    """Extendedness + multi-step VettingStage run_batch match batched=False to rtol=1e-12."""
+    survey_info = make_survey_info(
+        name="lsst",
+        n_visits=6,
+        seeing=[0.65, 0.80, 1.05, 0.72, 0.90, 0.78],
+        rotation=[0.0, 20.0, -35.0, 90.0, 15.0, -10.0],
+        filters=["g", "r", "i", "g", "r", "i"],
+        times=[60000.0, 60001.0, 60002.0, 60003.0, 60004.0, 60005.0],
+        pixel_scale=0.2,
+        noise_err=10.0,
+    )
+    sampler = KeyedSampler(seed=101, survey_name="lsst", obstable=survey_info.obstable)
+
+    rows = [
+        comp_row(
+            row_id=s,
+            ra=180.0 + 0.01 * s,
+            dec=-0.02 + 0.005 * s,
+            lc=[
+                obs_dict(
+                    obs_idx=v,
+                    mjd=60000.0 + v,
+                    flux=(0.0 if (s == 1 and v % 2 == 0) else 80.0 + 35.0 * s + 15.0 * v),
+                    band=["g", "r", "i"][v % 3],
+                )
+                for v in range(6)
+            ],
+        )
+        for s in range(8)
+    ]
+    ct = build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+    scene_entries = [(s, (s,)) for s in [5, 0, 7, 2, 1, 6, 3, 4]]
+
+    class _BatchedMomentDetections(DetectionStage):
+        """Lightweight batchable DetectionStage emitting detections with finite PSF and object moments."""
+
+        reads = ("components",)
+        provides_columns = {"detections": ("ixx", "iyy", "ixy", "ixx_psf", "iyy_psf", "ixy_psf")}
+
+        def _make_df(self, sids: np.ndarray, obs_sub: pd.DataFrame) -> pd.DataFrame:
+            flux = obs_sub["flux_perfect"].to_numpy(dtype=np.float64)
+            keep = flux > 0.0
+            if not bool(np.any(keep)):
+                return empty_detections_frame()
+            sids_k = sids[keep]
+            sub = obs_sub.loc[keep]
+            n = len(sub)
+            obs_arr = sub["obs_idx"].to_numpy(dtype=np.int64)
+            ra = sub["ra"].to_numpy(dtype=np.float64)
+            dec = sub["dec"].to_numpy(dtype=np.float64)
+            fl = flux[keep]
+            ixx_psf = 0.08 + 0.01 * (obs_arr % 3)
+            iyy_psf = 0.09 + 0.01 * (obs_arr % 2)
+            scale = 1.0 + 0.25 * (sids_k % 4)
+            return pd.DataFrame(
+                {
+                    "scene_id": sids_k,
+                    "obs_idx": obs_arr,
+                    "ra": ra,
+                    "dec": dec,
+                    "ra_err": np.full(n, 0.05, dtype=np.float64),
+                    "dec_err": np.full(n, 0.05, dtype=np.float64),
+                    "flux": fl,
+                    "fluxerr": np.full(n, 10.0, dtype=np.float64),
+                    "snr": fl / 10.0,
+                    "ap_flux": fl,
+                    "ap_fluxerr": np.full(n, 10.0, dtype=np.float64),
+                    "ixx": ixx_psf * scale,
+                    "iyy": iyy_psf * scale,
+                    "ixy": np.zeros(n, dtype=np.float64),
+                    "ixx_psf": ixx_psf,
+                    "iyy_psf": iyy_psf,
+                    "ixy_psf": np.zeros(n, dtype=np.float64),
+                    "local_object_id": pd.array([pd.NA] * n, dtype=pd.Int64Dtype()),
+                }
+            )
+
+        def run(self, work: Workspace) -> None:
+            visit = work.visit
+            assert visit is not None
+            obs = work["components"].observations
+            sub = obs.loc[obs["obs_idx"] == visit.obs_idx]
+            work["detections"] = self._make_df(np.full(len(sub), work.scene.scene_id, dtype=np.int64), sub)
+
+        def run_batch(self, batch: BatchWorkspace) -> None:
+            work_obs = batch["components"].observations
+            batch["detections"] = self._make_df(batch.context.obs_scene_ids, work_obs)
+
+    batch_hits: dict[str, int] = {}
+    record_step = VettingStep("audit_score", ConstantVettingModel(0.42), action="record")
+    bern_step = VettingStep("bern_gate", ConstantVettingModel(pass_rate=0.5), action="filter")
+    post_bern_step = VettingStep("post_bern", ConstantVettingModel(pass_rate=0.7), action="record")
+
+    emu = PipelineEmulator(
+        [
+            SceneStage(),
+            make_counting_stage(_BatchedMomentDetections, batch_hits, "det"),
+            make_counting_stage(Extendedness, batch_hits, "ext", exponent=0.5),
+            make_counting_stage(
+                VettingStage,
+                batch_hits,
+                "vet",
+                [ReliabilityStep(), record_step, bern_step, post_bern_step],
+            ),
+        ],
+        stamp_size=51,
+    )
+    res_b = emu.run_scenes(
+        ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
+    )
+    assert batch_hits == {"det_batch": 1, "ext_batch": 1, "vet_batch": 1}
+
+    res_l = emu.run_scenes(
+        ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
+    )
+    _assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
+    n_tot = sum(r.history.n_detections for r in res_b)
+    assert 0 < n_tot < 48
+    for r in res_b:
+        det = r.history.detections
+        if len(det) > 0:
+            assert {"extendedness", "score", "audit_score", "bern_gate", "post_bern"}.issubset(det.columns)
+            assert bool(det["bern_gate"].all())
+
+
+def test_vetting_batch_mro_safety_and_step_view_isolation(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+    make_counting_stage: Callable[..., Stage],
+    seed_batch_workspace: Callable[..., None],
+) -> None:
+    """MRO safety, _StepBatchWorkspaceView guards, full depletion, and keyless duplicate rows."""
+    survey_info = make_survey_info(name="lsst", n_visits=2, seeing=0.8, pixel_scale=0.2, noise_err=10.0)
+    sampler = KeyedSampler(seed=33, survey_name="lsst", obstable=survey_info.obstable)
+    ct, sids, osids, offs = _build_chunk_from_specs(
+        make_nested_frame,
+        obs_dict,
+        comp_row,
+        [
+            (0, 180.0, 0.0, [(0, 60000.0, 200.0, "r"), (1, 60001.0, 150.0, "g")]),
+            (1, 180.02, 0.01, [(0, 60000.0, 300.0, "r")]),
+        ],
+    )
+    ctx = BatchContext(
+        components=ct,
+        scene_ids=sids,
+        obs_scene_ids=osids,
+        scene_obs_offsets=offs,
+        survey_info=survey_info,
+        sampler=sampler,
+        stamp_size=51,
+        region=(0, 0),
+    )
+
+    # 1. MRO fallback rules for VettingModel, VettingStep, VettingStage, and Extendedness.
+    class _LoopOnlyModel(VettingModel):
+        @property
+        def output_dtype(self) -> Any:
+            return np.dtype(np.float64)
+
+        def evaluate(self, features: pd.DataFrame, draws: DetectionDraws) -> np.ndarray:
+            return np.ones(len(draws), dtype=np.float64)
+
+    class _OverrideConstEval(ConstantVettingModel):
+        def evaluate(self, features: pd.DataFrame, draws: DetectionDraws) -> np.ndarray:
+            return np.full(len(draws), 0.9, dtype=np.float64)
+
+    class _OverrideExtractOnly(VettingStep):
+        def extract_features(self, work: Any, detections: pd.DataFrame) -> pd.DataFrame:
+            return pd.DataFrame(index=detections.index.copy())
+
+    class _OverrideFilterOnly(VettingStep):
+        def filter_mask(self, values: pd.Series, detections: pd.DataFrame) -> np.ndarray:
+            return np.ones(len(values), dtype=np.bool_)
+
+    class _ExtSubNoBatch(Extendedness):
+        def run(self, work: Workspace) -> None:
+            super().run(work)
+
+    assert ConstantVettingModel(1.0).can_run_batch() is True
+    assert _LoopOnlyModel().can_run_batch() is False
+    assert _OverrideConstEval(1.0).can_run_batch() is False
+    assert ReliabilityStep().can_run_batch(ctx) is True
+    assert VettingStage([ReliabilityStep()]).can_run_batch(ctx) is True
+    assert VettingStep("m", _LoopOnlyModel(), min_score=0.5).can_run_batch(ctx) is False
+    assert VettingStage([VettingStep("m", _LoopOnlyModel(), min_score=0.5)]).can_run_batch(ctx) is False
+    assert _OverrideExtractOnly("e", ConstantVettingModel(1.0), min_score=0.5).can_run_batch(ctx) is False
+    assert _OverrideFilterOnly("f", ConstantVettingModel(1.0), min_score=0.5).can_run_batch(ctx) is False
+    assert Extendedness().can_run_batch(ctx) is True
+    assert _ExtSubNoBatch().can_run_batch(ctx) is False
+
+    # 2. _StepBatchWorkspaceView read-scope enforcement + component_for_rows + det copy isolation.
+    class _FluxScoreModel(VettingModel):
+        @property
+        def output_dtype(self) -> Any:
+            return np.dtype(np.float64)
+
+        @property
+        def required_features(self) -> tuple[str, ...]:
+            return ("comp_flux",)
+
+        def evaluate(self, features: pd.DataFrame, draws: DetectionDraws) -> np.ndarray:
+            return np.asarray(features["comp_flux"].to_numpy(dtype=np.float64) / 250.0, dtype=np.float64)
+
+        def evaluate_batch(self, features: pd.DataFrame, draws: DetectionDraws) -> np.ndarray:
+            return self.evaluate(features, draws)
+
+    view_checks: list[bool] = []
+
+    class _CompReadingBatchStep(VettingStep):
+        reads = ("components",)
+
+        def extract_features(self, work: Any, detections: pd.DataFrame) -> pd.DataFrame:
+            visit = work.visit
+            obs = work["components"].observations
+            sub = obs.loc[obs["obs_idx"] == visit.obs_idx]
+            cf = float(sub["flux_perfect"].iloc[0]) if len(sub) > 0 else 0.0
+            return pd.DataFrame(
+                {"comp_flux": np.full(len(detections), cf, dtype=np.float64)}, index=detections.index
+            )
+
+        def extract_features_batch(self, batch: Any, detections: pd.DataFrame) -> pd.DataFrame:
+            _ = batch["components"]
+            with pytest.raises(WorkspaceAccessError):
+                _ = batch["candidates"]
+            with pytest.raises(WorkspaceAccessError):
+                _ = batch["detections"]
+            with pytest.raises(WorkspaceAccessError):
+                _ = batch["history"]
+            with pytest.raises(WorkspaceAccessError):
+                batch["detections"] = detections
+            # Mutating detections copy must not corrupt real detections.
+            detections["snr"] = -999.0
+            _, _, comp_flux = batch.component_for_rows(detections["scene_id"], detections["obs_idx"])
+            view_checks.append(True)
+            return pd.DataFrame({"comp_flux": comp_flux}, index=detections.index)
+
+    class _NoCompReadCheckStep(VettingStep):
+        def extract_features(self, work: Any, detections: pd.DataFrame) -> pd.DataFrame:
+            return pd.DataFrame(index=detections.index.copy())
+
+        def extract_features_batch(self, batch: Any, detections: pd.DataFrame) -> pd.DataFrame:
+            with pytest.raises(WorkspaceAccessError):
+                batch.component_for_rows(detections["scene_id"], detections["obs_idx"])
+            with pytest.raises(WorkspaceAccessError):
+                _ = batch["components"]
+            return pd.DataFrame(index=detections.index.copy())
+
+    step_comp = _CompReadingBatchStep("comp_score", _FluxScoreModel(), min_score=0.7)
+    step_nocomp = _NoCompReadCheckStep("no_comp", ConstantVettingModel(1.0), action="record")
+    assert step_comp.can_run_batch(ctx) is True
+    assert step_nocomp.can_run_batch(ctx) is True
+
+    vet_hits: dict[str, int] = {}
+    emu = PipelineEmulator(
+        [
+            SceneStage(),
+            _ToyBatchedCandidates(),
+            _ToyBatchedDetection(min_snr=5.0),
+            make_counting_stage(VettingStage, vet_hits, "vet", [step_comp, step_nocomp]),
+        ],
+        stamp_size=51,
+    )
+    scene_entries = [(0, (0,)), (1, (1,))]
+    res_b = emu.run_scenes(
+        ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
+    )
+    assert vet_hits == {"vet_batch": 1} and view_checks == [True]
+    res_l = emu.run_scenes(
+        ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
+    )
+    _assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
+    # Confirm mutation of detections copy inside extract_features_batch did not leak to real snr.
+    for r in res_b:
+        if len(r.history.detections) > 0:
+            assert bool((r.history.detections["snr"] > 0.0).all())
+
+    # 3. Full depletion attaches typed empty columns for remaining steps on batch["detections"]
+    #    and yields canonical empty SceneHistory matching batched=False end-to-end.
+    dep_stage = VettingStage(
+        [
+            VettingStep("drop_all", ConstantVettingModel(pass_rate=0.0), action="filter"),
+            VettingStep("rem_float", ConstantVettingModel(0.5), action="record"),
+            VettingStep("rem_bool", ConstantVettingModel(pass_rate=0.5), action="filter"),
+        ]
+    )
+    dep_bw = BatchWorkspace(ctx)
+    seed_batch_workspace(
+        dep_bw,
+        {
+            "detections": pd.DataFrame(
+                {
+                    "scene_id": np.array([0, 1], dtype=np.int64),
+                    "obs_idx": np.array([0, 0], dtype=np.int64),
+                    "ra": np.array([180.0, 180.02], dtype=np.float64),
+                    "dec": np.array([0.0, 0.01], dtype=np.float64),
+                    "snr": np.array([20.0, 30.0], dtype=np.float64),
+                    "_draw_cell_i": np.array([0, 1], dtype=np.int64),
+                    "_draw_cell_j": np.array([0, 0], dtype=np.int64),
+                    "_draw_slot": np.array([0, 0], dtype=np.int64),
+                }
+            )
+        },
+    )
+    with dep_bw._stage_scope(1, dep_stage, reads=frozenset({"detections"}), writes=frozenset({"detections"})):
+        dep_stage.run_batch(dep_bw)
+    dep_out = dep_bw._raw_product("detections")
+    assert isinstance(dep_out, pd.DataFrame) and len(dep_out) == 0
+    pd.testing.assert_index_equal(dep_out.index, pd.RangeIndex(0), exact=True)
+    assert dep_out["drop_all"].dtype == pd.BooleanDtype()
+    assert dep_out["rem_float"].dtype == np.dtype(np.float64)
+    assert dep_out["rem_bool"].dtype == pd.BooleanDtype()
+
+    emu_dep = PipelineEmulator(
+        [SceneStage(), _ToyBatchedCandidates(), _ToyBatchedDetection(min_snr=5.0), dep_stage],
+        stamp_size=51,
+    )
+    dep_b = emu_dep.run_scenes(
+        ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
+    )
+    dep_l = emu_dep.run_scenes(
+        ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
+    )
+    for rb, rl in zip(dep_b, dep_l, strict=True):
+        assert rb.history.n_detections == 0
+        pd.testing.assert_index_equal(rb.history.detections.index, rl.history.detections.index, exact=True)
+        pd.testing.assert_frame_equal(rb.history.detections, rl.history.detections, check_exact=True)
+
+    # 4. Keyless duplicate (scene_id, obs_idx) rows + shared coordinates across scenes.
+    sigma = float(sampler._get_visit_sigma(0))
+    ra_a, dec_a = sampler.tangent_to_sky(0.0, 0.0, 0)
+    ra_b, dec_b = sampler.tangent_to_sky(0.05 * sigma, 0.02 * sigma, 0)
+
+    class _KeylessDupDet(DetectionStage):
+        reads = ("components",)
+
+        def _make_rows(self, sid: int, oi: int) -> pd.DataFrame:
+            return pd.DataFrame(
+                {
+                    "scene_id": np.full(2, sid, dtype=np.int64),
+                    "obs_idx": np.full(2, oi, dtype=np.int64),
+                    "ra": np.array([float(ra_a), float(ra_b)], dtype=np.float64),
+                    "dec": np.array([float(dec_a), float(dec_b)], dtype=np.float64),
+                    "snr": np.array([25.0, 18.0], dtype=np.float64),
+                }
+            )
+
+        def run(self, work: Workspace) -> None:
+            visit = work.visit
+            assert visit is not None
+            work["detections"] = self._make_rows(work.scene.scene_id, visit.obs_idx)
+
+        def run_batch(self, batch: BatchWorkspace) -> None:
+            obs = batch["components"].observations
+            parts = [
+                self._make_rows(int(s), int(o))
+                for s, o in zip(
+                    batch.context.obs_scene_ids.tolist(),
+                    obs["obs_idx"].to_numpy(dtype=np.int64).tolist(),
+                    strict=True,
+                )
+            ]
+            batch["detections"] = pd.concat(parts, ignore_index=True)
+
+    vet_kl_hits: dict[str, int] = {}
+    emu_kl = PipelineEmulator(
+        [
+            SceneStage(),
+            _KeylessDupDet(),
+            make_counting_stage(
+                VettingStage,
+                vet_kl_hits,
+                "vet",
+                [VettingStep("bern_kl", ConstantVettingModel(pass_rate=0.5), action="record")],
+            ),
+        ],
+        stamp_size=51,
+    )
+    kl_b = emu_kl.run_scenes(
+        ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
+    )
+    assert vet_kl_hits == {"vet_batch": 1}
+    kl_l = emu_kl.run_scenes(
+        ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
+    )
+    _assert_scene_results_equal(kl_b, kl_l, exact=True)
+    # Both scenes on obs_idx=0 have identical sky coordinates -> identical slots [0, 1] independently.
+    for r in kl_b:
+        det0 = r.history.detections.loc[r.history.detections["obs_idx"] == 0]
+        assert sorted(det0["_draw_slot"].tolist()) == [0, 1]
