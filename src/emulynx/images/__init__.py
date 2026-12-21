@@ -4,6 +4,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .galaxy_light import GalaxyLight as GalaxyLight
     from .grid import ImagePlane as ImagePlane
     from .grid import SceneGrid as SceneGrid
     from .grid import build_scene_grid as build_scene_grid
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from .psf import psf_to_fourier as psf_to_fourier
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "GalaxyLight": (".galaxy_light", "GalaxyLight"),
     "Gaussian": (".psf", "Gaussian"),
     "ImagePlane": (".grid", "ImagePlane"),
     "Kolmogorov": (".psf", "Kolmogorov"),
