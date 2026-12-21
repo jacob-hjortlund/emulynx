@@ -211,7 +211,10 @@ class _NorthUpWCSMixin:
 
 @dataclass(frozen=True, eq=False)
 class ImagePlane(_NorthUpWCSMixin):
-    """Immutable 2D image array paired with tangent-plane WCS metadata (``(ny, nx)`` layout).
+    """2D image array paired with frozen tangent-plane WCS metadata (``(ny, nx)`` layout).
+
+    ``data`` and ``variance`` are stored as read-only zero-copy views (frozen metadata;
+    caller-owned ``float64`` arrays are not copied).
 
     Parameters
     ----------
@@ -435,9 +438,7 @@ def read_uniform_pixel_scale(obstable: ObsTable, *, survey_name: str) -> float:
             raise CompatibilityError(
                 f"Survey {survey_name!r} per-band 'pixel_scale' requires a 'filter' column."
             )
-        bands = obstable.filters
-        if len(bands) == 0:
-            bands = pd.unique(flt_col)
+        bands = pd.unique(flt_col)  # Read live column (obstable.filters can lag); cached per ObsTable.
         scales: list[float] = []
         for band in bands:
             if pd.isna(band):
@@ -450,8 +451,6 @@ def read_uniform_pixel_scale(obstable: ObsTable, *, survey_name: str) -> float:
                 scales.append(
                     require_float(raw[band], name=f"pixel_scale[{band!r}]", min_val=0.0, strict_min=True)
                 )
-            except CompatibilityError:
-                raise
             except (ValueError, TypeError) as exc:
                 raise CompatibilityError(f"Survey {survey_name!r} has invalid 'pixel_scale': {exc}") from exc
         lo, hi = min(scales), max(scales)
@@ -460,8 +459,6 @@ def read_uniform_pixel_scale(obstable: ObsTable, *, survey_name: str) -> float:
         idx = np.array([0], dtype=np.int64) if is_scalar else np.arange(len(obstable), dtype=np.int64)
         try:
             arr = _read_obstable_positive_floats(obstable, "pixel_scale", idx)
-        except CompatibilityError:
-            raise
         except (ValueError, TypeError) as exc:
             raise CompatibilityError(f"Survey {survey_name!r} has invalid 'pixel_scale': {exc}") from exc
         if is_scalar:
@@ -484,13 +481,11 @@ def _survey_grid_summary(obstable: ObsTable, *, survey_name: str) -> tuple[float
     pixel_scale = read_uniform_pixel_scale(obstable, survey_name=survey_name)
     try:
         sigmas = compute_psf_sigma(obstable, np.arange(n_obs, dtype=np.int64))
-    except CompatibilityError:
-        raise
     except (ValueError, TypeError) as exc:
         raise CompatibilityError(f"Survey {survey_name!r} ObsTable has invalid PSF metadata: {exc}") from exc
-    summary = (pixel_scale, float(np.max(sigmas)))
-    _SURVEY_GRID_CACHE[obstable] = (n_obs, summary[0], summary[1])
-    return summary
+    max_sigma = float(np.max(sigmas))
+    _SURVEY_GRID_CACHE[obstable] = (n_obs, pixel_scale, max_sigma)
+    return pixel_scale, max_sigma
 
 
 def build_scene_grid(

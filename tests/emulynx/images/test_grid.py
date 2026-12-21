@@ -72,7 +72,8 @@ def test_image_plane_validation_wcs_and_subplane() -> None:
         "origin_j",
     )
     data = np.arange(12 * 14, dtype=np.float64).reshape(12, 14)
-    plane = ImagePlane(data, data + 100.0, -1e-17, 0.0, 0.0, 0.2, -7, -6)
+    variance = data + 100.0
+    plane = ImagePlane(data, variance, -1e-17, 0.0, 0.0, 0.2, -7, -6)
     assert (plane.ra0, plane.dec0, plane.shape) == (0.0, 0.0, (12, 14))
     plane_360 = ImagePlane(data, None, 360.0, 90.0, 0.0, 0.2, -7, -6)
     assert (plane_360.ra0, plane_360.dec0) == (0.0, 90.0)
@@ -112,7 +113,7 @@ def test_image_plane_validation_wcs_and_subplane() -> None:
     assert (sub.shape, sub.origin_i, sub.origin_j) == ((6, 6), -4, -2)
     np.testing.assert_array_equal(sub.data, data[4:10, 3:9])
     assert sub.variance is not None
-    np.testing.assert_array_equal(sub.variance, data[4:10, 3:9] + 100.0)
+    np.testing.assert_array_equal(sub.variance, variance[4:10, 3:9])
     ra_t, dec_t = plane.pixel_to_sky(5, 7)
     si, sj = sub.sky_to_pixel(ra_t, dec_t)
     pi, pj = plane.sky_to_pixel(ra_t, dec_t)
@@ -120,7 +121,7 @@ def test_image_plane_validation_wcs_and_subplane() -> None:
     assert plane_360.subplane(j_slice=slice(0, 4), i_slice=slice(0, 4)).variance is None
 
     # Read-only views protect data/variance/subplane without mutating caller array flags.
-    assert data.flags.writeable
+    assert data.flags.writeable and variance.flags.writeable
     with pytest.raises(ValueError, match="read-only"):
         plane.data[0, 0] = -1.0
     assert plane.variance is not None
@@ -300,7 +301,7 @@ def test_build_scene_grid_geometry_fft_smoothness_and_uniform_scale(
         ({"pixel_scale": {"r": 0.2, "g": 0.25}}, "uniform"),
         ({"pixel_scale": {"r": 0.2}}, "missing filter"),
         ({"pixel_scale": {"r": True, "g": 0.2}}, "invalid 'pixel_scale'"),
-        ({"pixel_scale": {"r": 0.2, "g": 0.2}, "include_filter": False}, "filter"),
+        ({"pixel_scale": {"r": 0.2, "g": 0.2}, "include_filter": False}, "requires a 'filter' column"),
         ({"pixel_scale": [0.2, 0.21]}, "uniform"),
         ({"pixel_scale": [0.2, -0.2]}, "invalid 'pixel_scale'"),
     ],
@@ -318,7 +319,7 @@ def test_read_uniform_pixel_scale_edge_cases_and_type_error_wrapping(
     """Cover scalar filter, add_column filters, missing filter values, and TypeError survey values."""
     scalar_flt_df = pd.DataFrame({"ra": [0.0], "dec": [0.0], "time": [60000.0], "seeing": [0.8]})
     scalar_flt = ObsTable(scalar_flt_df, pixel_scale={"r": 0.2}, filter="r", survey_name="bad_flt")
-    with pytest.raises(CompatibilityError, match="filter"):
+    with pytest.raises(CompatibilityError, match="requires a 'filter' column"):
         grid_mod.read_uniform_pixel_scale(scalar_flt, survey_name="bad_flt")
 
     added_flt = _make_obs_table(pixel_scale={"r": 0.2, "g": 0.2}, include_filter=False)
@@ -331,6 +332,10 @@ def test_read_uniform_pixel_scale_edge_cases_and_type_error_wrapping(
         grid_mod.read_uniform_pixel_scale(missing_flt, survey_name="missing_flt")
 
     base_df = pd.DataFrame({"ra": [0.0, 0.1], "dec": [0.0, 0.0], "time": [60000.0, 60001.0]})
+    overwritten = ObsTable(base_df.assign(filter=["r", "r"]), pixel_scale={"r": 0.2, "g": 0.25})
+    overwritten.add_column("filter", ["r", "g"], overwrite=True)
+    with pytest.raises(CompatibilityError, match="uniform"):
+        grid_mod.read_uniform_pixel_scale(overwritten, survey_name="overwritten")
     bad_ps = ObsTable(
         base_df.assign(seeing=[0.8, 0.8]), pixel_scale=np.array([0.2, 0.21]), survey_name="arr_ps"
     )
