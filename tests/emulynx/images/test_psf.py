@@ -182,7 +182,7 @@ def test_exact_gaussian_radial_model_matches_erf_oracle(
 
 
 def test_moffat_large_beta_approaches_gaussian() -> None:
-    """Moffat(beta=1e4) converges to GaussianPSFModel without large-beta cancellation."""
+    """Gaussian-limit sanity check: Moffat(beta=1e4) approaches GaussianPSFModel."""
     obstable = _make_seeing_obstable(0.8, pixel_scale=0.2)
     grid_spec = PSFGridSpec(
         shape=(32, 32), pixel_scale=0.2, oversampling=2, convolve_pixel=True, center_offset=(0.04, -0.07)
@@ -198,6 +198,7 @@ def test_moffat_large_beta_approaches_gaussian() -> None:
         (0.6, 1, (51, 51)),
         (0.8, 2, (47, 47)),
         (0.25, 2, (33, 33)),
+        (0.23, 1, (33, 33)),
     ],
 )
 def test_moffat_render_matches_high_order_gl_oracle(

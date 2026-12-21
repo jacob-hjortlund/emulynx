@@ -61,8 +61,6 @@ def _solve_radial_adaptive_moment(
         if not math.isfinite(num) or num <= 0.0:
             raise ValueError("Adaptive moment numerator integral must be finite and positive.")
         c_next = c_m * (num / den)
-        if not math.isfinite(c_next) or c_next <= 0.0:
-            raise ValueError("Radial adaptive moment iterate must remain finite and positive.")
         if abs(c_next - c_m) < _ADAPTIVE_MOMENT_RTOL * abs(c_next):
             return c_next
         c_m = c_next
@@ -248,7 +246,7 @@ class RadialPSFModel(PSFModel):
 
         Uses streamed ``q x q`` 2D Gauss-Legendre pixel convolution when
         ``grid_spec.convolve_pixel`` is True: ``q = 9`` (if ``fwhm < 1.5 * pixel_scale``)
-        or ``q = 5`` on core pixels, and ``3 x 3`` Gauss-Legendre in far wings.
+        or ``q = 5`` on core pixels, and ``4 x 4`` Gauss-Legendre in far wings.
 
         Parameters
         ----------
@@ -288,7 +286,7 @@ class RadialPSFModel(PSFModel):
             if bool(np.any(~core)):
                 j_wing, i_wing = np.nonzero(~core)
                 img[j_wing, i_wing] = _integrate_pixels_gl(
-                    self._eval_fn, y[j_wing], x[i_wing], s, pix_scale, 3
+                    self._eval_fn, y[j_wing], x[i_wing], s, pix_scale, 4
                 )
             if bool(np.any(core)):
                 j_core, i_core = np.nonzero(core)
