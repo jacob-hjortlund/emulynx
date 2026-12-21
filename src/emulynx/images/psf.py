@@ -1,4 +1,4 @@
-"""PSF profile specifications, circular radial PSF rendering engine, and ``UsePSF`` stage."""
+"""PSF profile specifications, radial PSF rendering, ``UsePSF`` stage, and ``psf_to_fourier``."""
 
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ from scipy import integrate
 from .._validation import require_float, require_int
 from ..exceptions import CompatibilityError
 from ..sampler import check_psf_sigma_compatibility
-from ..stages import PSFStage, StageScope
-from ..workspace import GaussianPSFModel, ProductSpec, PSFGridSpec, PSFModel, Workspace
+from ..stages import PSFStage
+from ..workspace import GaussianPSFModel, PSFGridSpec, PSFModel, Workspace
 from .grid import PSF_SUPPORT_SIGMA_MULTIPLIER, SceneGrid
 
 __all__ = [
@@ -32,7 +32,7 @@ __all__ = [
 ]
 
 _ADAPTIVE_MOMENT_RTOL: float = 1e-11
-_ADAPTIVE_MOMENT_MAX_ITER: int = 100
+_ADAPTIVE_MOMENT_MAX_ITER: int = 250
 
 
 def _solve_radial_adaptive_moment(
@@ -42,9 +42,7 @@ def _solve_radial_adaptive_moment(
     init_c_m: float = 1.0,
 ) -> float:
     """Solve the Hirata & Seljak (2003) dimensionless adaptive moment ``c_M`` on ``[0, r_max]``."""
-    if math.isnan(r_max) or r_max <= 0.0:
-        raise ValueError(f"r_max must be positive (or +inf), got {r_max}.")
-    c_m = require_float(init_c_m, name="init_c_m", min_val=0.0, strict_min=True)
+    c_m = float(init_c_m)
 
     for _ in range(_ADAPTIVE_MOMENT_MAX_ITER):
         scale = math.sqrt(c_m)
@@ -63,6 +61,8 @@ def _solve_radial_adaptive_moment(
         if not math.isfinite(num) or num <= 0.0:
             raise ValueError("Adaptive moment numerator integral must be finite and positive.")
         c_next = c_m * (num / den)
+        if not math.isfinite(c_next) or c_next <= 0.0:
+            raise ValueError("Radial adaptive moment iterate must remain finite and positive.")
         if abs(c_next - c_m) < _ADAPTIVE_MOMENT_RTOL * abs(c_next):
             return c_next
         c_m = c_next
@@ -81,6 +81,28 @@ def _gauss_legendre_nodes(order: int) -> tuple[NDArray[np.float64], NDArray[np.f
     nodes.flags.writeable = False
     weights.flags.writeable = False
     return nodes, weights
+
+
+def _integrate_pixels_gl(
+    eval_fn: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+    y_pts: NDArray[np.float64],
+    x_pts: NDArray[np.float64],
+    s: float,
+    pix_scale: float,
+    order: int,
+) -> NDArray[np.float64]:
+    """Stream 2D ``order x order`` Gauss-Legendre pixel integrals over flattened ``(y_pts, x_pts)``."""
+    nodes, weights = _gauss_legendre_nodes(order)
+    inv_s = 1.0 / s
+    y_nodes = y_pts[:, None] + (nodes * pix_scale)[None, :]
+    y_nodes_sq = y_nodes * y_nodes
+    acc = np.zeros(x_pts.shape[0], dtype=np.float64)
+    for x_node, wx in zip(nodes, weights, strict=True):
+        dx_c = x_pts + float(x_node) * pix_scale
+        u_blk = np.sqrt(y_nodes_sq + (dx_c * dx_c)[:, None]) * inv_s
+        vals = np.asarray(eval_fn(u_blk), dtype=np.float64)
+        acc += float(wx) * (vals @ weights)
+    return acc
 
 
 def _eval_moffat(u: NDArray[np.float64], beta: float) -> NDArray[np.float64]:
@@ -135,13 +157,19 @@ class RadialPSFModel(PSFModel):
     obstable : ObsTable
         Survey observation table supplying ``psf_footprint``/``pixel_scale`` or ``seeing``.
     eval_fn : callable
-        Stdlib-picklable vectorized radial evaluator ``eval_fn(u) -> ndarray`` for ``u >= 0``.
+        Stdlib-picklable vectorized radial evaluator ``eval_fn(u) -> ndarray`` for ``u >= 0``
+        satisfying the non-negativity contract ``eval_fn(u) >= 0``.
     c_a : float
         Dimensionless effective-area constant ``I_1^2 / I_2`` (> 0, finite).
     u_hm : float
         Dimensionless half-maximum radius ``u`` where ``eval_fn(u) == 0.5`` (> 0, finite).
     c_m : float
         Dimensionless Hirata & Seljak (2003) adaptive-moment constant (> 0, finite).
+
+    Raises
+    ------
+    ValueError
+        If ``c_a``, ``u_hm``, or ``c_m`` is non-positive, non-finite, or boolean.
     """
 
     def __init__(
@@ -218,9 +246,9 @@ class RadialPSFModel(PSFModel):
     def render(self, obs_idx: int, grid_spec: PSFGridSpec) -> NDArray[np.float64]:
         """Render a unit-sum 2D radial PSF image for visit ``obs_idx`` on ``grid_spec``.
 
-        Uses core-only streamed ``q x q`` 2D Gauss-Legendre pixel convolution when
-        ``grid_spec.convolve_pixel`` is True (``q = 9`` if ``fwhm < 1.5 * pixel_scale``,
-        else ``q = 5``), with midpoint evaluation in smooth far wings.
+        Uses streamed ``q x q`` 2D Gauss-Legendre pixel convolution when
+        ``grid_spec.convolve_pixel`` is True: ``q = 9`` (if ``fwhm < 1.5 * pixel_scale``)
+        or ``q = 5`` on core pixels, and ``3 x 3`` Gauss-Legendre in far wings.
 
         Parameters
         ----------
@@ -237,10 +265,10 @@ class RadialPSFModel(PSFModel):
         Raises
         ------
         ValueError
-            If the rendered image contains non-finite values or non-positive total weight.
+            If the rendered image contains non-finite values, negative weights, or
+            non-positive total weight.
         """
         s = self._scale(obs_idx)
-        inv_s = 1.0 / s
         ny, nx = grid_spec.shape
         pix_scale = grid_spec.pixel_scale
         step = pix_scale / grid_spec.oversampling
@@ -251,33 +279,28 @@ class RadialPSFModel(PSFModel):
         r = np.hypot(y[:, None], x[None, :])
 
         if not grid_spec.convolve_pixel:
-            img = np.asarray(self._eval_fn(r * inv_s), dtype=np.float64)
+            img = np.asarray(self._eval_fn(r / s), dtype=np.float64)
         else:
             fwhm_val = 2.0 * self._u_hm * s
             q = 9 if fwhm_val < 1.5 * pix_scale else 5
             core = r <= max(4.0 * s, 3.0 * fwhm_val) + pix_scale
             img = np.empty((ny, nx), dtype=np.float64)
             if bool(np.any(~core)):
-                img[~core] = self._eval_fn(r[~core] * inv_s)
+                j_wing, i_wing = np.nonzero(~core)
+                img[j_wing, i_wing] = _integrate_pixels_gl(
+                    self._eval_fn, y[j_wing], x[i_wing], s, pix_scale, 3
+                )
             if bool(np.any(core)):
-                nodes, weights = _gauss_legendre_nodes(q)
                 j_core, i_core = np.nonzero(core)
-                x_c = x[i_core]
-                y_nodes = y[j_core][:, None] + (nodes * pix_scale)[None, :]
-                y_nodes_sq = y_nodes * y_nodes
-                acc = np.zeros(x_c.shape[0], dtype=np.float64)
-                for x_node, wx in zip(nodes, weights, strict=True):
-                    dx_c = x_c + float(x_node) * pix_scale
-                    u_blk = np.sqrt(y_nodes_sq + (dx_c * dx_c)[:, None]) * inv_s
-                    vals = np.asarray(self._eval_fn(u_blk), dtype=np.float64)
-                    acc += float(wx) * (vals @ weights)
-                img[j_core, i_core] = acc
+                img[j_core, i_core] = _integrate_pixels_gl(
+                    self._eval_fn, y[j_core], x[i_core], s, pix_scale, q
+                )
 
-        if not bool(np.all(np.isfinite(img))):
-            raise ValueError("Rendered RadialPSFModel contains non-finite values.")
         total = float(img.sum())
-        if not math.isfinite(total) or total <= 0.0:
-            raise ValueError("Rendered RadialPSFModel has non-positive total weight on the requested grid.")
+        if not math.isfinite(total) or total <= 0.0 or float(img.min()) < 0.0:
+            raise ValueError(
+                "Rendered RadialPSFModel must have finite non-negative entries and positive total weight."
+            )
         return np.asarray(img / total, dtype=np.float64)
 
 
@@ -309,6 +332,11 @@ class Moffat(PSFProfile):
     ----------
     beta : float, default 2.5
         Moffat power-law index (> 1.0, finite).
+
+    Raises
+    ------
+    ValueError
+        If ``beta`` is ``<= 1.0``, non-finite, or boolean.
     """
 
     beta: float = 2.5
@@ -331,7 +359,7 @@ class Moffat(PSFProfile):
         """
         beta = self.beta
         c_a = math.pi * (2.0 * beta - 1.0) / ((beta - 1.0) ** 2)
-        u_hm = math.sqrt(2.0 ** (1.0 / beta) - 1.0)
+        u_hm = math.sqrt(math.expm1(math.log(2.0) / beta))
         return RadialPSFModel(
             obstable,
             eval_fn=functools.partial(_eval_moffat, beta=beta),
@@ -354,10 +382,6 @@ class UsePSF(PSFStage):
     TypeError
         If ``profile`` is not a :class:`PSFProfile` instance.
     """
-
-    scope: StageScope = "scene"
-    writes: tuple[str | ProductSpec, ...] = ("psf",)
-    on_demand: bool = False
 
     def __init__(self, profile: PSFProfile) -> None:
         if not isinstance(profile, PSFProfile):
@@ -426,10 +450,11 @@ def psf_to_fourier(
     """Render a visit PSF on a compact odd stamp and return its zero-shift ``rfft2``.
 
     The PSF is rendered on an odd ``(2 * half + 1, 2 * half + 1)`` stamp clamped to
-    ``<= min(grid.ny, grid.nx) - 1``, placed centered on ``(grid.ny // 2, grid.nx // 2)``
-    in a zero-padded ``float64`` array, shifted via ``np.fft.ifftshift``, and transformed
-    with ``np.fft.rfft2``. On even-sized :class:`SceneGrid` instances this guarantees
-    exact zero centroid shift across spatial frequencies.
+    ``<= min(grid.ny, grid.nx) - 1``, truncated at the stamp boundary and normalized to
+    unit sum (DC gain ``1.0``), placed centered on ``(grid.ny // 2, grid.nx // 2)`` in a
+    zero-padded ``float64`` array, shifted via ``np.fft.ifftshift``, and transformed with
+    ``np.fft.rfft2``. On even-sized :class:`SceneGrid` instances this guarantees exact
+    zero centroid shift across spatial frequencies.
 
     Parameters
     ----------
@@ -463,7 +488,7 @@ def psf_to_fourier(
     if stamp_half_px is None:
         sigma_eq = math.sqrt(psf.effective_area(obs_idx) / (4.0 * math.pi)) * grid.native_pixel_scale
         margin = grid.oversampling if convolve_pixel else 0
-        raw_half = max(1, math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * sigma_eq / grid.pixel_scale) + margin)
+        raw_half = math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * sigma_eq / grid.pixel_scale) + margin
         half = min(max_half, raw_half)
     else:
         half = min(require_int(stamp_half_px, name="stamp_half_px", min_val=1), max_half)
