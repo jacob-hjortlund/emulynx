@@ -166,17 +166,29 @@ def test_no_optional_extras_imported() -> None:
 def test_images_lazy_import_boundary() -> None:
     """Importing emulynx.images and its __all__ symbols never loads optional packages."""
     code = (
-        "import sys, emulynx, emulynx.images as images; "
-        "[getattr(images, name) for name in images.__all__]; "
-        f"bad = [p for p in {_OPTIONAL_PACKAGES!r} if p in sys.modules]; "
-        "assert not bad, f'Unexpected optional imports: {bad}'"
+        "import sys\n"
+        "sys.modules['cloudpickle'] = None\n"
+        "import emulynx\n"
+        "import emulynx.images as images\n"
+        "for name in images.__all__:\n"
+        "    getattr(images, name)\n"
+        "assert set(images.__all__).issubset(dir(images))\n"
+        "try:\n"
+        "    getattr(images, '_nonexistent_emulynx_attr')\n"
+        "except AttributeError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('Expected AttributeError for unknown emulynx.images attribute')\n"
+        f"bad = [p for p in {_OPTIONAL_PACKAGES!r} if p in sys.modules]\n"
+        "assert not bad, f'Unexpected optional imports: {bad}'\n"
+        "assert sys.modules['cloudpickle'] is None\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
 
 
 def test_no_direct_cloudpickle_imports_and_core_deps_declared() -> None:
-    """Restrict cloudpickle/caskade to _optional.py, ban module-scope image deps, and check pins."""
+    """Isolate optional image deps to _optional.py function bodies and verify dependency pins."""
     repo_root = Path(__file__).resolve().parents[2]
     src_root = repo_root / "src" / "emulynx"
     optional_py = (src_root / "images" / "_optional.py").resolve()
@@ -185,7 +197,7 @@ def test_no_direct_cloudpickle_imports_and_core_deps_declared() -> None:
         if py_path.resolve() != optional_py:
             for node in ast.walk(tree):
                 for mod_name in _imported_module_names(node):
-                    matched = _matches_any_package(mod_name, ("cloudpickle", "caskade"))
+                    matched = _matches_any_package(mod_name, _IMAGES_OPTIONAL_PACKAGES)
                     assert matched is None, f"Direct {matched} import forbidden in {py_path}"
 
         for node in _iter_module_scope_nodes(tree.body):
