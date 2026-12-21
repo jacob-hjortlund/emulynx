@@ -16,11 +16,11 @@ from emulynx.sampler import tangent_to_sky
 
 from ._sersic import (
     MORPH_PARAMS,
-    RESERVED_GALAXY_FIELDS,
     SERSIC_N_MAX,
     SERSIC_N_MIN,
     SERSIC_Q_MAX,
     SERSIC_Q_MIN,
+    parse_galaxy_columns,
     sersic_b_n,
     validate_galaxy_identifier,
 )
@@ -188,6 +188,20 @@ def _sample_follow_light(
     return a_maj * np.sin(pa_rad) + b_min * np.cos(pa_rad), a_maj * np.cos(pa_rad) - b_min * np.sin(pa_rad)
 
 
+def _offset_to_sky(
+    offset_ra: NDArray[np.float64],
+    offset_dec: NDArray[np.float64],
+    ra: NDArray[np.float64],
+    dec: NDArray[np.float64],
+    node: str,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Project sky-frame offsets to galaxy sky coordinates with node context."""
+    try:
+        return tangent_to_sky(-offset_ra, -offset_dec, ra, dec)
+    except ValueError as exc:
+        raise ValueError(f"Node {node!r}: {exc}") from exc
+
+
 class GalaxyLight(FunctionNode):
     """Sample multi-component Sersic galaxy photometry, morphology, and sky coordinates.
 
@@ -239,11 +253,10 @@ class GalaxyLight(FunctionNode):
         mode, mode_inputs, outputs = _resolve_mode(ra, dec, centre, offset, offset_band, band_set)
 
         inputs: dict[str, Any] = dict(mode_inputs)
-        reserved_outputs = set(outputs) | RESERVED_GALAXY_FIELDS
         node_name = node_label if node_label is not None else type(self).__name__
 
         def add_input(key: str, value: Any) -> None:
-            if key in inputs or key in reserved_outputs:
+            if key in inputs:
                 raise ValueError(f"Colliding parameter key {key!r} on node {node_name!r}.")
             inputs[key] = value
 
@@ -281,6 +294,7 @@ class GalaxyLight(FunctionNode):
             if offset_band is not None:
                 offset_morph_keys.append((comp_m["n"], comp_m["r_eff"], comp_m["q"], comp_m["pa"]))
 
+        parse_galaxy_columns([f"_g.{k}" for k in inputs], "_g")
         self._mode: _PositionMode = mode
         self._flux_keys = tuple(flux_keys)
         self._morph_keys = tuple(morph_keys)
@@ -312,11 +326,9 @@ class GalaxyLight(FunctionNode):
         ValueError
             If any drawn parameter, sky coordinate, or ``offset_band`` flux is invalid.
         """
-        args, n_samples, nn = (
-            self._build_inputs(graph_state, **kwargs),
-            int(graph_state.num_samples),
-            self.node_string,
-        )
+        args = self._build_inputs(graph_state, **kwargs)
+        n_samples = int(graph_state.num_samples)
+        nn = self.node_string
         arrays = _validate_and_collect_params(args, self._flux_keys, self._morph_keys, n_samples, nn)
 
         if self._mode in ("follow_light", "offset"):
@@ -327,20 +339,15 @@ class GalaxyLight(FunctionNode):
                 offset_ra, offset_dec = _sample_follow_light(
                     arrays, self._offset_flux_keys, self._offset_morph_keys, n_samples, rng, nn
                 )
+                ra_gal, dec_gal = _offset_to_sky(offset_ra, offset_dec, ra, dec, nn)
+                raw_out = [offset_ra, offset_dec, ra_gal, dec_gal]
             else:
                 offset_ra = _as_1d_float64(args["offset_ra"], name=f"{nn}.offset_ra", n_samples=n_samples)
                 offset_dec = _as_1d_float64(args["offset_dec"], name=f"{nn}.offset_dec", n_samples=n_samples)
+                ra_gal, dec_gal = _offset_to_sky(offset_ra, offset_dec, ra, dec, nn)
                 for key, arr in (("offset_ra", offset_ra), ("offset_dec", offset_dec)):
                     graph_state.set(nn, key, float(arr[0]) if n_samples == 1 else arr)
-            try:
-                ra_gal, dec_gal = tangent_to_sky(-offset_ra, -offset_dec, ra, dec)
-            except ValueError as exc:
-                raise ValueError(f"Node {nn!r}: {exc}") from exc
-            raw_out = (
-                [offset_ra, offset_dec, ra_gal, dec_gal]
-                if self._mode == "follow_light"
-                else [ra_gal, dec_gal]
-            )
+                raw_out = [ra_gal, dec_gal]
         else:
             if self._mode == "centre":
                 ra_gal = _as_1d_float64(args["ra_gal"], name=f"{nn}.ra_gal", n_samples=n_samples)

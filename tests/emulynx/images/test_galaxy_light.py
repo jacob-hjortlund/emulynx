@@ -315,6 +315,9 @@ def test_galaxy_light_rejects_grammar_collisions() -> None:
     }
     with pytest.raises(ValueError, match=r"disk_n_inner_q.*host|host.*disk_n_inner_q"):
         GalaxyLight(colliding, centre=(0.0, 0.0), node_label="host")
+    shared_ambiguous = {"disk": _comp(flux={"inner_q": 10.0}), "disk_n_inner": _comp(flux={"inner_q": 20.0})}
+    with pytest.raises(ValueError, match="both"):
+        GalaxyLight(shared_ambiguous, centre=(0.0, 0.0), node_label="host")
 
 
 @pytest.mark.parametrize("num_samples", [1, 3])
@@ -386,6 +389,11 @@ def test_galaxy_light_compute_bounds_validation() -> None:
             GalaxyLight(comps, node_label="host", **extra).sample_parameters(
                 num_samples=4, rng_info=np.random.default_rng(3)
             )
+    off_node = GalaxyLight(_d(), ra=0.0, dec=0.0, offset=(0.2, 0.3), node_label="host")
+    off_state = off_node.sample_parameters(num_samples=1, rng_info=np.random.default_rng(3))
+    with pytest.raises(ValueError, match="host"):
+        off_node.compute(off_state, offset_ra=math.nan)
+    assert off_node.get_param(off_state, "offset_ra") == 0.2
 
 
 def test_galaxy_light_follow_light_ks_radial_flux_share_and_pa_oracle() -> None:
