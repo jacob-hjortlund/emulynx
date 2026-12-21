@@ -8,10 +8,20 @@ if TYPE_CHECKING:
     from .grid import SceneGrid as SceneGrid
     from .grid import build_scene_grid as build_scene_grid
     from .grid import compute_scene_reference as compute_scene_reference
+    from .psf import Gaussian as Gaussian
+    from .psf import Moffat as Moffat
+    from .psf import PSFProfile as PSFProfile
+    from .psf import RadialPSFModel as RadialPSFModel
+    from .psf import UsePSF as UsePSF
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "Gaussian": (".psf", "Gaussian"),
     "ImagePlane": (".grid", "ImagePlane"),
+    "Moffat": (".psf", "Moffat"),
+    "PSFProfile": (".psf", "PSFProfile"),
+    "RadialPSFModel": (".psf", "RadialPSFModel"),
     "SceneGrid": (".grid", "SceneGrid"),
+    "UsePSF": (".psf", "UsePSF"),
     "build_scene_grid": (".grid", "build_scene_grid"),
     "compute_scene_reference": (".grid", "compute_scene_reference"),
 }

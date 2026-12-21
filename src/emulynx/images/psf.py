@@ -1,0 +1,413 @@
+"""PSF profile specifications, circular radial PSF rendering engine, and ``UsePSF`` stage."""
+
+from __future__ import annotations
+
+import functools
+import math
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from lightcurvelynx.obstable.obs_table import ObsTable
+from lightcurvelynx.survey_info import SurveyInfo
+from numpy.typing import NDArray
+from scipy import integrate
+
+from .._validation import require_float
+from ..exceptions import CompatibilityError
+from ..sampler import check_psf_sigma_compatibility
+from ..stages import PSFStage, StageScope
+from ..workspace import GaussianPSFModel, ProductSpec, PSFGridSpec, PSFModel, Workspace
+
+__all__ = [
+    "Gaussian",
+    "Moffat",
+    "PSFProfile",
+    "RadialPSFModel",
+    "UsePSF",
+]
+
+_ADAPTIVE_MOMENT_RTOL: float = 1e-11
+_ADAPTIVE_MOMENT_MAX_ITER: int = 100
+
+
+def _solve_radial_adaptive_moment(
+    eval_scalar: Callable[[float], float],
+    r_max: float,
+    *,
+    init_c_m: float = 1.0,
+) -> float:
+    """Solve the Hirata & Seljak (2003) dimensionless adaptive moment ``c_M`` on ``[0, r_max]``."""
+    if math.isnan(r_max) or r_max <= 0.0:
+        raise ValueError(f"r_max must be positive (or +inf), got {r_max}.")
+    c_m = require_float(init_c_m, name="init_c_m", min_val=0.0, strict_min=True)
+
+    for _ in range(_ADAPTIVE_MOMENT_MAX_ITER):
+        scale = math.sqrt(c_m)
+        t_max = math.inf if math.isinf(r_max) else r_max / scale
+
+        def _num(t: float, _s: float = scale) -> float:
+            return (t * t * t) * eval_scalar(_s * t) * math.exp(-0.5 * t * t)
+
+        def _den(t: float, _s: float = scale) -> float:
+            return t * eval_scalar(_s * t) * math.exp(-0.5 * t * t)
+
+        num, _ = integrate.quad(_num, 0.0, t_max, epsabs=0.0, epsrel=1e-12, limit=200)
+        den, _ = integrate.quad(_den, 0.0, t_max, epsabs=0.0, epsrel=1e-12, limit=200)
+        if not math.isfinite(den) or den <= 0.0:
+            raise ValueError("Adaptive moment denominator integral must be finite and positive.")
+        if not math.isfinite(num) or num <= 0.0:
+            raise ValueError("Adaptive moment numerator integral must be finite and positive.")
+        c_next = c_m * (num / den)
+        if abs(c_next - c_m) < _ADAPTIVE_MOMENT_RTOL * abs(c_next):
+            return c_next
+        c_m = c_next
+
+    raise ValueError(
+        f"Radial adaptive moment solver failed to converge within {_ADAPTIVE_MOMENT_MAX_ITER} iterations."
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _gauss_legendre_nodes(order: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return cached read-only Gauss-Legendre ``(nodes, weights)`` mapped to ``[-0.5, 0.5]``."""
+    raw_nodes, raw_weights = np.polynomial.legendre.leggauss(order)
+    nodes = np.asarray(0.5 * raw_nodes, dtype=np.float64)
+    weights = np.asarray(0.5 * raw_weights, dtype=np.float64)
+    nodes.flags.writeable = False
+    weights.flags.writeable = False
+    return nodes, weights
+
+
+def _eval_moffat(u: NDArray[np.float64], beta: float) -> NDArray[np.float64]:
+    """Evaluate the dimensionless Moffat profile ``(1 + u^2)^(-beta)``."""
+    return np.asarray(np.exp(-beta * np.log1p(u * u)), dtype=np.float64)
+
+
+def _eval_moffat_scalar(u: float, beta: float) -> float:
+    """Evaluate the scalar Moffat profile ``(1 + u^2)^(-beta)``."""
+    return math.exp(-beta * math.log1p(u * u))
+
+
+@functools.lru_cache(maxsize=64)
+def _moffat_c_m(beta: float) -> float:
+    """Return the cached dimensionless adaptive moment ``c_M`` for ``Moffat(beta)``."""
+    return _solve_radial_adaptive_moment(
+        functools.partial(_eval_moffat_scalar, beta=beta),
+        math.inf,
+        init_c_m=1.0 / (2.0 * beta - 1.0),
+    )
+
+
+class PSFProfile(ABC):
+    """Abstract stateless, stdlib-picklable PSF profile specification."""
+
+    @abstractmethod
+    def bind(self, obstable: ObsTable) -> PSFModel:
+        """Bind this profile specification to a survey ``ObsTable``.
+
+        Parameters
+        ----------
+        obstable : ObsTable
+            Survey observation table supplying visit PSF width metadata.
+
+        Returns
+        -------
+        PSFModel
+            Concrete per-visit PSF model for ``obstable``.
+        """
+
+
+class RadialPSFModel(PSFModel):
+    """Equal-effective-area circularly symmetric radial PSF model.
+
+    Delegates visit width extraction (``sigma_eq``) and ``effective_area`` directly
+    to :class:`~emulynx.workspace.GaussianPSFModel`. The dimensionless radial profile
+    ``eval_fn(u)`` (with ``u = r / s`` and ``eval_fn(0) == 1``) is scaled per visit
+    by ``s = sigma_eq * sqrt(4 * pi / c_a)`` [arcsec].
+
+    Parameters
+    ----------
+    obstable : ObsTable
+        Survey observation table supplying ``psf_footprint``/``pixel_scale`` or ``seeing``.
+    eval_fn : callable
+        Stdlib-picklable vectorized radial evaluator ``eval_fn(u) -> ndarray`` for ``u >= 0``.
+    c_a : float
+        Dimensionless effective-area constant ``I_1^2 / I_2`` (> 0, finite).
+    u_hm : float
+        Dimensionless half-maximum radius ``u`` where ``eval_fn(u) == 0.5`` (> 0, finite).
+    c_m : float
+        Dimensionless Hirata & Seljak (2003) adaptive-moment constant (> 0, finite).
+    """
+
+    def __init__(
+        self,
+        obstable: ObsTable,
+        *,
+        eval_fn: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+        c_a: float,
+        u_hm: float,
+        c_m: float,
+    ) -> None:
+        self._gaussian = GaussianPSFModel(obstable)
+        self._eval_fn = eval_fn
+        self._c_a = require_float(c_a, name="c_a", min_val=0.0, strict_min=True)
+        self._u_hm = require_float(u_hm, name="u_hm", min_val=0.0, strict_min=True)
+        self._c_m = require_float(c_m, name="c_m", min_val=0.0, strict_min=True)
+        self._scale_factor = math.sqrt(4.0 * math.pi / self._c_a)
+
+    def _sigma(self, obs_idx: int) -> float:
+        """Return equal-effective-area Gaussian ``sigma_eq`` [arcsec] for ``obs_idx``."""
+        return self._gaussian._sigma(obs_idx)
+
+    def _scale(self, obs_idx: int) -> float:
+        """Return radial profile scale radius ``s`` [arcsec] for ``obs_idx``."""
+        return self._sigma(obs_idx) * self._scale_factor
+
+    def effective_area(self, obs_idx: int) -> float:
+        """Return PSF effective area ``A_PSF`` [native pixel^2] for visit ``obs_idx``.
+
+        Parameters
+        ----------
+        obs_idx : int
+            Visit index into the survey's ``ObsTable``.
+
+        Returns
+        -------
+        float
+            Effective PSF area in native pixel^2.
+        """
+        return self._gaussian.effective_area(obs_idx)
+
+    def fwhm(self, obs_idx: int) -> float:
+        """Return true profile FWHM ``2 * u_hm * s`` [arcsec] for visit ``obs_idx``.
+
+        Parameters
+        ----------
+        obs_idx : int
+            Visit index into the survey's ``ObsTable``.
+
+        Returns
+        -------
+        float
+            PSF full width at half maximum in arcseconds.
+        """
+        return 2.0 * self._u_hm * self._scale(obs_idx)
+
+    def adaptive_moments(self, obs_idx: int) -> tuple[float, float, float]:
+        """Return circular PSF adaptive second moments ``(m, m, 0.0)`` [arcsec^2].
+
+        Parameters
+        ----------
+        obs_idx : int
+            Visit index into the survey's ``ObsTable``.
+
+        Returns
+        -------
+        ixx, iyy, ixy : tuple of (float, float, float)
+            Adaptive second moments ``(c_m * s^2, c_m * s^2, 0.0)`` in arcsec^2.
+        """
+        s = self._scale(obs_idx)
+        m = self._c_m * s * s
+        return (m, m, 0.0)
+
+    def render(self, obs_idx: int, grid_spec: PSFGridSpec) -> NDArray[np.float64]:
+        """Render a unit-sum 2D radial PSF image for visit ``obs_idx`` on ``grid_spec``.
+
+        Uses core-only streamed ``q x q`` 2D Gauss-Legendre pixel convolution when
+        ``grid_spec.convolve_pixel`` is True (``q = 9`` if ``fwhm < 1.5 * pixel_scale``,
+        else ``q = 5``), with midpoint evaluation in smooth far wings.
+
+        Parameters
+        ----------
+        obs_idx : int
+            Visit index into the survey's ``ObsTable``.
+        grid_spec : PSFGridSpec
+            Target rendering grid geometry and native-pixel convolution flag.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            2D array of shape ``grid_spec.shape`` normalized to unit sum.
+
+        Raises
+        ------
+        ValueError
+            If the rendered image contains non-finite values or non-positive total weight.
+        """
+        s = self._scale(obs_idx)
+        inv_s = 1.0 / s
+        ny, nx = grid_spec.shape
+        pix_scale = grid_spec.pixel_scale
+        step = pix_scale / grid_spec.oversampling
+        dx, dy = grid_spec.center_offset
+
+        x = (np.arange(nx, dtype=np.float64) - 0.5 * (nx - 1)) * step - dx
+        y = (np.arange(ny, dtype=np.float64) - 0.5 * (ny - 1)) * step - dy
+        r = np.hypot(y[:, None], x[None, :])
+
+        if not grid_spec.convolve_pixel:
+            img = np.asarray(self._eval_fn(r * inv_s), dtype=np.float64)
+        else:
+            fwhm_val = 2.0 * self._u_hm * s
+            q = 9 if fwhm_val < 1.5 * pix_scale else 5
+            core = r <= max(4.0 * s, 3.0 * fwhm_val) + pix_scale
+            img = np.empty((ny, nx), dtype=np.float64)
+            if bool(np.any(~core)):
+                img[~core] = self._eval_fn(r[~core] * inv_s)
+            if bool(np.any(core)):
+                nodes, weights = _gauss_legendre_nodes(q)
+                j_core, i_core = np.nonzero(core)
+                x_c = x[i_core]
+                y_nodes = y[j_core][:, None] + (nodes * pix_scale)[None, :]
+                y_nodes_sq = y_nodes * y_nodes
+                acc = np.zeros(x_c.shape[0], dtype=np.float64)
+                for x_node, wx in zip(nodes, weights, strict=True):
+                    dx_c = x_c + float(x_node) * pix_scale
+                    u_blk = np.sqrt(y_nodes_sq + (dx_c * dx_c)[:, None]) * inv_s
+                    vals = np.asarray(self._eval_fn(u_blk), dtype=np.float64)
+                    acc += float(wx) * (vals @ weights)
+                img[j_core, i_core] = acc
+
+        if not bool(np.all(np.isfinite(img))):
+            raise ValueError("Rendered RadialPSFModel contains non-finite values.")
+        total = float(img.sum())
+        if not math.isfinite(total) or total <= 0.0:
+            raise ValueError("Rendered RadialPSFModel has non-positive total weight on the requested grid.")
+        return np.asarray(img / total, dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class Gaussian(PSFProfile):
+    """Equal-effective-area circular Gaussian PSF profile delegating to ``GaussianPSFModel``."""
+
+    def bind(self, obstable: ObsTable) -> GaussianPSFModel:
+        """Return a :class:`~emulynx.workspace.GaussianPSFModel` bound to ``obstable``.
+
+        Parameters
+        ----------
+        obstable : ObsTable
+            Survey observation table supplying visit PSF width metadata.
+
+        Returns
+        -------
+        GaussianPSFModel
+            Gaussian PSF model bound to ``obstable``.
+        """
+        return GaussianPSFModel(obstable)
+
+
+@dataclass(frozen=True)
+class Moffat(PSFProfile):
+    """Equal-effective-area circular Moffat PSF profile ``f(u) = (1 + u^2)^(-beta)``.
+
+    Parameters
+    ----------
+    beta : float, default 2.5
+        Moffat power-law index (> 1.0, finite).
+    """
+
+    beta: float = 2.5
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "beta", require_float(self.beta, name="beta", min_val=1.0, strict_min=True))
+
+    def bind(self, obstable: ObsTable) -> RadialPSFModel:
+        """Bind this Moffat profile to ``obstable``.
+
+        Parameters
+        ----------
+        obstable : ObsTable
+            Survey observation table supplying visit PSF width metadata.
+
+        Returns
+        -------
+        RadialPSFModel
+            Equal-effective-area Moffat PSF model bound to ``obstable``.
+        """
+        beta = self.beta
+        c_a = math.pi * (2.0 * beta - 1.0) / ((beta - 1.0) ** 2)
+        u_hm = math.sqrt(2.0 ** (1.0 / beta) - 1.0)
+        return RadialPSFModel(
+            obstable,
+            eval_fn=functools.partial(_eval_moffat, beta=beta),
+            c_a=c_a,
+            u_hm=u_hm,
+            c_m=_moffat_c_m(beta),
+        )
+
+
+class UsePSF(PSFStage):
+    """Per-scene stage binding a :class:`PSFProfile` into ``work["psf"]``.
+
+    Parameters
+    ----------
+    profile : PSFProfile
+        Stateless, stdlib-picklable PSF profile specification.
+
+    Raises
+    ------
+    TypeError
+        If ``profile`` is not a :class:`PSFProfile` instance.
+    """
+
+    scope: StageScope = "scene"
+    writes: tuple[str | ProductSpec, ...] = ("psf",)
+    on_demand: bool = False
+
+    def __init__(self, profile: PSFProfile) -> None:
+        if not isinstance(profile, PSFProfile):
+            raise TypeError(f"UsePSF profile must be a PSFProfile instance, got {type(profile).__name__}.")
+        self._profile = profile
+
+    @property
+    def profile(self) -> PSFProfile:
+        """Return the configured :class:`PSFProfile` specification."""
+        return self._profile
+
+    def check_compatibility(
+        self,
+        survey_info: SurveyInfo,
+        *,
+        stamp_size: int | None = None,
+        output_path: Path | None = None,
+        group_cols: Mapping[str, str] | None = None,
+        class_labels: Sequence[str] | None = None,
+    ) -> None:
+        """Verify that ``survey_info.obstable`` provides valid PSF width metadata.
+
+        Parameters
+        ----------
+        survey_info : SurveyInfo
+            Target survey metadata and observation table.
+        stamp_size : int, optional
+            Square cutout width in pixels [px] (unused).
+        output_path : pathlib.Path, optional
+            Output directory path (unused).
+        group_cols : mapping of str to str, optional
+            Resolved per-class group column mapping (unused).
+        class_labels : sequence of str, optional
+            Active class labels in the simulation (unused).
+
+        Raises
+        ------
+        CompatibilityError
+            If ``survey_info.obstable`` lacks valid PSF width metadata.
+        """
+        _ = (stamp_size, output_path, group_cols, class_labels)
+        try:
+            check_psf_sigma_compatibility(survey_info.obstable)
+        except ValueError as exc:
+            raise CompatibilityError(str(exc)) from exc
+
+    def run(self, work: Workspace) -> None:
+        """Bind the configured profile to ``work.survey_info.obstable`` in ``work["psf"]``.
+
+        Parameters
+        ----------
+        work : Workspace
+            Per-scene workspace receiving the bound :class:`PSFModel`.
+        """
+        work["psf"] = self._profile.bind(work.survey_info.obstable)
