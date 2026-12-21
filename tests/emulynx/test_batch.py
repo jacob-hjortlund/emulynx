@@ -1461,6 +1461,7 @@ def test_tabular_custom_multi_row_candidates_and_validation_order(
             (GaussianCandidates(), None),
             (GaussianDetection(), ("candidates", empty_candidates_frame())),
             (GaussianMeasurement(), ("detections", empty_detections_frame())),
+            (GaussianForced(), ("forced_targets", None)),
         ):
             bw = BatchWorkspace(bad_ctx)
             if seed_prod is not None:

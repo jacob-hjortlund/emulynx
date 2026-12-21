@@ -19,13 +19,14 @@ from emulynx.sampler import KeyedSampler, tangent_to_sky
 from emulynx.stages import AssociationStage, DetectionStage, ObjectUpdateStage, SceneStage, Stage
 from emulynx.surveys.lsst import (
     BipartiteAssociation,
+    ForcedSelection,
     NearestNeighbourAssociation,
     ObjectUpdate,
     ReliabilityStep,
 )
 from emulynx.surveys.lsst.object_update import _compute_mean_position
 from emulynx.surveys.lsst.summaries import BAND_FLUX_METRICS, _compute_band_summary
-from emulynx.tabular import GaussianCandidates, GaussianDetection, GaussianMeasurement
+from emulynx.tabular import GaussianCandidates, GaussianDetection, GaussianForced, GaussianMeasurement
 from emulynx.vetting import DetectionDraws, VettingModel, VettingStage
 from emulynx.workspace import Workspace, empty_detections_frame
 
@@ -405,7 +406,7 @@ def test_association_fallback_conditions_1_2_4_8(
     assert res_c8_b[0].objects is not None and len(res_c8_b[0].objects) == 2
     assert_scene_results_equal(res_c8_b, res_c8_l, exact=True)
 
-    # --- Condition 8b: in-place batch["objects"] mutation (without reassigning) ---
+    # --- Condition 8b: in-place batch["objects"] mutation (without reassigning) + ForcedSelection ---
     class _InPlaceReturnToOriginUpdate(ObjectUpdateStage):
         """Mutates batch['objects'] in place without reassigning the workspace key."""
 
@@ -433,6 +434,8 @@ def test_association_fallback_conditions_1_2_4_8(
             _SyntheticDetectionsStage(syn_c8),
             make_counting_stage(NearestNeighbourAssociation, c8_ip, "a", radius=1.0),
             _InPlaceReturnToOriginUpdate(),
+            make_counting_stage(ForcedSelection, c8_ip, "fs", history_threshold=2),
+            GaussianForced(),
         ],
         stamp_size=51,
     )
@@ -444,6 +447,7 @@ def test_association_fallback_conditions_1_2_4_8(
         ct, entries[:1], region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
     assert c8ip_snap.get("a_batch", 0) == 1 and c8ip_snap.get("a_run", 0) == 3
+    assert c8ip_snap.get("fs_run", 0) == 3
     assert res_c8ip_b[0].objects is not None and len(res_c8ip_b[0].objects) == 2
     assert_scene_results_equal(res_c8ip_b, res_c8ip_l, exact=True)
 
@@ -475,6 +479,8 @@ def test_association_fallback_conditions_1_2_4_8(
             make_counting_stage(BipartiteAssociation, c8_stale, "a", radius=1.0),
             ObjectUpdate(),
             _PostUpdateObjectShifter(),
+            make_counting_stage(ForcedSelection, c8_stale, "fs", history_threshold=2),
+            GaussianForced(),
         ],
         stamp_size=51,
     )
@@ -486,6 +492,7 @@ def test_association_fallback_conditions_1_2_4_8(
         ct, entries[:1], region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
     assert c8st_snap.get("a_batch", 0) == 1 and c8st_snap.get("a_run", 0) == 3
+    assert c8st_snap.get("fs_run", 0) == 3
     assert res_c8st_b[0].objects is not None and len(res_c8st_b[0].objects) == 2
     assert_scene_results_equal(res_c8st_b, res_c8st_l, exact=True)
 
@@ -1232,6 +1239,236 @@ def test_object_update_fallback_conditions_3_5_6_7_and_filter_validation(
     with bw_ooo._stage_scope(1, ou_u, reads=frozenset(ou_u.reads), writes=ou_writes):
         ou_u.run_batch(bw_ooo)
     assert bw_ooo.fallback_scene_ids == frozenset({1})
+
+
+def test_forced_selection_and_gaussian_forced_batch_parity(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+    make_counting_stage: Callable[..., Stage],
+    assert_scene_results_equal: Callable[..., None],
+) -> None:
+    """ForcedSelection and GaussianForced batch parity across aging, equal-MJD, D=0, and zero-flux visits."""
+    # Visits include equal-MJD pair (1.0, 1.0), IEEE-754 boundary (0.1 vs 360.1), and aging forced tail.
+    times = [0.1, 1.0, 1.0, 10.0, 360.1, 400.0]
+    filters = ["r", "g", "i", "r", "g", "i"]
+    info = make_survey_info(
+        name="lsst",
+        n_visits=len(times),
+        ra_center=25.0,
+        dec_center=45.0,
+        filters=filters,
+        times=times,
+        noise_err=10.0,
+    )
+    sampler = KeyedSampler(seed=91, survey_name="lsst", obstable=info.obstable)
+
+    rows = [
+        # Scene 0: standard multi-visit + zero-flux tail at (25 deg, 45 deg) with aging forced baseline!
+        # Detections ONLY on visits 0, 1, 2 (span 0.9d <= 360d -> ObjectUpdate stays batched!),
+        # while visits 3, 4 (360.1d -> 0.1d ages out!), 5 (400d -> all age out!) have flux=0 (forced noise!).
+        comp_row(
+            row_id=0,
+            ra=25.005,
+            dec=45.005,
+            lc=[
+                obs_dict(obs_idx=0, mjd=0.1, flux=400.0, band="r"),
+                obs_dict(obs_idx=1, mjd=1.0, flux=450.0, band="g"),
+                obs_dict(obs_idx=2, mjd=1.0, flux=420.0, band="i"),
+                obs_dict(obs_idx=3, mjd=10.0, flux=0.0, band="r"),
+                obs_dict(obs_idx=4, mjd=360.1, flux=0.0, band="g"),
+                obs_dict(obs_idx=5, mjd=400.0, flux=0.0, band="i"),
+            ],
+        ),
+        # Scene 1: D=0 undetected scene (must be skipped cleanly in ForcedSelection/GaussianForced).
+        comp_row(
+            row_id=1,
+            ra=25.02,
+            dec=45.01,
+            lc=[obs_dict(obs_idx=k, mjd=times[k], flux=0.0, band=filters[k]) for k in range(len(times))],
+        ),
+        # Scene 2: 2 detections at equal MJD (visits 1 & 2) + positive & zero-flux forced visits.
+        comp_row(
+            row_id=2,
+            ra=25.03,
+            dec=45.02,
+            lc=[
+                obs_dict(obs_idx=0, mjd=0.1, flux=0.0, band="r"),
+                obs_dict(obs_idx=1, mjd=1.0, flux=350.0, band="g"),
+                obs_dict(obs_idx=2, mjd=1.0, flux=360.0, band="i"),
+                obs_dict(obs_idx=3, mjd=10.0, flux=50.0, band="r"),
+                obs_dict(obs_idx=4, mjd=360.1, flux=0.0, band="g"),
+            ],
+        ),
+        # Scene 3: exactly 2 detections at 0.1d and 1.0d -> at 360.1d (360.1 - 360.0 > 0.1), obs 0 ages out
+        # leaving 1 < history_threshold=2 so visit 4 (360.1d) MUST be excluded!
+        comp_row(
+            row_id=3,
+            ra=25.04,
+            dec=45.03,
+            lc=[
+                obs_dict(obs_idx=0, mjd=0.1, flux=400.0, band="r"),
+                obs_dict(obs_idx=1, mjd=1.0, flux=450.0, band="g"),
+                obs_dict(obs_idx=2, mjd=1.0, flux=0.0, band="i"),
+                obs_dict(obs_idx=3, mjd=10.0, flux=0.0, band="r"),
+                obs_dict(obs_idx=4, mjd=360.1, flux=0.0, band="g"),
+                obs_dict(obs_idx=5, mjd=400.0, flux=0.0, band="i"),
+            ],
+        ),
+    ]
+    ct = build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+    entries = [(10, (0,)), (20, (1,)), (30, (2,)), (40, (3,))]
+
+    cnt: dict[str, int] = {}
+    emu = PipelineEmulator(
+        [
+            SceneStage(),
+            GaussianCandidates(),
+            GaussianDetection(),
+            GaussianMeasurement(),
+            VettingStage([ReliabilityStep()]),
+            BipartiteAssociation(),
+            make_counting_stage(ObjectUpdate, cnt, "ou", history_window=360.0),
+            make_counting_stage(ForcedSelection, cnt, "fs", history_threshold=2, history_window=360.0),
+            make_counting_stage(GaussianForced, cnt, "gf"),
+        ],
+        stamp_size=51,
+        diff_noise_factor={"r": 1.0, "g": 1.15, "i": 1.25},
+    )
+    res_b = emu.run_scenes(ct, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=True)
+    snap = dict(cnt)
+    res_l = emu.run_scenes(ct, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=False)
+
+    # Aging forced baseline MUST NOT trigger fallback! All 3 scenes stay 100% on batched path.
+    assert snap.get("ou_batch", 0) == 1 and snap.get("ou_run", 0) == 0
+    assert snap.get("fs_batch", 0) == 1 and snap.get("fs_run", 0) == 0
+    assert snap.get("gf_batch", 0) == 1 and snap.get("gf_run", 0) == 0
+
+    # Verify exact IEEE-754 forced window drop-off on scene 0:
+    # dets at obs 0 (0.1d), 1 (1.0d), 2 (1.0d) -> forced at obs 1 (2nd det), 2 (3rd det), 3 (10d: 3 in win),
+    # obs 4 (360.1d: 0.1d ages out, visits 1 & 2 remain -> 2 >= 2), obs 5 (400d: 0 remain -> dropped).
+    assert res_b[0].history.forced["obs_idx"].tolist() == [1, 2, 3, 4]
+    assert res_b[1].history.forced.empty
+    assert res_b[2].history.forced["obs_idx"].tolist() == [2, 3, 4]
+    # Scene 3: IEEE-754 boundary at 360.1d (obs 4) strictly excludes 0.1d -> 1 < 2 -> obs 4 excluded!
+    assert res_b[3].history.forced["obs_idx"].tolist() == [1, 2, 3]
+    assert 4 not in res_b[3].history.forced["obs_idx"].tolist()
+
+    # Check Review Focus #4 zero-flux forced_flux tolerance and tight forced_fluxerr tolerance.
+    for rb, rl in zip(res_b, res_l, strict=True):
+        fb, fl = rb.history.forced, rl.history.forced
+        assert fb["obs_idx"].tolist() == fl["obs_idx"].tolist()
+        assert fb["local_object_id"].tolist() == fl["local_object_id"].tolist()
+        if len(fl) > 0:
+            ferr_l = fl["forced_fluxerr"].to_numpy(dtype=np.float64)
+            ferr_b = fb["forced_fluxerr"].to_numpy(dtype=np.float64)
+            np.testing.assert_allclose(ferr_b, ferr_l, rtol=1e-11, atol=1e-11)
+            ff_l = fl["forced_flux"].to_numpy(dtype=np.float64)
+            ff_b = fb["forced_flux"].to_numpy(dtype=np.float64)
+            diff = np.abs(ff_b - ff_l)
+            tol = 1e-8 * np.abs(ff_l) + 1e-8 * ferr_l
+            assert bool(np.all(diff <= tol)), f"forced_flux diff {diff} exceeded tol {tol}"
+            np.testing.assert_allclose(fb["obj_ra"].to_numpy(), fl["obj_ra"].to_numpy(), rtol=0.0, atol=1e-11)
+            np.testing.assert_allclose(
+                fb["obj_dec"].to_numpy(), fl["obj_dec"].to_numpy(), rtol=0.0, atol=1e-11
+            )
+
+    # Empty-detections chunk early return (only D=0 scene 1).
+    res_empty_b = emu.run_scenes(
+        ct, [entries[1]], region=(0, 0), survey_info=info, sampler=sampler, batched=True
+    )
+    res_empty_l = emu.run_scenes(
+        ct, [entries[1]], region=(0, 0), survey_info=info, sampler=sampler, batched=False
+    )
+    assert_scene_results_equal(res_empty_b, res_empty_l, exact=True)
+
+    # ObjectUpdate-omitted pipeline: ForcedSelection canonicalizes fallback objects.(ra, dec).
+    cnt_no_ou: dict[str, int] = {}
+    emu_no_ou = PipelineEmulator(
+        [
+            SceneStage(),
+            GaussianCandidates(),
+            GaussianDetection(),
+            BipartiteAssociation(),
+            make_counting_stage(ForcedSelection, cnt_no_ou, "fs", history_threshold=2, history_window=360.0),
+            make_counting_stage(GaussianForced, cnt_no_ou, "gf"),
+        ],
+        stamp_size=51,
+    )
+    res_no_b = emu_no_ou.run_scenes(
+        ct, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=True
+    )
+    snap_no = dict(cnt_no_ou)
+    res_no_l = emu_no_ou.run_scenes(
+        ct, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=False
+    )
+    assert snap_no.get("fs_batch", 0) == 1 and snap_no.get("fs_run", 0) == 0
+    assert snap_no.get("gf_batch", 0) == 1 and snap_no.get("gf_run", 0) == 0
+    assert_scene_results_equal(res_no_b, res_no_l, exact=False, rtol=1e-12, atol=1e-12)
+
+
+def test_gaussian_forced_batch_zero_flux_and_absent_visit_skip(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+    seed_batch_workspace: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GaussianForced.run_batch skips component sky_to_tangent projection on zero-flux and absent visits."""
+    gf = GaussianForced()
+    info = make_survey_info(name="lsst", n_visits=3, filters=["r", "g", "i"], noise_err=10.0)
+    sampler = KeyedSampler(seed=93, survey_name="lsst", obstable=info.obstable)
+    # Scene 0 only observed on obs_idx=0 with flux=0.0 (obs_idx=2 is ABSENT from component observations!).
+    # Component at ra=0 deg while pointing is 180 deg -> would fail sky_to_tangent if projected!
+    ct_far = build_component_table(
+        {
+            "SNIa": make_nested_frame(
+                [comp_row(row_id=0, ra=0.0, dec=0.0, lc=[obs_dict(obs_idx=0, flux=0.0)])]
+            )
+        },
+        survey_idx=0,
+    )
+    ctx = BatchContext(
+        components=ct_far,
+        scene_ids=np.array([0], dtype=np.int64),
+        obs_scene_ids=np.array([0], dtype=np.int64),
+        scene_obs_offsets=np.array([0, 1], dtype=np.int64),
+        survey_info=info,
+        sampler=sampler,
+        stamp_size=51,
+        region=(0, 0),
+        diff_noise_factor={"r": 1.0, "g": 1.2, "i": 1.3},
+    )
+    batch = BatchWorkspace(ctx)
+    targets = pd.DataFrame(
+        {
+            "scene_id": np.array([0, 0], dtype=np.int64),
+            "obs_idx": np.array([0, 2], dtype=np.int64),
+            "local_object_id": np.array([0, 0], dtype=np.int64),
+            "obj_ra": np.array([180.0, 180.02], dtype=np.float64),
+            "obj_dec": np.array([0.0, 0.0], dtype=np.float64),
+        }
+    )
+    seed_batch_workspace(batch, {"forced_targets": targets})
+
+    proj_calls: list[int] = []
+    orig_proj = sampler.sky_to_tangent
+
+    def _spy_proj(ra: Any, dec: Any, obs_idx: Any) -> tuple[np.ndarray, np.ndarray]:
+        proj_calls.append(len(np.atleast_1d(obs_idx)))
+        return orig_proj(ra, dec, obs_idx)
+
+    monkeypatch.setattr(sampler, "sky_to_tangent", _spy_proj)
+    with batch._stage_scope(1, gf, reads=frozenset(gf.reads), writes=frozenset({"forced"})):
+        gf.run_batch(batch)
+    forced_df = batch._raw_product("forced")
+    # sky_to_tangent called ONLY once (for target coords), NEVER for zero-flux/absent components!
+    assert proj_calls == [2]
+    assert len(forced_df) == 2
+    np.testing.assert_allclose(forced_df["forced_fluxerr"].to_numpy(), np.array([10.0, 13.0]))
+    assert bool(np.all(np.isfinite(forced_df["forced_flux"].to_numpy())))
 
 
 def test_post_stateful_vetting_disables_stateful_suffix_parity(
