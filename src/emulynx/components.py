@@ -272,6 +272,25 @@ def simulation_rounds_to_file_rounds(sim_rounds: SimulationRounds) -> tuple[tupl
     return tuple(entry if isinstance(entry, tuple) else (cast(Path, entry),) for entry in sim_rounds.rounds)
 
 
+def _slice_observations_from_spans(
+    observations: pd.DataFrame,
+    starts: NDArray[np.int64],
+    ends: NDArray[np.int64],
+    counts: NDArray[np.int64],
+) -> tuple[pd.DataFrame, NDArray[np.int64]]:
+    """Slice ``observations`` from per-component ``[starts, ends)`` spans and return ``(df, offsets)``."""
+    offsets = np.empty(counts.shape[0] + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    total = int(offsets[-1])
+    if total == 0:
+        return _EMPTY_OBS_FRAME.copy(deep=True), offsets
+    if starts.size == 1 or bool(np.all(starts[1:] == ends[:-1])):
+        return observations.iloc[int(starts[0]) : int(ends[-1])].reset_index(drop=True), offsets
+    idx = np.arange(total, dtype=np.int64) + np.repeat(starts - offsets[:-1], counts)
+    return observations.iloc[idx].reset_index(drop=True), offsets
+
+
 def _slice_observations_by_truth_ids(
     observations: pd.DataFrame,
     obs_truth_ids: NDArray[np.int64],
@@ -282,17 +301,8 @@ def _slice_observations_by_truth_ids(
         return _EMPTY_OBS_FRAME.copy(deep=True)
     starts = np.searchsorted(obs_truth_ids, sorted_unique_ids, side="left")
     ends = np.searchsorted(obs_truth_ids, sorted_unique_ids, side="right")
-    counts = ends - starts
-    total = int(counts.sum())
-    if total == 0:
-        return _EMPTY_OBS_FRAME.copy(deep=True)
-    if starts.size == 1 or bool(np.all(starts[1:] == ends[:-1])):
-        return observations.iloc[int(starts[0]) : int(ends[-1])].reset_index(drop=True)
-    nonempty = counts > 0
-    s_ne, c_ne = starts[nonempty], counts[nonempty]
-    offsets = np.cumsum(c_ne) - c_ne
-    idx = np.arange(total, dtype=np.int64) + np.repeat(s_ne - offsets, c_ne)
-    return observations.iloc[idx].reset_index(drop=True)
+    obs_df, _ = _slice_observations_from_spans(observations, starts, ends, ends - starts)
+    return obs_df
 
 
 @dataclass(frozen=True)
@@ -371,6 +381,67 @@ class ComponentTable:
                 else pd.DataFrame(index=pd.Index(cls_ids, name="truth_id"))
             )
         return ComponentTable(self.survey_idx, sub_components, sub_observations, sub_params)
+
+
+class _SceneTableSlicer:
+    """Pre-indexed O(scene size) slicer over a survey ``ComponentTable``."""
+
+    def __init__(self, comp_table: ComponentTable) -> None:
+        self._comp_table = comp_table
+        self._comp_tids = comp_table.components["truth_id"].to_numpy(dtype=np.int64)
+        self._obs_tids = comp_table.observations["truth_id"].to_numpy(dtype=np.int64)
+        self._comp_classes = comp_table.components["class_label"].astype(str).to_numpy()
+        self._param_pos_by_cls: dict[str, dict[int, int]] = {
+            cls_label: {int(tid): i for i, tid in enumerate(df.index.tolist())}
+            for cls_label, df in comp_table.params.items()
+        }
+
+    def _slice_params_for_positions(
+        self, comp_pos: NDArray[np.int64], tids_arr: NDArray[np.int64]
+    ) -> dict[str, pd.DataFrame]:
+        """Slice per-class ``params`` DataFrames for component positions ``comp_pos`` and ``tids_arr``."""
+        scene_params: dict[str, pd.DataFrame] = {}
+        if self._param_pos_by_cls:
+            by_cls: dict[str, list[int]] = {}
+            for cls_str, tid in zip(self._comp_classes[comp_pos].tolist(), tids_arr.tolist(), strict=True):
+                if cls_str in self._param_pos_by_cls:
+                    by_cls.setdefault(cls_str, []).append(self._param_pos_by_cls[cls_str][tid])
+            for cls_str, rows in by_cls.items():
+                scene_params[cls_str] = self._comp_table.params[cls_str].iloc[rows]
+        return scene_params
+
+    def slice_preindexed(
+        self,
+        tids_arr: NDArray[np.int64],
+        comp_pos: NDArray[np.int64],
+        obs_starts: NDArray[np.int64],
+        obs_ends: NDArray[np.int64],
+        obs_counts: NDArray[np.int64],
+    ) -> tuple[ComponentTable, NDArray[np.int64]]:
+        """Slice a chunk ``ComponentTable`` and CSR observation offsets from precomputed indices."""
+        chunk_comps = self._comp_table.components.iloc[comp_pos].reset_index(drop=True)
+        chunk_obs, offsets = _slice_observations_from_spans(
+            self._comp_table.observations, obs_starts, obs_ends, obs_counts
+        )
+        chunk_params = self._slice_params_for_positions(comp_pos, tids_arr)
+        return (
+            ComponentTable(self._comp_table.survey_idx, chunk_comps, chunk_obs, chunk_params),
+            offsets,
+        )
+
+    def slice_scene(self, scene_truth_ids: Sequence[int]) -> ComponentTable:
+        """Return a ``ComponentTable`` for ascending ``scene_truth_ids`` in O(scene rows)."""
+        tids_arr = np.asarray(scene_truth_ids, dtype=np.int64)
+        comp_pos = np.searchsorted(self._comp_tids, tids_arr)
+        scene_comps = self._comp_table.components.iloc[comp_pos].reset_index(drop=True)
+        scene_obs = _slice_observations_by_truth_ids(self._comp_table.observations, self._obs_tids, tids_arr)
+        scene_params = self._slice_params_for_positions(comp_pos, tids_arr)
+        return ComponentTable(
+            survey_idx=self._comp_table.survey_idx,
+            components=scene_comps,
+            observations=scene_obs,
+            params=scene_params,
+        )
 
 
 def _escape_class_label(class_label: str) -> str:

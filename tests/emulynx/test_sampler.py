@@ -968,3 +968,132 @@ def test_resolve_tabular_draw_keys(simple_obstable: ObsTable) -> None:
     ):
         with pytest.raises(ValueError, match=err_pat):
             _resolve_tabular_draw_keys(bad_df, sampler=sampler, obs_idx=0, psf_sigma=sigma_v)
+
+
+def _make_20_visit_obstable_with_bad_tail() -> ObsTable:
+    """Build a 20-visit ObsTable with valid visits 0..9 and invalid dec/seeing on visits 10..19."""
+    ra = np.linspace(180.0, 181.9, 20, dtype=np.float64)
+    dec = np.concatenate([np.linspace(-2.0, 2.5, 10, dtype=np.float64), np.zeros(10, dtype=np.float64)])
+    seeing = np.concatenate(
+        [np.linspace(0.65, 1.1, 10, dtype=np.float64), np.full(10, -1.0, dtype=np.float64)]
+    )
+    table = pd.DataFrame(
+        {
+            "ra": ra,
+            "dec": dec,
+            "time": 60000.0 + np.arange(20, dtype=np.float64),
+            "filter": ["r" if i % 2 == 0 else "g" for i in range(20)],
+            "seeing": seeing,
+        }
+    )
+    obstable = ObsTable(table, pixel_scale=0.2, survey_name="compact_cache_test")
+    obstable._table.loc[10:, "dec"] = 999.0
+    return obstable
+
+
+def test_keyed_sampler_compact_cache_parity_and_untouched_rows() -> None:
+    """Compact multi-visit cache matches single-visit calls, caches only queried rows, and skips bad tail."""
+    obstable = _make_20_visit_obstable_with_bad_tail()
+    sampler = KeyedSampler(123, "lsst", obstable=obstable)
+
+    assert sampler._pointing_obs_idx is None
+    assert sampler._pointing_ra0 is None
+    assert sampler._pointing_dec0 is None
+    assert sampler._sigma_obs_idx is None
+    assert sampler._sigma_vals is None
+
+    q1 = np.array([0, 3, 5, 3], dtype=np.int64)
+    ra1 = np.array([180.01, 180.31, 180.51, 180.29], dtype=np.float64)
+    dec1 = np.array([-1.99, -0.49, 0.51, -0.51], dtype=np.float64)
+
+    q2 = np.array([2, 5, 7], dtype=np.int64)
+    ra2 = np.array([180.21, 180.52, 180.71], dtype=np.float64)
+    dec2 = np.array([-0.99, 0.52, 1.51], dtype=np.float64)
+
+    q3_hit = np.array([7, 0, 2, 5], dtype=np.int64)
+    ra3 = np.array([180.72, 180.02, 180.22, 180.53], dtype=np.float64)
+    dec3 = np.array([1.52, -1.98, -0.98, 0.53], dtype=np.float64)
+
+    for q_obs, q_ra, q_dec in ((q1, ra1, dec1), (q2, ra2, dec2), (q3_hit, ra3, dec3)):
+        x_got, y_got = sampler.sky_to_tangent(q_ra, q_dec, q_obs)
+        ra_rt, dec_rt = sampler.tangent_to_sky(x_got, y_got, q_obs)
+        nf_got = sampler.noise_field_tangent(x_got, y_got, q_obs)
+
+        fresh = KeyedSampler(123, "lsst", obstable=obstable)
+        for k in range(q_obs.size):
+            oi = int(q_obs[k])
+            xk, yk = fresh.sky_to_tangent(float(q_ra[k]), float(q_dec[k]), oi)
+            rak, deck = fresh.tangent_to_sky(float(x_got[k]), float(y_got[k]), oi)
+            nfk = fresh.noise_field_tangent(float(x_got[k]), float(y_got[k]), oi)
+            assert x_got[k] == xk and y_got[k] == yk
+            assert ra_rt[k] == rak and dec_rt[k] == deck
+            assert nf_got[k] == nfk
+
+    expected_cached = np.array([0, 2, 3, 5, 7], dtype=np.int64)
+    assert sampler._pointing_obs_idx is not None
+    assert sampler._pointing_ra0 is not None
+    assert sampler._pointing_dec0 is not None
+    assert sampler._sigma_obs_idx is not None
+    assert sampler._sigma_vals is not None
+    np.testing.assert_array_equal(sampler._pointing_obs_idx, expected_cached)
+    np.testing.assert_array_equal(sampler._sigma_obs_idx, expected_cached)
+    assert sampler._pointing_ra0.shape == (5,)
+    assert sampler._pointing_dec0.shape == (5,)
+    assert sampler._sigma_vals.shape == (5,)
+
+    # Invalid visits in tail raise without poisoning existing compact caches.
+    with pytest.raises(ValueError, match="dec"):
+        sampler.sky_to_tangent([180.0, 181.2], [-2.0, 0.0], [0, 12])
+    with pytest.raises(ValueError, match="positive"):
+        sampler.noise_field_tangent([0.0, 0.0], [0.0, 0.0], [0, 15])
+    np.testing.assert_array_equal(sampler._pointing_obs_idx, expected_cached)
+    np.testing.assert_array_equal(sampler._sigma_obs_idx, expected_cached)
+
+
+def test_keyed_sampler_compact_cache_pickle_roundtrip() -> None:
+    """Pickling excludes compact multi-visit cache arrays and preserves bit-identical queries."""
+    obstable = _make_20_visit_obstable_with_bad_tail()
+    sampler = KeyedSampler(77, "lsst", obstable=obstable)
+
+    obs = np.array([1, 4, 6], dtype=np.int64)
+    ra = np.array([180.11, 180.41, 180.61], dtype=np.float64)
+    dec = np.array([-1.49, 0.01, 1.01], dtype=np.float64)
+    x_exp, y_exp = sampler.sky_to_tangent(ra, dec, obs)
+    nf_exp = sampler.noise_field_tangent(x_exp, y_exp, obs)
+
+    assert sampler._pointing_obs_idx is not None and sampler._sigma_obs_idx is not None
+    state = sampler.__getstate__()
+    for attr in ("_pointing_obs_idx", "_pointing_ra0", "_pointing_dec0", "_sigma_obs_idx", "_sigma_vals"):
+        assert attr not in state
+
+    restored = pickle.loads(pickle.dumps(sampler))
+    for attr in ("_pointing_obs_idx", "_pointing_ra0", "_pointing_dec0", "_sigma_obs_idx", "_sigma_vals"):
+        assert getattr(restored, attr) is None
+
+    x_got, y_got = restored.sky_to_tangent(ra, dec, obs)
+    nf_got = restored.noise_field_tangent(x_got, y_got, obs)
+    np.testing.assert_array_equal(x_got, x_exp)
+    np.testing.assert_array_equal(y_got, y_exp)
+    np.testing.assert_array_equal(nf_got, nf_exp)
+
+
+def test_keyed_sampler_compact_cache_bounds_error() -> None:
+    """Out-of-range multi-visit obs_idx raises ValueError cleanly without corrupting compact caches."""
+    obstable = _make_20_visit_obstable_with_bad_tail()
+    sampler = KeyedSampler(77, "lsst", obstable=obstable)
+
+    # Warm valid visits first.
+    _ = sampler.sky_to_tangent([180.0, 180.1], [-2.0, -1.5], [0, 1])
+    _ = sampler.noise_field_tangent([0.0, 0.0], [0.0, 0.0], [0, 1])
+
+    for bad_obs in ([-1, 0], [0, 20]):
+        with pytest.raises(ValueError, match=r"obs_idx values must lie in \[0, 20\)\."):
+            sampler.sky_to_tangent([180.0, 180.0], [0.0, 0.0], bad_obs)
+        with pytest.raises(ValueError, match=r"obs_idx values must lie in \[0, 20\)\."):
+            sampler.tangent_to_sky([0.0, 0.0], [0.0, 0.0], bad_obs)
+        with pytest.raises(ValueError, match=r"obs_idx values must lie in \[0, 20\)\."):
+            sampler.noise_field_tangent([0.0, 0.0], [0.0, 0.0], bad_obs)
+
+    assert sampler._pointing_obs_idx is not None and sampler._sigma_obs_idx is not None
+    np.testing.assert_array_equal(sampler._pointing_obs_idx, np.array([0, 1], dtype=np.int64))
+    np.testing.assert_array_equal(sampler._sigma_obs_idx, np.array([0, 1], dtype=np.int64))

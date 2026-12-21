@@ -260,6 +260,22 @@ def has_default_range_index(index: pd.Index) -> bool:
     return isinstance(index, pd.RangeIndex) and index.start == 0 and index.step == 1 and index.name is None
 
 
+def _sorted_run_spans(sorted_keys: NDArray[np.int64]) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Return ``(starts, stops)`` index arrays delineating equal-key runs in a sorted 1D array."""
+    n = sorted_keys.shape[0]
+    if n == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+    change = np.empty(n, dtype=np.bool_)
+    change[0] = True
+    change[1:] = sorted_keys[1:] != sorted_keys[:-1]
+    starts = np.flatnonzero(change).astype(np.int64, copy=False)
+    stops = np.empty_like(starts)
+    stops[:-1] = starts[1:]
+    stops[-1] = n
+    return starts, stops
+
+
 def normalize_str_tuple(
     values: Any, *, name: str, exc_type: type[Exception] = ValueError, deduplicate: bool = False
 ) -> tuple[str, ...]:

@@ -18,6 +18,7 @@ from scipy.special import ndtri
 from ._validation import (
     INT64_MAX,
     INT64_MIN,
+    _sorted_run_spans,
     coerce_float64_array,
     coerce_int64_array,
     is_missing_scalar,
@@ -79,8 +80,59 @@ _INV_2_53: float = math.ldexp(1.0, -53)
 # I_w2 = pi * (1 - exp(-16)) + 2*pi * int_4^5 u * exp(-u^2) * t(u - 4)^2 du = 3.1415926253299133
 # Z_0 = sqrt(I_w2) / 0.75 = 2.363271790578068
 _NOISE_FIELD_NORM: float = 2.363271790578068
-_NOISE_FIELD_CHUNK_SIZE: int = 1024
+_NOISE_FIELD_CHUNK_SIZE: int = 512
 _MAX_LATTICE_COORD: float = 1e15
+_SAMPLER_CACHE_ATTRS: frozenset[str] = frozenset(
+    {
+        "_pointing_cache",
+        "_sigma_cache",
+        "_pointing_obs_idx",
+        "_pointing_ra0",
+        "_pointing_dec0",
+        "_sigma_obs_idx",
+        "_sigma_vals",
+    }
+)
+
+
+def _probe_and_update_compact_cache(
+    flat: NDArray[np.int64],
+    cached_idx: NDArray[np.int64] | None,
+    cached_vals: tuple[NDArray[np.float64] | None, ...],
+    fetch_missing: Callable[[NDArray[np.int64]], tuple[NDArray[np.float64], ...]],
+) -> tuple[NDArray[np.int64], tuple[NDArray[np.float64], ...], NDArray[np.intp]]:
+    """Probe sorted queried-visit cache, fetching and merging only missing unique visits."""
+    if cached_idx is None:
+        uniq = np.unique(flat)
+        new_vals = fetch_missing(uniq)
+        return uniq, new_vals, np.searchsorted(uniq, flat)
+    pos = np.searchsorted(cached_idx, flat)
+    hit = (pos < cached_idx.size) & (cached_idx[np.minimum(pos, cached_idx.size - 1)] == flat)
+    prev_vals = tuple(v for v in cached_vals if v is not None)
+    if bool(np.all(hit)):
+        return cached_idx, prev_vals, pos
+    missing_u = np.unique(flat[~hit])
+    new_vals = fetch_missing(missing_u)
+    merged_idx = np.concatenate((cached_idx, missing_u))
+    order = np.argsort(merged_idx)
+    sorted_idx = merged_idx[order]
+    sorted_vals = tuple(
+        np.concatenate((old_v, new_v))[order] for old_v, new_v in zip(prev_vals, new_vals, strict=True)
+    )
+    return sorted_idx, sorted_vals, np.searchsorted(sorted_idx, flat)
+
+
+def _fetch_validated_pointings(
+    obstable: ObsTable, idx: NDArray[np.int64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Read and validate finite ``(ra, dec)`` [deg] pointings for queried visit indices."""
+    ra0 = coerce_float64_array(obstable.get_value_per_row("ra", indices=idx), name="ra")
+    dec0 = coerce_float64_array(obstable.get_value_per_row("dec", indices=idx), name="dec")
+    if not (bool(np.all(np.isfinite(ra0))) and bool(np.all(np.isfinite(dec0)))):
+        raise ValueError("ObsTable pointing (ra, dec) must be finite.")
+    if bool(np.any((dec0 < -90.0) | (dec0 > 90.0))):
+        raise ValueError("ObsTable pointing dec must lie in [-90, 90] degrees.")
+    return ra0, dec0
 
 
 def _build_lattice_stencil() -> tuple[NDArray[np.int64], NDArray[np.int64]]:
@@ -569,18 +621,26 @@ class KeyedSampler:
         self._seed: int = require_int(seed, name="seed", min_val=0)
         self._survey_name: str = require_nonempty_str(survey_name, name="survey_name")
         self._obstable: ObsTable | None = obstable
+        self._init_caches()
+
+    def _init_caches(self) -> None:
+        """Initialize empty lazy single-visit and compact multi-visit caches."""
         self._pointing_cache: dict[int, tuple[float, float]] = {}
         self._sigma_cache: dict[int, float] = {}
+        self._pointing_obs_idx: NDArray[np.int64] | None = None
+        self._pointing_ra0: NDArray[np.float64] | None = None
+        self._pointing_dec0: NDArray[np.float64] | None = None
+        self._sigma_obs_idx: NDArray[np.int64] | None = None
+        self._sigma_vals: NDArray[np.float64] | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         """Return picklable state excluding lazy per-visit caches."""
-        return {k: v for k, v in self.__dict__.items() if k not in ("_pointing_cache", "_sigma_cache")}
+        return {k: v for k, v in self.__dict__.items() if k not in _SAMPLER_CACHE_ATTRS}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restore sampler state and recreate empty lazy per-visit caches."""
         self.__dict__.update(state)
-        self._pointing_cache = {}
-        self._sigma_cache = {}
+        self._init_caches()
 
     @classmethod
     def from_rng(
@@ -803,23 +863,41 @@ class KeyedSampler:
         self, obs_idx_arr: NDArray[np.int64]
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Look up visit pointing ``(ra0, dec0)`` [deg] for an ``int64`` ``obs_idx`` array."""
-        ra0, dec0 = self._lookup_visit_arrays(
-            obs_idx_arr,
-            self._get_visit_pointing,
-            lambda tbl, idx: (
-                coerce_float64_array(tbl.get_value_per_row("ra", indices=idx), name="ra"),
-                coerce_float64_array(tbl.get_value_per_row("dec", indices=idx), name="dec"),
-            ),
-            2,
-        )
+
+        def _fetch_multi(
+            tbl: ObsTable, flat: NDArray[np.int64]
+        ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+            idx_new, vals_new, pos = _probe_and_update_compact_cache(
+                flat,
+                self._pointing_obs_idx,
+                (self._pointing_ra0, self._pointing_dec0),
+                lambda miss: _fetch_validated_pointings(tbl, miss),
+            )
+            self._pointing_obs_idx = idx_new
+            self._pointing_ra0, self._pointing_dec0 = vals_new[0], vals_new[1]
+            return self._pointing_ra0[pos], self._pointing_dec0[pos]
+
+        ra0, dec0 = self._lookup_visit_arrays(obs_idx_arr, self._get_visit_pointing, _fetch_multi, 2)
         return ra0, dec0
 
     def _lookup_visit_sigma(self, obs_idx_arr: NDArray[np.int64]) -> NDArray[np.float64]:
         """Look up Gaussian PSF width ``sigma`` [arcsec] for an ``int64`` ``obs_idx`` array."""
+
+        def _fetch_multi(tbl: ObsTable, flat: NDArray[np.int64]) -> tuple[NDArray[np.float64]]:
+            idx_new, vals_new, pos = _probe_and_update_compact_cache(
+                flat,
+                self._sigma_obs_idx,
+                (self._sigma_vals,),
+                lambda miss: (_compute_psf_sigma_validated(tbl, miss),),
+            )
+            self._sigma_obs_idx = idx_new
+            self._sigma_vals = vals_new[0]
+            return (self._sigma_vals[pos],)
+
         return self._lookup_visit_arrays(
             obs_idx_arr,
             lambda oi: (self._get_visit_sigma(oi),),
-            lambda tbl, idx: (_compute_psf_sigma_validated(tbl, idx),),
+            _fetch_multi,
             1,
         )[0]
 
@@ -1140,6 +1218,33 @@ def _validate_unique_draw_keys(
         raise ValueError(f"{context} table contains duplicate {label} keys within a single visit.")
 
 
+def _read_explicit_tabular_draw_keys(
+    df: pd.DataFrame,
+    *,
+    allow_derive: bool,
+    context: str,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]] | None:
+    """Read and validate explicit draw-key columns, or return ``None`` when derivation is allowed."""
+    present = [col for col in _TABULAR_DRAW_KEY_COLUMNS if col in df.columns]
+    if 0 < len(present) < len(_TABULAR_DRAW_KEY_COLUMNS):
+        missing = [col for col in _TABULAR_DRAW_KEY_COLUMNS if col not in df.columns]
+        raise ValueError(f"{context} table has partial tabular draw-key columns; missing {missing}.")
+    if not present:
+        if not allow_derive:
+            raise ValueError(
+                f"{context} table is missing required tabular draw-key columns "
+                f"{list(_TABULAR_DRAW_KEY_COLUMNS)}."
+            )
+        return None
+    cell_i, cell_j, slot = (
+        series_to_int64(df[col], name=f"{context} draw-key column {col!r}")
+        for col in _TABULAR_DRAW_KEY_COLUMNS
+    )
+    if slot.size > 0 and int(np.min(slot)) < 0:
+        raise ValueError(f"{context} '_draw_slot' values must be non-negative.")
+    return cell_i, cell_j, slot
+
+
 def _resolve_tabular_draw_keys(
     det_df: pd.DataFrame,
     *,
@@ -1152,22 +1257,9 @@ def _resolve_tabular_draw_keys(
     allow_derive: bool = True,
 ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64], bool]:
     """Validate explicit tabular draw keys or derive canonical keys from tangent ``(cx, cy)``."""
-    present = [col for col in _TABULAR_DRAW_KEY_COLUMNS if col in det_df.columns]
-    if 0 < len(present) < len(_TABULAR_DRAW_KEY_COLUMNS):
-        missing = [col for col in _TABULAR_DRAW_KEY_COLUMNS if col not in det_df.columns]
-        raise ValueError(f"{context} table has partial tabular draw-key columns; missing {missing}.")
-    if len(present) == 0 and not allow_derive:
-        raise ValueError(
-            f"{context} table is missing required tabular draw-key columns {list(_TABULAR_DRAW_KEY_COLUMNS)}."
-        )
-
-    if len(present) == len(_TABULAR_DRAW_KEY_COLUMNS):
-        cell_i, cell_j, slot = (
-            series_to_int64(det_df[col], name=f"{context} draw-key column {col!r}")
-            for col in _TABULAR_DRAW_KEY_COLUMNS
-        )
-        if slot.size > 0 and int(np.min(slot)) < 0:
-            raise ValueError(f"{context} '_draw_slot' values must be non-negative.")
+    explicit = _read_explicit_tabular_draw_keys(det_df, allow_derive=allow_derive, context=context)
+    if explicit is not None:
+        cell_i, cell_j, slot = explicit
         _validate_unique_draw_keys(
             (cell_i, cell_j, slot),
             label="(_draw_cell_i, _draw_cell_j, _draw_slot)",
@@ -1189,3 +1281,82 @@ def _resolve_tabular_draw_keys(
     cell_i, cell_j = KeyedSampler._checked_lattice_indices(cx / delta, cy / delta, offset=0.0)
     slot = assign_draw_slots(cell_i, cell_j, cx, cy)
     return cell_i, cell_j, slot, True
+
+
+def _has_duplicate_scene_obs(
+    scene_slots: NDArray[np.int64],
+    obs_idx: NDArray[np.int64],
+    obs_stride: int,
+) -> bool:
+    """Return True if any ``(scene_slot, obs_idx)`` pair appears more than once."""
+    if obs_idx.size > 0 and (int(np.min(obs_idx)) < 0 or int(np.max(obs_idx)) >= obs_stride):
+        raise ValueError(f"obs_idx values must lie in [0, {obs_stride}).")
+    if scene_slots.shape[0] <= 1:
+        return False
+    keys = scene_slots * obs_stride + obs_idx
+    if bool(np.all(keys[1:] > keys[:-1])):
+        return False
+    if bool(np.any(keys[1:] == keys[:-1])):
+        return True
+    sorted_keys = np.sort(keys)
+    return bool(np.any(sorted_keys[1:] == sorted_keys[:-1]))
+
+
+def _resolve_tabular_draw_keys_batch(
+    df: pd.DataFrame,
+    *,
+    scene_slots: NDArray[np.int64],
+    obs_idx: NDArray[np.int64],
+    obs_stride: int,
+    psf_sigma: NDArray[np.float64] | None,
+    sampler: KeyedSampler,
+    cx: NDArray[np.float64] | None = None,
+    cy: NDArray[np.float64] | None = None,
+    context: str = "Detections",
+    allow_derive: bool = True,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64], bool, bool]:
+    """Validate or derive tabular draw keys per ``(scene_id, obs_idx)`` and report duplicates."""
+    explicit = _read_explicit_tabular_draw_keys(df, allow_derive=allow_derive, context=context)
+    has_dups = _has_duplicate_scene_obs(scene_slots, obs_idx, obs_stride)
+    if explicit is not None:
+        cell_i, cell_j, slot = explicit
+        if has_dups:
+            _validate_unique_draw_keys(
+                (scene_slots, obs_idx, cell_i, cell_j, slot),
+                label="(_draw_cell_i, _draw_cell_j, _draw_slot)",
+                context=context,
+            )
+        return cell_i, cell_j, slot, False, has_dups
+
+    if psf_sigma is None:
+        raise CompatibilityError(
+            f"{context} keyless draw-key derivation requires finite positive visit.psf_sigma."
+        )
+    if cx is None or cy is None:
+        if sampler.obstable is None:
+            raise CompatibilityError(f"{context} keyless draw-key derivation requires sampler.obstable.")
+        ra, dec = _extract_sky_coords(df, context=context)
+        cx, cy = sampler.sky_to_tangent(ra, dec, obs_idx)
+
+    delta = LATTICE_SPACING_SIGMA * psf_sigma
+    cell_i, cell_j = KeyedSampler._checked_lattice_indices(cx / delta, cy / delta, offset=0.0)
+    if not has_dups:
+        return cell_i, cell_j, np.zeros(cell_i.shape[0], dtype=np.int64), True, False
+
+    keys = scene_slots * obs_stride + obs_idx
+    if bool(np.all(keys[1:] >= keys[:-1])):
+        order: NDArray[np.intp] | None = None
+        s_keys = keys
+    else:
+        order = np.argsort(keys, kind="mergesort")
+        s_keys = keys[order]
+    starts, stops = _sorted_run_spans(s_keys)
+    slot_out = np.zeros(cell_i.shape[0], dtype=np.int64)
+    for st, en in zip(starts.tolist(), stops.tolist(), strict=True):
+        if en - st > 1:
+            if order is None:
+                slot_out[st:en] = assign_draw_slots(cell_i[st:en], cell_j[st:en], cx[st:en], cy[st:en])
+            else:
+                g = order[st:en]
+                slot_out[g] = assign_draw_slots(cell_i[g], cell_j[g], cx[g], cy[g])
+    return cell_i, cell_j, slot_out, True, True

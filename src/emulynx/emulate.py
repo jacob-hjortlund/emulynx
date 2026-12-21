@@ -51,7 +51,7 @@ from .components import (
     ComponentTable,
     SimulationRounds,
     _normalize_path_sequence,
-    _slice_observations_by_truth_ids,
+    _SceneTableSlicer,
     _validate_group_cols_spec,
     build_component_table,
     simulation_rounds_to_class_rounds,
@@ -330,43 +330,6 @@ def _normalize_survey_list(survey_info: SurveyInfo | Sequence[SurveyInfo]) -> li
             raise ValueError(f"Duplicate survey_name '{key}' in survey_info.")
         seen_names.add(key)
     return survey_list
-
-
-class _SceneTableSlicer:
-    """Pre-indexed O(scene size) slicer over a survey ``ComponentTable``."""
-
-    def __init__(self, comp_table: ComponentTable) -> None:
-        self._comp_table = comp_table
-        self._comp_tids = comp_table.components["truth_id"].to_numpy(dtype=np.int64)
-        self._obs_tids = comp_table.observations["truth_id"].to_numpy(dtype=np.int64)
-        self._comp_classes = comp_table.components["class_label"].astype(str).to_numpy()
-        self._param_pos_by_cls: dict[str, dict[int, int]] = {
-            cls_label: {int(tid): i for i, tid in enumerate(df.index.tolist())}
-            for cls_label, df in comp_table.params.items()
-        }
-
-    def slice_scene(self, scene_truth_ids: Sequence[int]) -> ComponentTable:
-        """Return a ``ComponentTable`` for ascending ``scene_truth_ids`` in O(scene rows)."""
-        tids_arr = np.asarray(scene_truth_ids, dtype=np.int64)
-        comp_pos = np.searchsorted(self._comp_tids, tids_arr)
-        scene_comps = self._comp_table.components.iloc[comp_pos].reset_index(drop=True)
-        scene_obs = _slice_observations_by_truth_ids(self._comp_table.observations, self._obs_tids, tids_arr)
-
-        scene_params: dict[str, pd.DataFrame] = {}
-        if self._param_pos_by_cls:
-            by_cls: dict[str, list[int]] = {}
-            for cls_str, tid in zip(self._comp_classes[comp_pos].tolist(), tids_arr.tolist(), strict=True):
-                if cls_str in self._param_pos_by_cls:
-                    by_cls.setdefault(cls_str, []).append(self._param_pos_by_cls[cls_str][tid])
-            for cls_str, rows in by_cls.items():
-                scene_params[cls_str] = self._comp_table.params[cls_str].iloc[rows]
-
-        return ComponentTable(
-            survey_idx=self._comp_table.survey_idx,
-            components=scene_comps,
-            observations=scene_obs,
-            params=scene_params,
-        )
 
 
 def _compute_canonical_scene_order(
