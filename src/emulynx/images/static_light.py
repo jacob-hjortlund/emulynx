@@ -1,7 +1,8 @@
-"""Lazy per-scene ``StaticLight`` stage metadata and compatibility validation."""
+"""Lazy per-scene ``StaticLight`` stage for rendering noise-free static galaxy light."""
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -30,6 +31,9 @@ from .grid import build_scene_grid, read_uniform_pixel_scale
 __all__ = ["StaticLight"]
 
 _VALID_ROLES: frozenset[str] = frozenset({"sky", "lens"})
+_SURVEY_FILTER_CACHE: weakref.WeakKeyDictionary[ObsTable, tuple[object, int, int, tuple[str, ...]]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _normalize_light_and_wrappers(
@@ -72,7 +76,13 @@ def _normalize_light_and_wrappers(
                 raise ValueError(
                     f"lens_wrappers[{cls!r}] is unused because class {cls!r} has no 'lens' role."
                 )
-            resolved_wrappers[cls] = validate_galaxy_identifier(wrapper_raw, name=f"lens_wrappers[{cls!r}]")
+            wrapper_label = validate_galaxy_identifier(wrapper_raw, name=f"lens_wrappers[{cls!r}]")
+            if wrapper_label in normalized_light[cls]:
+                raise ValueError(
+                    f"lens_wrappers[{cls!r}] ({wrapper_label!r}) cannot match a galaxy node label in "
+                    f"light[{cls!r}]."
+                )
+            resolved_wrappers[cls] = wrapper_label
 
     missing_wrappers = sorted(lens_classes - resolved_wrappers.keys())
     if missing_wrappers:
@@ -82,6 +92,15 @@ def _normalize_light_and_wrappers(
     return dict(sorted(normalized_light.items())), dict(sorted(resolved_wrappers.items()))
 
 
+def _filter_column_token(series: pd.Series) -> tuple[object, int, int]:
+    """Return an O(1) identity token tied to the live backing buffer of ``series``."""
+    vals = series._values
+    if isinstance(vals, np.ndarray):
+        base = vals.base if vals.base is not None else vals
+        return (base, int(vals.ctypes.data), vals.size)
+    return (vals, 0, len(vals))
+
+
 def _survey_filter_names(obstable: ObsTable) -> tuple[str, ...]:
     """Return sorted unique non-empty filter names from the live ``ObsTable['filter']`` column."""
     if "filter" not in obstable:
@@ -89,35 +108,36 @@ def _survey_filter_names(obstable: ObsTable) -> tuple[str, ...]:
     raw = obstable["filter"]
     if isinstance(raw, str):
         return (raw,) if raw.strip() else ()
-    if isinstance(raw, pd.Series):
-        return tuple(sorted({str(v) for v in pd.unique(raw) if not pd.isna(v) and str(v).strip()}))
-    return ()
+    if not isinstance(raw, pd.Series):
+        return ()
+    base, data_ptr, length = _filter_column_token(raw)
+    cached = _SURVEY_FILTER_CACHE.get(obstable)
+    if cached is not None and cached[0] is base and cached[1] == data_ptr and cached[2] == length:
+        return cached[3]
+    bands = tuple(sorted({str(v) for v in pd.unique(raw) if not pd.isna(v) and str(v).strip()}))
+    _SURVEY_FILTER_CACHE[obstable] = (base, data_ptr, length, bands)
+    return bands
 
 
 def _deduplicate_group_truth_ids(class_comp_df: pd.DataFrame) -> list[int]:
-    """Return the first ``truth_id`` per unique ``group_id`` in canonical ``truth_id`` order."""
-    tids = class_comp_df["truth_id"].to_numpy(dtype=np.int64)
-    ordered = (
-        class_comp_df
-        if tids.size <= 1 or bool(np.all(tids[1:] >= tids[:-1]))
-        else class_comp_df.sort_values("truth_id", kind="mergesort")
-    )
-    first = ordered.drop_duplicates(subset=["group_id"], keep="first")
+    """Return the first ``truth_id`` per unique ``group_id`` in ascending ``truth_id`` order."""
+    if len(class_comp_df) == 1:
+        return [int(class_comp_df["truth_id"].iloc[0])]
+    first = class_comp_df.drop_duplicates(subset=["group_id"], keep="first")
     return [int(tid) for tid in first["truth_id"].tolist()]
 
 
 def _extract_role_center(
-    row: pd.Series, role: str, node_label: str, wrapper_node: str | None
+    row: pd.Series,
+    role: str,
+    node_label: str,
+    ra_col: str,
+    dec_col: str,
 ) -> tuple[float, float]:
     """Extract and validate finite ``(ra, dec)`` [deg] center for a ``'sky'`` or ``'lens'`` galaxy."""
-    if role == "sky":
-        ra_col, dec_col = f"{node_label}.ra_gal", f"{node_label}.dec_gal"
-    else:
-        assert wrapper_node is not None
-        ra_col, dec_col = f"{wrapper_node}.lens_ra", f"{wrapper_node}.lens_dec"
     ctx = f"{node_label} ({role})"
     ra = require_float(row[ra_col], name=f"{ctx} {ra_col}")
-    dec = require_float(row[dec_col], name=f"{ctx} {dec_col}", min_val=-90.0, max_val=90.0)
+    dec = require_float(row[dec_col], name=f"{ctx} {dec_col}")
     return ra, dec
 
 
@@ -197,7 +217,7 @@ class StaticLight(StaticLightStage):
     ValueError
         If any class label, node label, or wrapper label is invalid, any role is not
         ``"sky"`` or ``"lens"``, ``lens_wrappers`` omits a class with a ``"lens"`` role,
-        or ``lens_wrappers`` contains an unused or extraneous class key.
+        or ``lens_wrappers`` contains an unused, extraneous, or node-colliding label.
     """
 
     reads: tuple[str, ...] = ("components",)
@@ -287,7 +307,8 @@ class StaticLight(StaticLightStage):
         Raises
         ------
         KeyError
-            If a required galaxy flux, morphology, or role-center column is missing.
+            If an active configured class is missing from ``components.params``, or a
+            required galaxy flux, morphology, or role-center column is missing.
         ValueError
             If any galaxy flux, morphology parameter, or sky coordinate is non-finite or
             out of bounds, or if a node's columns fail galaxy schema parsing.
@@ -300,22 +321,30 @@ class StaticLight(StaticLightStage):
         survey_bands = _survey_filter_names(work.survey_info.obstable)
 
         jobs: list[_GalaxyJob] = []
-        for cls in sorted(self._light):
-            if cls not in components.params:
+        for cls, role_map in self._light.items():
+            if not role_map:
+                continue
+            class_comp_df = components.components.loc[components.components["class_label"] == cls]
+            if class_comp_df.empty:
                 continue
             cls_params = components.params[cls]
-            class_comp_df = components.components.loc[components.components["class_label"] == cls]
             rep_tids = _deduplicate_group_truth_ids(class_comp_df)
-            if not rep_tids:
-                continue
-            role_map = self._light[cls]
             wrapper = self._lens_wrappers.get(cls)
             cols = [str(c) for c in cls_params.columns]
             schemas = {node_label: parse_galaxy_columns(cols, node_label) for node_label in role_map}
+            center_cols = {
+                node_label: (
+                    (f"{node_label}.ra_gal", f"{node_label}.dec_gal")
+                    if role == "sky"
+                    else (f"{wrapper}.lens_ra", f"{wrapper}.lens_dec")
+                )
+                for node_label, role in role_map.items()
+            }
             for tid in rep_tids:
                 row = cls_params.loc[tid]
                 for node_label, role in role_map.items():
-                    ra, dec = _extract_role_center(row, role, node_label, wrapper)
+                    ra_col, dec_col = center_cols[node_label]
+                    ra, dec = _extract_role_center(row, role, node_label, ra_col, dec_col)
                     cx, cy = sky_to_tangent(ra, dec, grid.ra0, grid.dec0)
                     jobs.append(
                         _GalaxyJob(

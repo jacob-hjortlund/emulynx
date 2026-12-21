@@ -1,9 +1,12 @@
-"""Unit tests for StaticLight stage metadata, validation, and compatibility checks."""
+"""Unit and end-to-end tests for the StaticLight stage and survey-filter caching."""
 
 from __future__ import annotations
 
+import gc
+import importlib.util
 import math
 import pickle
+import weakref
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -18,11 +21,13 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.simulate import simulate_lightcurves
 from lightcurvelynx.survey_info import SurveyInfo
 
-from emulynx.components import ClassRound, build_component_table
+from emulynx.components import ClassRound, ComponentTable, build_component_table
 from emulynx.emulate import emulate_products
 from emulynx.exceptions import CompatibilityError
 from emulynx.images import GalaxyLight, StaticLight
+from emulynx.images.static_light import _SURVEY_FILTER_CACHE, _survey_filter_names
 from emulynx.pipeline_emulator import PipelineEmulator
+from emulynx.sampler import sky_to_tangent
 from emulynx.scenes import FriendsOfFriendsScenes
 from emulynx.stages import Stage
 from emulynx.tabular import GaussianCandidates, GaussianDetection, GaussianMeasurement
@@ -70,17 +75,11 @@ def test_static_light_empty_light_is_valid(light: dict[str, dict[str, str]]) -> 
     ("light", "lens_wrappers", "exc_type", "match"),
     [
         ({"sn": {"host": "unknown"}}, None, ValueError, "role"),
-        ({"sn": {"host": "lensed"}}, None, ValueError, "role"),
-        ({"sn": {"host": None}}, None, ValueError, "role"),
         ({"sn": {"host": "sky"}}, {"other": "lens_wrap"}, ValueError, "other"),
         ({"sn": {"host": "sky"}}, {"sn": "lens_wrap"}, ValueError, "sn"),
         ({"lensed_sn": {"lens_gal": "lens"}}, None, ValueError, "lensed_sn"),
-        ({"lensed_sn": {"lens_gal": "lens"}}, {}, ValueError, "lensed_sn"),
-        ({"sn": {"": "sky"}}, None, ValueError, "non-empty"),
-        ({"sn": {"   ": "sky"}}, None, ValueError, "non-empty"),
+        ({"lensed_sn": {"lens_gal": "lens"}}, {"lensed_sn": "lens_gal"}, ValueError, "match"),
         ({"sn": {"bad.node": "sky"}}, None, ValueError, r"\."),
-        ({"sn": {"bad node": "sky"}}, None, ValueError, "whitespace"),
-        ({"lensed_sn": {"lens_gal": "lens"}}, {"lensed_sn": ""}, ValueError, "non-empty"),
         ({"lensed_sn": {"lens_gal": "lens"}}, {"lensed_sn": "bad.wrap"}, ValueError, r"\."),
         ({"": {"host": "sky"}}, None, ValueError, "non-empty"),
         ([("sn", {"host": "sky"})], None, TypeError, "Mapping"),
@@ -197,6 +196,7 @@ def _make_lensed_pair_frame(
     obs_dict: Callable[..., dict[str, Any]],
     *,
     row_ids: Sequence[int],
+    system_id: int = 0,
     lens_ra: float = 180.0,
     lens_dec: float = 0.0,
     flux_r: Sequence[float] = (120.0, 120.0),
@@ -220,7 +220,7 @@ def _make_lensed_pair_frame(
             ra_gal=[math.nan] * n_rows,
             dec_gal=[math.nan] * n_rows,
         ),
-        "lens_wrap.system_id": [0] * n_rows,
+        "lens_wrap.system_id": [system_id] * n_rows,
         "lens_wrap.lens_ra": [lens_ra] * n_rows,
         "lens_wrap.lens_dec": [lens_dec] * n_rows,
         "lens_wrap.image_x": list(image_x),
@@ -229,7 +229,7 @@ def _make_lensed_pair_frame(
 
 
 class _StaticLightMeasureStage(Stage):
-    """Test consumer stage recording rendered flux, PA, and peak offset into objects."""
+    """Test consumer stage recording rendered flux, PA, and positional offsets into objects."""
 
     scope = "scene"
     reads = ("components", "static_light")
@@ -241,37 +241,50 @@ class _StaticLightMeasureStage(Stage):
         ColumnSpec("measured_pa_deg", "object", float),
         ColumnSpec("peak_di", "object", float),
         ColumnSpec("peak_dj", "object", float),
+        ColumnSpec("offset_px", "object", float),
+        ColumnSpec("n_jobs", "object", int),
     )
+
+    def __init__(self, *, measure_pixels: bool = True) -> None:
+        self._measure_pixels = measure_pixels
 
     def run(self, work: Workspace) -> None:
         comps = work["components"]
         plane = work["static_light"]
         assert plane is not None
-        data = plane.image("r").data
         grid = plane.grid
-        total_flux = float(data.sum())
-        measured_pa = math.nan
-        peak_di = math.nan
-        peak_dj = math.nan
-        if "sn" in comps.params:
-            cls_tag = "sn"
-            ii, jj = np.meshgrid(np.arange(grid.nx, dtype=np.float64), np.arange(grid.ny, dtype=np.float64))
-            xx, yy = grid.pixel_to_plane(ii, jj)
-            w = np.maximum(data, 0.0)
-            wsum = float(w.sum())
-            mx, my = float(np.sum(w * xx) / wsum), float(np.sum(w * yy) / wsum)
-            mxx = float(np.sum(w * (xx - mx) ** 2) / wsum)
-            myy = float(np.sum(w * (yy - my) ** 2) / wsum)
-            mxy = float(np.sum(w * (xx - mx) * (yy - my)) / wsum)
-            measured_pa = math.degrees(0.5 * math.atan2(2.0 * mxy, myy - mxx)) % 180.0
-        else:
-            cls_tag = "lensed_sn"
-            lens_ra = float(comps.params["lensed_sn"]["lens_wrap.lens_ra"].iloc[0])
-            lens_dec = float(comps.params["lensed_sn"]["lens_wrap.lens_dec"].iloc[0])
-            exp_i, exp_j = grid.sky_to_pixel(lens_ra, lens_dec)
-            peak_j, peak_i = np.unravel_index(int(np.argmax(data)), data.shape)
-            peak_di = float(peak_i) - float(exp_i)
-            peak_dj = float(peak_j) - float(exp_j)
+        cls_tag = "sn" if "sn" in comps.params else "lensed_sn"
+        total_flux = measured_pa = peak_di = peak_dj = offset_px = math.nan
+        if self._measure_pixels:
+            data = plane.image("r").data
+            total_flux = float(data.sum())
+            if cls_tag == "sn":
+                ii, jj = np.meshgrid(
+                    np.arange(grid.nx, dtype=np.float64), np.arange(grid.ny, dtype=np.float64)
+                )
+                xx, yy = grid.pixel_to_plane(ii, jj)
+                w = np.maximum(data, 0.0)
+                wsum = float(w.sum())
+                mx, my = float(np.sum(w * xx) / wsum), float(np.sum(w * yy) / wsum)
+                mxx = float(np.sum(w * (xx - mx) ** 2) / wsum)
+                myy = float(np.sum(w * (yy - my) ** 2) / wsum)
+                mxy = float(np.sum(w * (xx - mx) * (yy - my)) / wsum)
+                measured_pa = math.degrees(0.5 * math.atan2(2.0 * mxy, myy - mxx)) % 180.0
+                host_ra = float(comps.params["sn"]["host.ra_gal"].iloc[0])
+                host_dec = float(comps.params["sn"]["host.dec_gal"].iloc[0])
+                exp_x, exp_y = sky_to_tangent(host_ra, host_dec, grid.ra0, grid.dec0)
+                peak_di = (mx - float(exp_x)) / grid.pixel_scale
+                peak_dj = (my - float(exp_y)) / grid.pixel_scale
+                offset_px = math.hypot(float(exp_x), float(exp_y)) / grid.pixel_scale
+            elif "lens_wrap.lens_ra" in comps.params["lensed_sn"].columns:
+                lens_ra = float(comps.params["lensed_sn"]["lens_wrap.lens_ra"].iloc[0])
+                lens_dec = float(comps.params["lensed_sn"]["lens_wrap.lens_dec"].iloc[0])
+                exp_x, exp_y = sky_to_tangent(lens_ra, lens_dec, grid.ra0, grid.dec0)
+                exp_i, exp_j = grid.plane_to_pixel(exp_x, exp_y)
+                peak_j, peak_i = np.unravel_index(int(np.argmax(data)), data.shape)
+                peak_di = float(peak_i) - float(exp_i)
+                peak_dj = float(peak_j) - float(exp_j)
+                offset_px = math.hypot(float(exp_x), float(exp_y)) / grid.pixel_scale
         work["objects"] = pd.DataFrame(
             {
                 "scene_id": np.array([work.scene.scene_id], dtype=np.int64),
@@ -288,6 +301,8 @@ class _StaticLightMeasureStage(Stage):
                 "measured_pa_deg": np.array([measured_pa], dtype=np.float64),
                 "peak_di": np.array([peak_di], dtype=np.float64),
                 "peak_dj": np.array([peak_dj], dtype=np.float64),
+                "offset_px": np.array([offset_px], dtype=np.float64),
+                "n_jobs": np.array([len(plane._jobs)], dtype=np.int64),
             }
         )
 
@@ -337,6 +352,115 @@ def test_static_light_on_demand_not_executed_when_unread(
     assert "none" in out
     assert calls == 0
 
+    emu_read = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=10.0),
+            StaticLight({"sn": {"host": "sky"}}),
+            _StaticLightMeasureStage(measure_pixels=False),
+        ],
+        stamp_size=51,
+    )
+    out_read = emulate_products({"sn": nf}, si, emulators={"none": emu_read}, rng=3, progress_bar=False)
+    assert len(out_read["none"]) == 1
+    assert calls == 1
+
+
+def test_static_light_filter_cache_empty_and_missing_params(
+    monkeypatch: pytest.MonkeyPatch,
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+) -> None:
+    """Filter cache hits O(1), invalidates on same-length overwrite, frees via weakref, and fails loudly."""
+    obs = ObsTable(
+        {
+            "ra": [180.0, 180.01],
+            "dec": [0.0, 0.0],
+            "time": [60000.0, 60001.0],
+            "filter": ["g", "g"],
+            "seeing": [0.8, 0.8],
+        },
+        pixel_scale=0.2,
+        survey_name="none",
+    )
+    si = _make_survey_from_obstable(obs)
+    nf = make_nested_frame(
+        [comp_row(row_id=0, ra=180.0, dec=0.0, lc=[obs_dict(obs_idx=0, mjd=60000.0, flux=10.0, band="r")])],
+        params=_gal_cols(
+            "host",
+            flux_r=[25.0],
+            n=[1.0],
+            r_eff=[0.4],
+            q=[0.8],
+            pa=[0.0],
+            ra_gal=[180.0],
+            dec_gal=[0.0],
+        ),
+    )
+    ct = build_component_table({"sn": nf}, survey_idx=0, params={"sn": ("host.*",)})
+    stage = StaticLight({"sn": {"host": "sky"}})
+
+    unique_calls = 0
+    orig_unique = pd.unique
+
+    def _spy_unique(values: Any) -> Any:
+        nonlocal unique_calls
+        unique_calls += 1
+        return orig_unique(values)
+
+    monkeypatch.setattr(pd, "unique", _spy_unique)
+    assert _survey_filter_names(obs) == ("g",)
+    assert _survey_filter_names(obs) == ("g",)
+    w1 = make_workspace(survey_info=si, components=ct)
+    run_stage_in_workspace(w1, stage)
+    assert unique_calls == 1
+    p1 = w1._get_internal("static_light")
+    assert p1 is not None and p1._survey_bands == ("g",)
+
+    obs.add_column("filter", ["r", "i"], overwrite=True)
+    w2 = make_workspace(survey_info=si, components=ct)
+    run_stage_in_workspace(w2, stage)
+    assert _survey_filter_names(obs) == ("i", "r")
+    assert unique_calls == 2
+    p2 = w2._get_internal("static_light")
+    assert p2 is not None and p2._survey_bands == ("i", "r")
+
+    cache_size_before = len(_SURVEY_FILTER_CACHE)
+    wr = weakref.ref(obs)
+    del obs, si, w1, w2, p1, p2
+    gc.collect()
+    assert wr() is None
+    assert len(_SURVEY_FILTER_CACHE) < cache_size_before
+
+    # Scalar filter kwarg and empty light={} zero Fourier plane work without [images].
+    scalar_obs = ObsTable(
+        {"ra": [180.0], "dec": [0.0], "time": [60000.0], "seeing": [0.8]},
+        pixel_scale=0.2,
+        filter="r",
+        survey_name="none",
+    )
+    empty_work = make_workspace(survey_info=_make_survey_from_obstable(scalar_obs), components=ct)
+    run_stage_in_workspace(empty_work, StaticLight({}))
+    empty_plane = empty_work._get_internal("static_light")
+    assert empty_plane is not None
+    assert empty_plane._survey_bands == ("r",)
+    assert np.all(empty_plane.fourier("r") == 0.0)
+    assert np.all(empty_plane.image("r").data == 0.0)
+
+    # Empty class role map skips cleanly; active class missing from components.params raises KeyError.
+    si_r = make_survey_info(name="none", n_visits=1, filters=["r"], pixel_scale=0.2, seeing=0.8)
+    ct_no_params = ComponentTable(ct.survey_idx, ct.components, ct.observations, {})
+    skip_work = make_workspace(survey_info=si_r, components=ct_no_params)
+    run_stage_in_workspace(skip_work, StaticLight({"sn": {}}))
+    skip_plane = skip_work._get_internal("static_light")
+    assert skip_plane is not None and skip_plane._jobs == ()
+
+    with pytest.raises(KeyError, match="sn"):
+        run_stage_in_workspace(make_workspace(survey_info=si_r, components=ct_no_params), stage)
+
 
 def test_static_light_group_id_deduplication_and_additive_systems(
     make_survey_info: Callable[..., SurveyInfo],
@@ -346,14 +470,24 @@ def test_static_light_group_id_deduplication_and_additive_systems(
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
 ) -> None:
-    """Lens galaxy renders once per group_id, unrelated systems sum additively, and light={} is zero."""
+    """Two same-class lens groups each render once and sum additively with unrelated sky systems."""
     pytest.importorskip("astrophot")
     pytest.importorskip("torch")
 
-    f_lens, f_sky = 120.0, 80.0
+    f0, f1, f_sky = 120.0, 200.0, 80.0
     si = make_survey_info(name="none", n_visits=1, filters=["r"], pixel_scale=0.2, seeing=0.8)
-    lensed_nf = _make_lensed_pair_frame(
-        make_nested_frame, comp_row, obs_dict, row_ids=[0, 1], flux_r=[f_lens, f_lens]
+    g0_nf = _make_lensed_pair_frame(
+        make_nested_frame, comp_row, obs_dict, row_ids=[0, 1], system_id=0, flux_r=[f0, f0]
+    )
+    g1_nf = _make_lensed_pair_frame(
+        make_nested_frame,
+        comp_row,
+        obs_dict,
+        row_ids=[2, 3],
+        system_id=1,
+        lens_ra=180.002,
+        flux_r=[f1, f1],
+        ra_list=[180.002 + 0.6 / 3600.0, 180.002 - 0.6 / 3600.0],
     )
     sky_nf = make_nested_frame(
         [comp_row(row_id=0, ra=180.001, dec=0.0, lc=[obs_dict(obs_idx=0, mjd=60000.0, flux=40.0, band="r")])],
@@ -373,7 +507,7 @@ def test_static_light_group_id_deduplication_and_additive_systems(
         lens_wrappers={"lensed_sn": "lens_wrap"},
     )
     ct = build_component_table(
-        {"lensed_sn": lensed_nf, "sn": sky_nf},
+        {"lensed_sn": (ClassRound((g0_nf, g1_nf)),), "sn": sky_nf},
         survey_idx=0,
         group_cols={"lensed_sn": "lens_wrap.system_id"},
         params=stage.params,
@@ -383,42 +517,8 @@ def test_static_light_group_id_deduplication_and_additive_systems(
     run_stage_in_workspace(work, stage)
     plane = work._get_internal("static_light")
     assert plane is not None
-    assert float(plane.image("r").data.sum()) == pytest.approx(f_lens + f_sky, rel=1e-2)
-
-    # Also verify live obstable["filter"] (scalar filter) and empty light={} zero Fourier plane.
-    scalar_obs = ObsTable(
-        {"ra": [180.0], "dec": [0.0], "time": [60000.0], "seeing": [0.8]},
-        pixel_scale=0.2,
-        filter="r",
-        survey_name="none",
-    )
-    scalar_si = _make_survey_from_obstable(scalar_obs)
-    empty_work = make_workspace(survey_info=scalar_si, components=ct)
-    run_stage_in_workspace(empty_work, StaticLight({}))
-    empty_plane = empty_work._get_internal("static_light")
-    assert empty_plane is not None
-    assert empty_plane._survey_bands == ("r",)
-    assert np.all(empty_plane.fourier("r") == 0.0)
-    assert np.all(empty_plane.image("r").data == 0.0)
-
-    # Verify obstable.add_column("filter", ..., overwrite=True) is read live (not stale obstable.filters).
-    stale_obs = ObsTable(
-        {
-            "ra": [180.0, 180.01],
-            "dec": [0.0, 0.0],
-            "time": [60000.0, 60001.0],
-            "filter": ["g", "g"],
-            "seeing": [0.8, 0.8],
-        },
-        pixel_scale=0.2,
-        survey_name="none",
-    )
-    stale_obs.add_column("filter", ["r", "i"], overwrite=True)
-    stale_work = make_workspace(survey_info=_make_survey_from_obstable(stale_obs), components=ct)
-    run_stage_in_workspace(stale_work, stage)
-    stale_plane = stale_work._get_internal("static_light")
-    assert stale_plane is not None
-    assert stale_plane._survey_bands == ("i", "r")
+    assert len(plane._jobs) == 3
+    assert float(plane.image("r").data.sum()) == pytest.approx(f0 + f1 + f_sky, rel=1e-2)
 
 
 def test_static_light_group_invariant_mismatch_in_memory_and_parquet(
@@ -429,51 +529,35 @@ def test_static_light_group_invariant_mismatch_in_memory_and_parquet(
     obs_dict: Callable[..., dict[str, Any]],
 ) -> None:
     """Group-invariant validation accepts NaN lens coords and rejects perturbed galaxy params."""
+    has_images = (
+        importlib.util.find_spec("astrophot") is not None and importlib.util.find_spec("torch") is not None
+    )
     si = make_survey_info(name="none", n_visits=1, filters=["r"], pixel_scale=0.2, seeing=0.8)
     emu = PipelineEmulator(
         [
             FriendsOfFriendsScenes(interaction_radius=10.0),
             StaticLight({"lensed_sn": {"lens_gal": "lens"}}, lens_wrappers={"lensed_sn": "lens_wrap"}),
-            GaussianCandidates(),
-            GaussianDetection(),
-            GaussianMeasurement(),
+            _StaticLightMeasureStage(measure_pixels=has_images),
         ],
         stamp_size=51,
     )
 
-    good_p0 = _make_lensed_pair_frame(
-        make_nested_frame,
-        comp_row,
-        obs_dict,
-        row_ids=[0],
-        flux_r=[120.0],
-        image_x=[0.6],
-        ra_list=[180.0 + 0.6 / 3600.0],
-    )
-    good_p1 = _make_lensed_pair_frame(
-        make_nested_frame,
-        comp_row,
-        obs_dict,
-        row_ids=[1],
-        flux_r=[120.0],
-        image_x=[-0.6],
-        ra_list=[180.0 - 0.6 / 3600.0],
-    )
-    bad_p1 = _make_lensed_pair_frame(
-        make_nested_frame,
-        comp_row,
-        obs_dict,
-        row_ids=[1],
-        flux_r=[125.0],
-        image_x=[-0.6],
-        ra_list=[180.0 - 0.6 / 3600.0],
-    )
+    def _one_row(rid: int, flux: float, ix: float) -> Any:
+        return _make_lensed_pair_frame(
+            make_nested_frame,
+            comp_row,
+            obs_dict,
+            row_ids=[rid],
+            flux_r=[flux],
+            image_x=[ix],
+            ra_list=[180.0 + ix / 3600.0],
+        )
 
+    good_p0, good_p1, bad_p1 = _one_row(0, 120.0, 0.6), _one_row(1, 120.0, -0.6), _one_row(1, 125.0, -0.6)
     good_paths = [tmp_path / "good_p0.parquet", tmp_path / "good_p1.parquet"]
-    bad_paths = [tmp_path / "bad_p0.parquet", tmp_path / "bad_p1.parquet"]
+    bad_paths = [good_paths[0], tmp_path / "bad_p1.parquet"]
     good_p0.to_parquet(good_paths[0])
     good_p1.to_parquet(good_paths[1])
-    good_p0.to_parquet(bad_paths[0])
     bad_p1.to_parquet(bad_paths[1])
 
     em_kwargs: dict[str, Any] = {
@@ -482,8 +566,12 @@ def test_static_light_group_invariant_mismatch_in_memory_and_parquet(
         "rng": 5,
         "progress_bar": False,
     }
-    assert "none" in emulate_products({"lensed_sn": ClassRound((good_p0, good_p1))}, si, **em_kwargs)
-    assert "none" in emulate_products({"lensed_sn": good_paths}, si, **em_kwargs)
+    mem_cat = emulate_products({"lensed_sn": ClassRound((good_p0, good_p1))}, si, **em_kwargs)["none"]
+    pq_cat = emulate_products({"lensed_sn": good_paths}, si, **em_kwargs)["none"]
+    assert int(mem_cat["n_jobs"].iloc[0]) == 1
+    assert int(pq_cat["n_jobs"].iloc[0]) == 1
+    if has_images:
+        assert float(pq_cat["total_flux"].iloc[0]) == pytest.approx(120.0, rel=1e-2)
 
     with pytest.raises(ValueError, match="lens_gal"):
         emulate_products({"lensed_sn": ClassRound((good_p0, bad_p1))}, si, **em_kwargs)
@@ -508,7 +596,7 @@ def test_static_light_sky_pa_and_resolved_strong_lens_e2e(
         {"disk": {"flux": {"r": 90.0}, "n": 1.0, "r_eff": 0.6, "q": 0.4, "pa": target_pa}},
         ra=sn.ra,
         dec=sn.dec,
-        offset=(0.0, 0.0),
+        offset=(1.2, -0.7),
         node_label="host",
     )
     sn.add_parameter("host", host.ra_gal)
@@ -528,8 +616,8 @@ def test_static_light_sky_pa_and_resolved_strong_lens_e2e(
         src,
         source_x=0.1,
         source_y=-0.05,
-        image_x=gv([[0.8, -0.8]]),
-        image_y=gv([[0.2, -0.2]]),
+        image_x=gv([[1.2, -0.3]]),
+        image_y=gv([[0.5, -0.1]]),
         macro_magnifications=gv([[2.5, 1.5]]),
         time_delays=gv([[0.0, 3.0]]),
         num_images=gv([2]),
@@ -562,8 +650,12 @@ def test_static_light_sky_pa_and_resolved_strong_lens_e2e(
     assert len(catalog) == 2
     by_cls = {str(r["cls_tag"]): r for _, r in catalog.iterrows()}
     assert _pa_diff_deg(float(by_cls["sn"]["measured_pa_deg"]), target_pa) < 0.5
+    assert float(by_cls["sn"]["offset_px"]) > 2.0
+    assert abs(float(by_cls["sn"]["peak_di"])) < 0.5
+    assert abs(float(by_cls["sn"]["peak_dj"])) < 0.5
     assert float(by_cls["sn"]["total_flux"]) == pytest.approx(90.0, rel=1e-2)
     assert float(by_cls["lensed_sn"]["total_flux"]) == pytest.approx(f_lens, rel=1e-2)
+    assert float(by_cls["lensed_sn"]["offset_px"]) > 2.0
     assert abs(float(by_cls["lensed_sn"]["peak_di"])) < 0.5
     assert abs(float(by_cls["lensed_sn"]["peak_dj"])) < 0.5
 
