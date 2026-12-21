@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -12,7 +12,7 @@ import pyarrow as pa
 from nested_pandas import NestedDtype, NestedFrame, NestedSeries
 from numpy.typing import NDArray
 
-from ..._validation import normalize_str_tuple
+from ..._validation import _sorted_run_spans, normalize_str_tuple
 from ...schema import _make_nested_series
 from ...workspace import ColumnSpec
 
@@ -227,6 +227,182 @@ def _compute_band_summary(
         flux_max_slope,
         flux_err_mean,
     )
+
+
+_BUCKET_MAX_ELEMS: int = 32_768
+_SUMMARY_BUCKET_MAX_ELEMS: int = 16_384
+
+
+class _LengthBucket(NamedTuple):
+    """Power-of-2 length-bucketed 2D scatter/gather indexing for row-isolated cumulative kernels."""
+
+    g_idx: NDArray[np.int64]
+    width: int
+    rows: NDArray[np.intp]
+    cols: NDArray[np.int64]
+    flat_idx: NDArray[np.int64]
+    last_cols: NDArray[np.int64]
+    valid_mask: NDArray[np.bool_]
+
+
+def _iter_length_buckets(
+    multi_idx: NDArray[np.int64],
+    starts: NDArray[np.int64],
+    counts: NDArray[np.int64],
+    *,
+    max_elems: int = _BUCKET_MAX_ELEMS,
+) -> Iterator[_LengthBucket]:
+    """Yield power-of-2 2D length buckets for ``multi_idx`` capped at ``max_elems`` padded entries."""
+    if multi_idx.size == 0:
+        return
+    multi_counts = counts[multi_idx]
+    bkt_keys = np.frexp((multi_counts - 1).astype(np.float64))[1].astype(np.int64, copy=False)
+    ord_b = np.argsort(bkt_keys, kind="mergesort")
+    s_keys = bkt_keys[ord_b]
+    b_starts, b_stops = _sorted_run_spans(s_keys)
+
+    for bs, be in zip(b_starts.tolist(), b_stops.tolist(), strict=True):
+        width = 1 << int(s_keys[bs])
+        rows_per_chunk = max(1, max_elems // width)
+        for sub_start in range(bs, be, rows_per_chunk):
+            sub_stop = min(sub_start + rows_per_chunk, be)
+            g_idx = multi_idx[ord_b[sub_start:sub_stop]]
+            g_starts = starts[g_idx]
+            g_counts = counts[g_idx]
+            n_rows = g_idx.shape[0]
+            total = int(g_counts.sum())
+            rows = np.repeat(np.arange(n_rows, dtype=np.intp), g_counts)
+            grp_offsets = np.empty(n_rows, dtype=np.int64)
+            grp_offsets[0] = 0
+            if n_rows > 1:
+                np.cumsum(g_counts[:-1], out=grp_offsets[1:])
+            cols = np.arange(total, dtype=np.int64) - np.repeat(grp_offsets, g_counts)
+            flat_idx = np.repeat(g_starts, g_counts) + cols
+            last_cols = (g_counts - 1).astype(np.int64, copy=False)
+            valid_mask = np.arange(width, dtype=np.int64)[None, :] < g_counts[:, None]
+            yield _LengthBucket(g_idx, width, rows, cols, flat_idx, last_cols, valid_mask)
+
+
+def _compute_bucket_band_metrics(
+    bkt: _LengthBucket,
+    flux_s: NDArray[np.float64],
+    err_s: NDArray[np.float64],
+    mjd_s: NDArray[np.float64],
+) -> tuple[tuple[NDArray[np.float64], ...], NDArray[np.int64]]:
+    """Compute strictly row-isolated 2D cumulative 8-metric band summaries for one length bucket."""
+    n_rows, width = bkt.g_idx.shape[0], bkt.width
+    mat_flux = np.zeros((n_rows, width), dtype=np.float64)
+    mat_err = np.zeros((n_rows, width), dtype=np.float64)
+    mat_mjd = np.zeros((n_rows, width), dtype=np.float64)
+    mat_flux[bkt.rows, bkt.cols] = flux_s[bkt.flat_idx]
+    mat_err[bkt.rows, bkt.cols] = err_s[bkt.flat_idx]
+    mat_mjd[bkt.rows, bkt.cols] = mjd_s[bkt.flat_idx]
+
+    w_arr = np.where(bkt.valid_mask, 1.0 / np.where(bkt.valid_mask, mat_err * mat_err, 1.0), 0.0)
+    cum_w = np.cumsum(w_arr, axis=1)
+    cum_fw = np.cumsum(mat_flux * w_arr, axis=1)
+    valid_w = np.isfinite(cum_w) & (cum_w > 0.0)
+    safe_w = np.where(valid_w, cum_w, 1.0)
+    cum_mean = np.where(valid_w, cum_fw / safe_w, np.nan)
+    cum_mean_err = np.where(valid_w, 1.0 / np.sqrt(safe_w), np.nan)
+    cum_mean[:, 0] = mat_flux[:, 0]
+    cum_mean_err[:, 0] = mat_err[:, 0]
+
+    n_col = np.arange(1, width + 1, dtype=np.float64)[None, :]
+    df_shift = np.where(bkt.valid_mask, mat_flux - mat_flux[:, 0:1], 0.0)
+    s1 = np.cumsum(df_shift, axis=1)
+    s2 = np.cumsum(df_shift * df_shift, axis=1)
+    var_num = np.maximum(0.0, s2 - (s1 * s1) / n_col)
+    cum_sigma = np.sqrt(var_num / np.maximum(1.0, n_col - 1.0))
+    cum_sigma[:, 0] = np.nan
+
+    mat_fmin = np.where(bkt.valid_mask, mat_flux, np.inf)
+    mat_fmax = np.where(bkt.valid_mask, mat_flux, -np.inf)
+    cum_min = np.minimum.accumulate(mat_fmin, axis=1)
+    cum_max = np.maximum.accumulate(mat_fmax, axis=1)
+
+    mat_slope = np.full((n_rows, width), -np.inf, dtype=np.float64)
+    dt = mat_mjd[:, 1:] - mat_mjd[:, :-1]
+    df_step = mat_flux[:, 1:] - mat_flux[:, :-1]
+    pos_dt = bkt.valid_mask[:, 1:] & (dt > 0.0)
+    mat_slope[:, 1:] = np.where(pos_dt, df_step / np.where(pos_dt, dt, 1.0), -np.inf)
+    cum_slope_raw = np.maximum.accumulate(mat_slope, axis=1)
+    cum_slope = np.where(np.isneginf(cum_slope_raw), np.nan, cum_slope_raw)
+
+    cum_err_mean = np.cumsum(mat_err, axis=1) / n_col
+    cum_err_mean[:, 0] = mat_err[:, 0]
+
+    ndata = np.broadcast_to(np.arange(1, width + 1, dtype=np.int64), (n_rows, width))
+    return (
+        (cum_mean, cum_mean_err, cum_sigma, cum_min, cum_max, cum_slope, cum_err_mean),
+        ndata,
+    )
+
+
+def _compute_band_summaries_bucketed(
+    obj_pos: NDArray[np.int64],
+    band_idx: NDArray[np.int64],
+    flux: NDArray[np.float64],
+    fluxerr: NDArray[np.float64],
+    mjd: NDArray[np.float64],
+    *,
+    n_obj: int,
+    n_bands: int,
+) -> tuple[tuple[NDArray[np.float64], ...], NDArray[np.int64], NDArray[np.float64], NDArray[np.int64]]:
+    """Compute cumulative per-detection and final per-object band summaries via 2D length buckets."""
+    n_det = obj_pos.shape[0]
+    det_floats = tuple(np.full(n_det, np.nan, dtype=np.float64) for _ in range(7))
+    det_ndata = np.zeros(n_det, dtype=np.int64)
+    obj_floats = np.full((n_obj, n_bands, 7), np.nan, dtype=np.float64)
+    obj_ndata = np.zeros((n_obj, n_bands), dtype=np.int64)
+
+    group_key = obj_pos * n_bands + band_idx
+    order = np.argsort(group_key, kind="mergesort")
+    s_keys = group_key[order]
+    flux_s = flux[order]
+    err_s = fluxerr[order]
+    mjd_s = mjd[order]
+
+    starts, stops = _sorted_run_spans(s_keys)
+    counts = stops - starts
+    grp_keys = s_keys[starts]
+    grp_obj = grp_keys // n_bands
+    grp_band = grp_keys % n_bands
+
+    single_idx = np.flatnonzero(counts == 1).astype(np.int64, copy=False)
+    multi_idx = np.flatnonzero(counts >= 2).astype(np.int64, copy=False)
+    if single_idx.size > 0:
+        s_pos = starts[single_idx]
+        orig_s = order[s_pos]
+        f0 = flux_s[s_pos]
+        e0 = err_s[s_pos]
+        det_floats[0][orig_s] = f0
+        det_floats[1][orig_s] = e0
+        det_floats[3][orig_s] = f0
+        det_floats[4][orig_s] = f0
+        det_floats[6][orig_s] = e0
+        det_ndata[orig_s] = 1
+
+        so, sb = grp_obj[single_idx], grp_band[single_idx]
+        obj_floats[so, sb, 0] = f0
+        obj_floats[so, sb, 1] = e0
+        obj_floats[so, sb, 3] = f0
+        obj_floats[so, sb, 4] = f0
+        obj_floats[so, sb, 6] = e0
+        obj_ndata[so, sb] = 1
+
+    for bkt in _iter_length_buckets(multi_idx, starts, counts, max_elems=_SUMMARY_BUCKET_MAX_ELEMS):
+        mats, ndata_mat = _compute_bucket_band_metrics(bkt, flux_s, err_s, mjd_s)
+        orig_rows = order[bkt.flat_idx]
+        det_ndata[orig_rows] = ndata_mat[bkt.rows, bkt.cols]
+        go, gb = grp_obj[bkt.g_idx], grp_band[bkt.g_idx]
+        m_arange = np.arange(bkt.g_idx.shape[0], dtype=np.intp)
+        obj_ndata[go, gb] = ndata_mat[m_arange, bkt.last_cols]
+        for f_i, mat in enumerate(mats):
+            det_floats[f_i][orig_rows] = mat[bkt.rows, bkt.cols]
+            obj_floats[go, gb, f_i] = mat[m_arange, bkt.last_cols]
+
+    return det_floats, det_ndata, obj_floats, obj_ndata
 
 
 def _band_summary_changed(old: _BandSummary, new: _BandSummary) -> bool:

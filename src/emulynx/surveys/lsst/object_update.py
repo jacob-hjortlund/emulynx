@@ -12,22 +12,32 @@ import pandas as pd
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 
-from ..._validation import coerce_float64_array
+from ..._validation import _not_in_sorted_int64, _sorted_run_spans, coerce_float64_array, series_to_int64
+from ...batch import BatchContext, BatchWorkspace
 from ...exceptions import CompatibilityError
 from ...hats_io import (
     _canonicalize_1d_sky_coords,
     _canonicalize_validated_arrays,
     _sky_to_unit_vectors_canon,
 )
-from ...sampler import _sky_to_tangent_validated, _tangent_to_sky_validated
+from ...sampler import _ARCSEC_PER_RAD, _sky_to_tangent_validated, _tangent_to_sky_validated
 from ...stages import ObjectUpdateStage, _merge_mjd_bounds, _prepare_object_update_arrays
-from ...workspace import ColumnSpec, ProductSpec, SceneHistory, Workspace, _extract_nonnull_int64
+from ...workspace import (
+    ColumnSpec,
+    ProductSpec,
+    SceneHistory,
+    Workspace,
+    _extract_nonnull_int64,
+    _replace_frame_columns,
+)
 from ._common import (
     _extract_history_oids,
+    _fallback_non_chronological_scenes,
     _history_array_to_float64,
     _map_oids_to_positions,
     _require_optional_frame,
     _require_visit_mjd,
+    _screen_single_object_batch,
     _sorted_unique_object_ids,
     _validate_history_window,
 )
@@ -42,8 +52,11 @@ from .summaries import (
     _band_object_col_specs,
     _band_summary_changed,
     _BandSummary,
+    _compute_band_summaries_bucketed,
     _compute_band_summary,
     _detection_delta_col_specs,
+    _iter_length_buckets,
+    _LengthBucket,
     _normalize_bands,
 )
 
@@ -261,19 +274,14 @@ class _BandColumnsState:
         return out
 
 
-def _extract_col_value(ser: pd.Series) -> Any:
-    """Return bare NumPy array for NumPy-backed Series or ExtensionArray otherwise."""
-    return ser.to_numpy(copy=False) if isinstance(ser.dtype, np.dtype) else ser.array
-
-
 def _attach_detection_deltas(
     detections: pd.DataFrame, deltas: _DetDeltaBuffers | None = None
 ) -> pd.DataFrame:
     """Build an isolated copy of ``detections`` carrying all 11 uniform delta columns in one shot."""
     buf = _DetDeltaBuffers(len(detections)) if deltas is None else deltas
-    data: dict[str, Any] = {col: _extract_col_value(detections[col]) for col in detections.columns}
-    buf.apply_to_dict(data)
-    return pd.DataFrame(data, index=detections.index, copy=True)
+    repl: dict[str, Any] = {}
+    buf.apply_to_dict(repl)
+    return _replace_frame_columns(detections, repl)
 
 
 def _spherical_mean_canon(ra_c: NDArray[np.float64], dec_c: NDArray[np.float64]) -> tuple[float, float]:
@@ -747,14 +755,7 @@ def _build_updated_objects_frame(obj_df: pd.DataFrame, ctx: _UpdateContext) -> p
         "last_mjd": ctx.last_mjd,
         **ctx.band_state.modified_columns(),
     }
-    col_dict: dict[str, Any] = {
-        col: (replacements[col] if col in replacements else _extract_col_value(obj_df[col]))
-        for col in obj_df.columns
-    }
-    for col, val in replacements.items():
-        if col not in col_dict:
-            col_dict[col] = val
-    return pd.DataFrame(col_dict, index=obj_df.index, copy=True)
+    return _replace_frame_columns(obj_df, replacements)
 
 
 def _update_objects_and_deltas(
@@ -849,6 +850,611 @@ def _update_objects_and_deltas(
         )
 
     return _build_updated_objects_frame(obj_df, ctx), deltas, band_update_rows
+
+
+def _compute_bucket_rotation_rows(
+    bkt: _LengthBucket,
+    ux: NDArray[np.float64],
+    uy: NDArray[np.float64],
+    uz: NDArray[np.float64],
+    ra_first: NDArray[np.float64],
+    dec_first: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]],
+    tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]],
+]:
+    """Compute per-prefix unweighted spherical means and exact 3x3 rotating-frame East/North rows."""
+    n_rows, width = bkt.g_idx.shape[0], bkt.width
+    mat_ux = np.zeros((n_rows, width), dtype=np.float64)
+    mat_uy = np.zeros((n_rows, width), dtype=np.float64)
+    mat_uz = np.zeros((n_rows, width), dtype=np.float64)
+    mat_ux[bkt.rows, bkt.cols] = ux[bkt.flat_idx]
+    mat_uy[bkt.rows, bkt.cols] = uy[bkt.flat_idx]
+    mat_uz[bkt.rows, bkt.cols] = uz[bkt.flat_idx]
+
+    sx = np.cumsum(mat_ux, axis=1)
+    sy = np.cumsum(mat_uy, axis=1)
+    sz = np.cumsum(mat_uz, axis=1)
+    norm = np.hypot(np.hypot(sx, sy), sz)
+    safe_norm = np.where((norm > 0.0) & bkt.valid_mask, norm, 1.0)
+    nx, ny, nz = sx / safe_norm, sy / safe_norm, sz / safe_norm
+    dec0_k = np.clip(np.degrees(np.arctan2(nz, np.hypot(nx, ny))), -90.0, 90.0)
+    ra0_k = np.mod(np.degrees(np.arctan2(ny, nx)), 360.0)
+    ra0_k = np.where((ra0_k == 360.0) | (ra0_k == 0.0), 0.0, ra0_k)
+
+    da_deg = ra0_k - ra_first[:, None]
+    da_deg = da_deg - 360.0 * np.round(da_deg / 360.0)
+    da = np.deg2rad(da_deg)
+    d0 = np.deg2rad(dec_first[:, None])
+    dk = np.deg2rad(dec0_k)
+
+    sin_da, cos_da = np.sin(da), np.cos(da)
+    sin_half_da2 = np.sin(0.5 * da) ** 2
+    sin_d0, cos_d0 = np.sin(d0), np.cos(d0)
+    sin_dk = np.sin(dk)
+
+    qx = (cos_da, sin_d0 * sin_da, -cos_d0 * sin_da)
+    qy = (
+        -sin_dk * sin_da,
+        np.cos(dk - d0) - 2.0 * sin_d0 * sin_dk * sin_half_da2,
+        np.sin(d0 - dk) + 2.0 * cos_d0 * sin_dk * sin_half_da2,
+    )
+    return ra0_k, dec0_k, qx, qy
+
+
+def _eval_axis_moments_2d(
+    mat_w: NDArray[np.float64],
+    mat_a: NDArray[np.float64],
+    mat_b: NDArray[np.float64],
+    mat_d: NDArray[np.float64],
+    q: tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]],
+    bkt: _LengthBucket,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Compute centered cumulative weighted mean [arcsec], chi2, energy, and weight sum on one axis."""
+    q0, q1, q2 = q
+    cum_w = np.cumsum(mat_w, axis=1)
+    sw_final = cum_w[:, -1]
+    safe_swf = np.where(np.isfinite(sw_final) & (sw_final > 0.0), sw_final, 1.0)
+
+    mean_a = np.sum(mat_w * mat_a, axis=1) / safe_swf
+    mean_b = np.sum(mat_w * mat_b, axis=1) / safe_swf
+    mean_d = np.sum(mat_w * mat_d, axis=1) / safe_swf
+
+    ta = np.where(bkt.valid_mask, mat_a - mean_a[:, None], 0.0)
+    tb = np.where(bkt.valid_mask, mat_b - mean_b[:, None], 0.0)
+    td = np.where(bkt.valid_mask, mat_d - mean_d[:, None], 0.0)
+
+    w_ta, w_tb, w_td = mat_w * ta, mat_w * tb, mat_w * td
+    safe_cw = np.where(np.isfinite(cum_w) & (cum_w > 0.0), cum_w, 1.0)
+    mu_tilde = (
+        q0 * np.cumsum(w_ta, axis=1) + q1 * np.cumsum(w_tb, axis=1) + q2 * np.cumsum(w_td, axis=1)
+    ) / safe_cw
+    mu_arcsec = _ARCSEC_PER_RAD * (
+        mu_tilde + q0 * mean_a[:, None] + q1 * mean_b[:, None] + q2 * mean_d[:, None] + q2
+    )
+    quad = q0 * q0 * np.cumsum(w_ta * ta, axis=1)
+    quad += q1 * q1 * np.cumsum(w_tb * tb, axis=1)
+    quad += q2 * q2 * np.cumsum(w_td * td, axis=1)
+    cross = q0 * q1 * np.cumsum(w_ta * tb, axis=1)
+    cross += q0 * q2 * np.cumsum(w_ta * td, axis=1)
+    cross += q1 * q2 * np.cumsum(w_tb * td, axis=1)
+    quad += 2.0 * cross
+    arc2 = _ARCSEC_PER_RAD * _ARCSEC_PER_RAD
+    energy = arc2 * quad
+    chi2 = np.maximum(0.0, arc2 * (quad - cum_w * mu_tilde * mu_tilde))
+    return mu_arcsec, chi2, energy, cum_w
+
+
+def _solve_position_bucket(
+    bkt: _LengthBucket,
+    *,
+    det_ra: NDArray[np.float64],
+    det_dec: NDArray[np.float64],
+    ra_err: NDArray[np.float64],
+    dec_err: NDArray[np.float64],
+    ux: NDArray[np.float64],
+    uy: NDArray[np.float64],
+    uz: NDArray[np.float64],
+    a_loc: NDArray[np.float64],
+    b_loc: NDArray[np.float64],
+    d_loc: NDArray[np.float64],
+    w_ra_all: NDArray[np.float64],
+    w_dec_all: NDArray[np.float64],
+    starts: NDArray[np.int64],
+    scene_ids_per_span: NDArray[np.int64],
+    ra_out: NDArray[np.float64],
+    dec_out: NDArray[np.float64],
+    ra_err_out: NDArray[np.float64],
+    dec_err_out: NDArray[np.float64],
+) -> NDArray[np.int64] | None:
+    """Solve one length bucket of rotating-frame astrometry, writing outputs and returning bad scene IDs."""
+    n_rows, width = bkt.g_idx.shape[0], bkt.width
+    g_starts = starts[bkt.g_idx]
+    ra0_k, dec0_k, qx, qy = _compute_bucket_rotation_rows(
+        bkt, ux, uy, uz, det_ra[g_starts], det_dec[g_starts]
+    )
+    mat_a = np.zeros((n_rows, width), dtype=np.float64)
+    mat_b = np.zeros((n_rows, width), dtype=np.float64)
+    mat_d = np.zeros((n_rows, width), dtype=np.float64)
+    mat_w_ra = np.zeros((n_rows, width), dtype=np.float64)
+    mat_w_dec = np.zeros((n_rows, width), dtype=np.float64)
+    mat_a[bkt.rows, bkt.cols] = a_loc[bkt.flat_idx]
+    mat_b[bkt.rows, bkt.cols] = b_loc[bkt.flat_idx]
+    mat_d[bkt.rows, bkt.cols] = d_loc[bkt.flat_idx]
+    mat_w_ra[bkt.rows, bkt.cols] = w_ra_all[bkt.flat_idx]
+    mat_w_dec[bkt.rows, bkt.cols] = w_dec_all[bkt.flat_idx]
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        mu_x, chi2_x, energy_x, cum_w_ra = _eval_axis_moments_2d(mat_w_ra, mat_a, mat_b, mat_d, qx, bkt)
+        mu_y, chi2_y, energy_y, cum_w_dec = _eval_axis_moments_2d(mat_w_dec, mat_a, mat_b, mat_d, qy, bkt)
+        chi2 = chi2_x + chi2_y
+        energy = energy_x + energy_y
+        k_col = np.arange(width, dtype=np.float64)[None, :]
+        valid_k1 = bkt.valid_mask & (k_col >= 1.0)
+        bad_row = np.any(
+            valid_k1
+            & (
+                ~np.isfinite(cum_w_ra)
+                | (cum_w_ra <= 0.0)
+                | ~np.isfinite(cum_w_dec)
+                | (cum_w_dec <= 0.0)
+                | ~np.isfinite(chi2)
+                | ~np.isfinite(energy)
+                | ~np.isfinite(mu_x)
+                | ~np.isfinite(mu_y)
+                | (energy > 1e8 * np.maximum(chi2, 2.0 * k_col))
+            ),
+            axis=1,
+        )
+
+    bad_out = scene_ids_per_span[bkt.g_idx[bad_row]] if bool(np.any(bad_row)) else None
+    good_row = ~bad_row
+    if not bool(np.any(good_row)):
+        return bad_out
+
+    row_is_good = good_row[bkt.rows]
+    flat_good = bkt.flat_idx[row_is_good]
+    r_good, c_good = bkt.rows[row_is_good], bkt.cols[row_is_good]
+    is_k0 = c_good == 0
+    f0 = flat_good[is_k0]
+    ra_out[f0], dec_out[f0] = det_ra[f0], det_dec[f0]
+    ra_err_out[f0], dec_err_out[f0] = ra_err[f0], dec_err[f0]
+
+    is_k1 = ~is_k0
+    f1 = flat_good[is_k1]
+    r1, c1 = r_good[is_k1], c_good[is_k1]
+    ra_raw, dec_raw = _tangent_to_sky_validated(mu_x[r1, c1], mu_y[r1, c1], ra0_k[r1, c1], dec0_k[r1, c1])
+    ra_out[f1], dec_out[f1] = _canonicalize_validated_arrays(ra_raw, dec_raw)
+    err_scale = np.sqrt(np.maximum(1.0, chi2[r1, c1] / (2.0 * c1.astype(np.float64))))
+    ra_err_out[f1] = (1.0 / np.sqrt(cum_w_ra[r1, c1])) * err_scale
+    dec_err_out[f1] = (1.0 / np.sqrt(cum_w_dec[r1, c1])) * err_scale
+    return bad_out
+
+
+def _project_and_screen_multi_positions(
+    *,
+    det_ra: NDArray[np.float64],
+    det_dec: NDArray[np.float64],
+    ra_err: NDArray[np.float64],
+    dec_err: NDArray[np.float64],
+    counts: NDArray[np.int64],
+    multi_mask: NDArray[np.bool_],
+    multi_idx: NDArray[np.int64],
+    scene_ids_per_span: NDArray[np.int64],
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]:
+    """Screen Conditions 6 and sub-mas Condition 7 and project multi-detection rows once."""
+    n_det = det_ra.shape[0]
+    m_counts = counts[multi_idx]
+    m_rows = np.flatnonzero(np.repeat(multi_mask, counts))
+    m_row_span = np.repeat(np.arange(m_counts.size, dtype=np.int64), m_counts)
+    m_offsets = np.empty(m_counts.size, dtype=np.int64)
+    m_offsets[0] = 0
+    if m_counts.size > 1:
+        np.cumsum(m_counts[:-1], out=m_offsets[1:])
+    m_first_local = np.repeat(m_offsets, m_counts)
+
+    m_ra, m_dec = det_ra[m_rows], det_dec[m_rows]
+    xyz_m = _sky_to_unit_vectors_canon(m_ra, m_dec)
+    dot0 = np.sum(xyz_m * xyz_m[m_first_local], axis=-1)
+    bad_coarse = (np.abs(m_dec) > 89.5) | (ra_err[m_rows] < 2e-3) | (dec_err[m_rows] < 2e-3) | (dot0 < 0.99)
+    bad_span = np.zeros(m_counts.size, dtype=np.bool_)
+    if bool(np.any(bad_coarse)):
+        bad_span[m_row_span[bad_coarse]] = True
+
+    ux = np.empty(n_det, dtype=np.float64)
+    uy = np.empty(n_det, dtype=np.float64)
+    uz = np.empty(n_det, dtype=np.float64)
+    a_loc = np.empty(n_det, dtype=np.float64)
+    b_loc = np.empty(n_det, dtype=np.float64)
+    d_loc = np.empty(n_det, dtype=np.float64)
+
+    ok_row = ~bad_span[m_row_span]
+    if bool(np.any(ok_row)):
+        p_ra, p_dec = m_ra[ok_row], m_dec[ok_row]
+        p_f = m_first_local[ok_row]
+        p_ra0, p_dec0 = m_ra[p_f], m_dec[p_f]
+        p_det_rows, p_span = m_rows[ok_row], m_row_span[ok_row]
+        p_xyz = xyz_m[ok_row]
+        dx0, dy0 = _sky_to_tangent_validated(p_ra, p_dec, p_ra0, p_dec0)
+        spread = np.hypot(dx0, dy0)
+        cos_dec0 = np.maximum(np.cos(np.deg2rad(p_dec0)), 1e-4)
+        too_wide = (spread > 5.0) | (spread > 15.0 * cos_dec0)
+        if bool(np.any(too_wide)):
+            bad_span[p_span[too_wide]] = True
+        x_rad, y_rad = dx0 / _ARCSEC_PER_RAD, dy0 / _ARCSEC_PER_RAD
+        r2 = x_rad * x_rad + y_rad * y_rad
+        sq = np.sqrt(1.0 + r2)
+        ux[p_det_rows], uy[p_det_rows], uz[p_det_rows] = p_xyz[:, 0], p_xyz[:, 1], p_xyz[:, 2]
+        a_loc[p_det_rows] = x_rad / sq
+        b_loc[p_det_rows] = y_rad / sq
+        d_loc[p_det_rows] = -r2 / (sq * (1.0 + sq))
+
+    good_multi = multi_idx[~bad_span]
+    bad_sids = scene_ids_per_span[multi_idx[bad_span]]
+    return good_multi, bad_sids, ux, uy, uz, a_loc, b_loc, d_loc
+
+
+def _compute_positions_bucketed(
+    *,
+    det_ra: NDArray[np.float64],
+    det_dec: NDArray[np.float64],
+    ra_err: NDArray[np.float64],
+    dec_err: NDArray[np.float64],
+    starts: NDArray[np.int64],
+    stops: NDArray[np.int64],
+    scene_ids_per_span: NDArray[np.int64],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.int64],
+]:
+    """Compute exact per-prefix rotating-frame astrometry via capped 2D length buckets."""
+    n_det = det_ra.shape[0]
+    ra_out = np.empty(n_det, dtype=np.float64)
+    dec_out = np.empty(n_det, dtype=np.float64)
+    ra_err_out = np.empty(n_det, dtype=np.float64)
+    dec_err_out = np.empty(n_det, dtype=np.float64)
+    counts = stops - starts
+    single_idx = np.flatnonzero(counts == 1).astype(np.int64, copy=False)
+    multi_mask = counts >= 2
+    multi_idx = np.flatnonzero(multi_mask).astype(np.int64, copy=False)
+
+    if single_idx.size > 0:
+        sp = starts[single_idx]
+        ra_out[sp], dec_out[sp] = det_ra[sp], det_dec[sp]
+        ra_err_out[sp], dec_err_out[sp] = ra_err[sp], dec_err[sp]
+
+    if multi_idx.size == 0:
+        return ra_out, dec_out, ra_err_out, dec_err_out, np.empty(0, dtype=np.int64)
+
+    good_multi, bad_c6, ux, uy, uz, a_loc, b_loc, d_loc = _project_and_screen_multi_positions(
+        det_ra=det_ra,
+        det_dec=det_dec,
+        ra_err=ra_err,
+        dec_err=dec_err,
+        counts=counts,
+        multi_mask=multi_mask,
+        multi_idx=multi_idx,
+        scene_ids_per_span=scene_ids_per_span,
+    )
+    bad_sids: list[NDArray[np.int64]] = [bad_c6] if bad_c6.size > 0 else []
+    if good_multi.size == 0:
+        return ra_out, dec_out, ra_err_out, dec_err_out, np.unique(bad_c6)
+
+    w_ra_all, w_dec_all = 1.0 / (ra_err * ra_err), 1.0 / (dec_err * dec_err)
+    for bkt in _iter_length_buckets(good_multi, starts, counts):
+        bad_b = _solve_position_bucket(
+            bkt,
+            det_ra=det_ra,
+            det_dec=det_dec,
+            ra_err=ra_err,
+            dec_err=dec_err,
+            ux=ux,
+            uy=uy,
+            uz=uz,
+            a_loc=a_loc,
+            b_loc=b_loc,
+            d_loc=d_loc,
+            w_ra_all=w_ra_all,
+            w_dec_all=w_dec_all,
+            starts=starts,
+            scene_ids_per_span=scene_ids_per_span,
+            ra_out=ra_out,
+            dec_out=dec_out,
+            ra_err_out=ra_err_out,
+            dec_err_out=dec_err_out,
+        )
+        if bad_b is not None:
+            bad_sids.append(bad_b)
+
+    bad_arr = np.unique(np.concatenate(bad_sids)) if bad_sids else np.empty(0, dtype=np.int64)
+    return ra_out, dec_out, ra_err_out, dec_err_out, bad_arr
+
+
+def _validate_batch_chunk_filters(
+    ctx: BatchContext,
+    band_set: frozenset[str],
+    bands: tuple[str, ...],
+) -> None:
+    """Validate unique chunk observation filters against ``band_set`` before empty returns."""
+    if ctx._obs_filter_col.size == 0:
+        return
+    for raw_band in pd.unique(ctx._obs_filter_col).tolist():
+        band_str = str(raw_band)
+        if band_str not in band_set:
+            raise ValueError(
+                f"ObjectUpdate received visit filter {band_str!r} outside configured bands {bands}."
+            )
+
+
+class _BatchPreparedUpdate(NamedTuple):
+    """Validated, chronologically ordered batch arrays for surviving ``ObjectUpdate`` scenes."""
+
+    detections: pd.DataFrame
+    objects: pd.DataFrame
+    det_sid: NDArray[np.int64]
+    det_obs_pos: NDArray[np.int64]
+    det_ra: NDArray[np.float64]
+    det_dec: NDArray[np.float64]
+    ra_err: NDArray[np.float64]
+    dec_err: NDArray[np.float64]
+    flux: NDArray[np.float64]
+    fluxerr: NDArray[np.float64]
+    starts: NDArray[np.int64]
+    stops: NDArray[np.int64]
+    scene_obj_rows: NDArray[np.int64]
+
+
+def _finalize_prepared_update(
+    ctx: BatchContext,
+    detections: pd.DataFrame,
+    objects: pd.DataFrame,
+    det_sid: NDArray[np.int64],
+    det_obs_pos: NDArray[np.int64],
+    det_ra: NDArray[np.float64],
+    det_dec: NDArray[np.float64],
+    ra_err: NDArray[np.float64],
+    dec_err: NDArray[np.float64],
+    flux: NDArray[np.float64],
+    fluxerr: NDArray[np.float64],
+    o_ord: NDArray[np.int64],
+    o_sids: NDArray[np.int64],
+) -> _BatchPreparedUpdate:
+    """Chronologically align surviving detections and map scene spans to ``objects`` rows."""
+    if det_obs_pos.size > 1 and not bool(np.all(det_obs_pos[1:] > det_obs_pos[:-1])):
+        order = np.argsort(det_obs_pos, kind="mergesort")
+        detections = detections.iloc[order].reset_index(drop=True)
+        det_sid, det_obs_pos = det_sid[order], det_obs_pos[order]
+        det_ra, det_dec = det_ra[order], det_dec[order]
+        ra_err, dec_err = ra_err[order], dec_err[order]
+        flux, fluxerr = flux[order], fluxerr[order]
+    starts, stops = _sorted_run_spans(ctx._obs_scene_slots[det_obs_pos])
+    scene_obj_rows = o_ord[np.searchsorted(o_sids, det_sid[starts])]
+    return _BatchPreparedUpdate(
+        detections,
+        objects,
+        det_sid,
+        det_obs_pos,
+        det_ra,
+        det_dec,
+        ra_err,
+        dec_err,
+        flux,
+        fluxerr,
+        starts,
+        stops,
+        scene_obj_rows,
+    )
+
+
+def _screen_object_update_fallbacks(
+    batch: BatchWorkspace,
+    detections: pd.DataFrame,
+    objects: pd.DataFrame,
+    *,
+    history_window: float,
+) -> _BatchPreparedUpdate | None:
+    """Validate single-object assumptions and Conditions 3 and 5 (all D>=1), pruning fallback scenes."""
+    for req_col in ("scene_id", "obs_idx", "local_object_id", "ra", "dec"):
+        if req_col not in detections.columns:
+            raise ValueError(f"ObjectUpdate requires column {req_col!r} on detections.")
+    for req_col in ("scene_id", "local_object_id"):
+        if req_col not in objects.columns:
+            raise ValueError(f"ObjectUpdate requires column {req_col!r} on objects.")
+
+    ctx = batch.context
+    if any(col not in detections.columns for col in ("ra_err", "dec_err", "flux", "fluxerr")):
+        det_sid_only = series_to_int64(detections["scene_id"], name="detections.scene_id")
+        batch.mark_fallback(np.unique(det_sid_only))
+        return None
+
+    screen = _screen_single_object_batch(ctx, objects, detections, require_matching_scenes=True)
+    det_sid, det_obs_pos = screen.det_sid, screen.det_obs_pos
+    obj_sid, o_ord, o_sids, bad_parts = screen.obj_sid, screen.o_ord, screen.o_sids, screen.bad_parts
+
+    ra_err = coerce_float64_array(detections["ra_err"], name="detections.ra_err")
+    dec_err = coerce_float64_array(detections["dec_err"], name="detections.dec_err")
+    flux = coerce_float64_array(detections["flux"], name="detections.flux")
+    fluxerr = coerce_float64_array(detections["fluxerr"], name="detections.fluxerr")
+    det_ra, det_dec = _canonicalize_1d_sky_coords(detections["ra"], detections["dec"], caller="ObjectUpdate")
+
+    bad_c5 = (
+        ~(np.isfinite(ra_err) & (ra_err > 0.0))
+        | ~(np.isfinite(dec_err) & (dec_err > 0.0))
+        | ~(np.isfinite(flux) & np.isfinite(fluxerr) & (fluxerr > 0.0))
+    )
+    if bool(np.any(bad_c5)):
+        bad_parts.append(det_sid[bad_c5])
+
+    if not math.isinf(history_window):
+        if det_obs_pos.size > 1 and not bool(np.all(det_obs_pos[1:] > det_obs_pos[:-1])):
+            ord_v = np.argsort(det_obs_pos, kind="mergesort")
+            v_pos, v_sid = det_obs_pos[ord_v], det_sid[ord_v]
+        else:
+            v_pos, v_sid = det_obs_pos, det_sid
+        v_starts, v_stops = _sorted_run_spans(ctx._obs_scene_slots[v_pos])
+        v_mjd = ctx._obs_mjd_col[v_pos]
+        aging = v_mjd[v_starts] < (v_mjd[v_stops - 1] - history_window)
+        if bool(np.any(aging)):
+            bad_parts.append(v_sid[v_starts][aging])
+
+    if bad_parts:
+        bad_sids = np.unique(np.concatenate(bad_parts))
+        batch.mark_fallback(bad_sids)
+        rem_det = _require_optional_frame(batch, "detections")
+        rem_obj = _require_optional_frame(batch, "objects")
+        if rem_det is None or len(rem_det) == 0 or rem_obj is None or len(rem_obj) == 0:
+            return None
+        keep_d = _not_in_sorted_int64(det_sid, bad_sids)
+        keep_o = _not_in_sorted_int64(obj_sid, bad_sids)
+        detections, objects = rem_det, rem_obj
+        det_sid, det_obs_pos = det_sid[keep_d], det_obs_pos[keep_d]
+        det_ra, det_dec = det_ra[keep_d], det_dec[keep_d]
+        ra_err, dec_err, flux, fluxerr = ra_err[keep_d], dec_err[keep_d], flux[keep_d], fluxerr[keep_d]
+        obj_sid = obj_sid[keep_o]
+        o_ord = np.argsort(obj_sid, kind="mergesort")
+        o_sids = obj_sid[o_ord]
+
+    return _finalize_prepared_update(
+        ctx,
+        detections,
+        objects,
+        det_sid,
+        det_obs_pos,
+        det_ra,
+        det_dec,
+        ra_err,
+        dec_err,
+        flux,
+        fluxerr,
+        o_ord,
+        o_sids,
+    )
+
+
+def _prune_prepared_c7_fallbacks(
+    batch: BatchWorkspace,
+    prep: _BatchPreparedUpdate,
+    span_sids: NDArray[np.int64],
+    bad_c7: NDArray[np.int64],
+    ra_det: NDArray[np.float64],
+    dec_det: NDArray[np.float64],
+    ra_err_det: NDArray[np.float64],
+    dec_err_det: NDArray[np.float64],
+) -> (
+    tuple[
+        _BatchPreparedUpdate,
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+    ]
+    | None
+):
+    """Mark Condition 6/7 scenes fallback and slice prepared arrays to surviving rows."""
+    batch.mark_fallback(bad_c7)
+    rem_obj = _require_optional_frame(batch, "objects")
+    keep_rows = np.repeat(_not_in_sorted_int64(span_sids, bad_c7), prep.stops - prep.starts)
+    if not bool(np.any(keep_rows)) or rem_obj is None or len(rem_obj) == 0:
+        return None
+    rem_det = prep.detections.iloc[np.flatnonzero(keep_rows)].reset_index(drop=True)
+    ctx = batch.context
+    det_sid, det_obs_pos = prep.det_sid[keep_rows], prep.det_obs_pos[keep_rows]
+    starts, stops = _sorted_run_spans(ctx._obs_scene_slots[det_obs_pos])
+    obj_sid = series_to_int64(rem_obj["scene_id"], name="objects.scene_id")
+    o_ord = np.argsort(obj_sid, kind="mergesort")
+    scene_obj_rows = o_ord[np.searchsorted(obj_sid[o_ord], det_sid[starts])]
+    new_prep = _BatchPreparedUpdate(
+        rem_det,
+        rem_obj,
+        det_sid,
+        det_obs_pos,
+        prep.det_ra[keep_rows],
+        prep.det_dec[keep_rows],
+        prep.ra_err[keep_rows],
+        prep.dec_err[keep_rows],
+        prep.flux[keep_rows],
+        prep.fluxerr[keep_rows],
+        starts,
+        stops,
+        scene_obj_rows,
+    )
+    return new_prep, ra_det[keep_rows], dec_det[keep_rows], ra_err_det[keep_rows], dec_err_det[keep_rows]
+
+
+def _build_batched_object_update_frames(
+    prep: _BatchPreparedUpdate,
+    *,
+    ra_det: NDArray[np.float64],
+    dec_det: NDArray[np.float64],
+    ra_err_det: NDArray[np.float64],
+    dec_err_det: NDArray[np.float64],
+    det_band_floats: tuple[NDArray[np.float64], ...],
+    det_band_ndata: NDArray[np.int64],
+    obj_band_floats: NDArray[np.float64],
+    obj_band_ndata: NDArray[np.int64],
+    det_mjd: NDArray[np.float64],
+    bands: tuple[str, ...],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Assemble fresh isolated batched ``detections`` and ``objects`` DataFrames in one shot."""
+    n_det = len(prep.detections)
+    counts = prep.stops - prep.starts
+    row_span = np.repeat(np.arange(prep.starts.size, dtype=np.int64), counts)
+    det_n_arr = np.arange(n_det, dtype=np.int64) - prep.starts[row_span] + 1
+    no_na_det = np.zeros(n_det, dtype=np.bool_)
+
+    det_repl: dict[str, Any] = {
+        "obj_ra_err": ra_err_det,
+        "obj_dec_err": dec_err_det,
+        "obj_n_detections": pd.arrays.IntegerArray(det_n_arr, no_na_det, copy=False),
+    }
+    _assign_band_metric_cols(det_repl, "band", det_band_floats, det_band_ndata, no_na_det)
+    det_repl["obj_ra"] = ra_det
+    det_repl["obj_dec"] = dec_det
+    out_det = _replace_frame_columns(prep.detections, det_repl, target_index=pd.RangeIndex(n_det))
+
+    obj_df, _, n_det_arr, first_arr, last_arr = _prepare_object_update_arrays(prep.objects)
+    ra_arr, dec_arr, ra_err_arr, dec_err_arr = _copy_object_coord_arrays(obj_df)
+    last_pos = prep.stops - 1
+    r_idx = prep.scene_obj_rows
+    ra_arr[r_idx] = ra_det[last_pos]
+    dec_arr[r_idx] = dec_det[last_pos]
+    ra_err_arr[r_idx] = ra_err_det[last_pos]
+    dec_err_arr[r_idx] = dec_err_det[last_pos]
+    n_det_arr[r_idx] = counts
+    first_arr[r_idx] = det_mjd[prep.starts]
+    last_arr[r_idx] = det_mjd[last_pos]
+
+    n_obj = len(obj_df)
+    replacements: dict[str, Any] = {
+        "ra": ra_arr,
+        "dec": dec_arr,
+        "ra_err": ra_err_arr,
+        "dec_err": dec_err_arr,
+        "n_detections": n_det_arr,
+        "first_mjd": first_arr,
+        "last_mjd": last_arr,
+    }
+    no_na_obj = np.zeros(n_obj, dtype=np.bool_)
+    for b_i, b_name in enumerate(bands):
+        b_fls = tuple(np.ascontiguousarray(obj_band_floats[:, b_i, f_i]) for f_i in range(7))
+        b_nd = np.ascontiguousarray(obj_band_ndata[:, b_i])
+        _assign_band_metric_cols(replacements, b_name, b_fls, b_nd, no_na_obj)
+    out_objs = _replace_frame_columns(obj_df, replacements, target_index=pd.RangeIndex(n_obj))
+    return out_det, out_objs
 
 
 class ObjectUpdate(ObjectUpdateStage):
@@ -1064,3 +1670,96 @@ class ObjectUpdate(ObjectUpdateStage):
             work.add_nested_rows("band_updates", band_update_rows)
         work["detections"] = _attach_detection_deltas(detections, deltas)
         work["objects"] = out_objects
+
+    def run_batch(self, batch: BatchWorkspace) -> None:
+        """Compute cumulative positions, band summaries, and deltas in batch across 1-component scenes.
+
+        Validates all chunk observation filters against :attr:`bands` before any empty-detection
+        return, routes non-chronological scenes and scenes triggering Conditions 3 (aging), 5
+        (missing or invalid errors/fluxes for all ``D >= 1``), 6 (near-pole or wide spread), or 7
+        (sub-mas or ill-conditioned cumulative chi-squared) to loop fallback, and writes fresh
+        ``detections`` (with 11 delta columns plus internal running ``obj_ra``/``obj_dec``) and
+        ``objects`` (preserving custom columns) in one shot.
+
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded multi-scene batch workspace for the active chunk.
+
+        Raises
+        ------
+        TypeError
+            If ``batch["objects"]`` or ``batch["detections"]`` is neither a DataFrame nor ``None``.
+        ValueError
+            If any chunk observation filter lies outside :attr:`bands` or required columns /
+            numeric fields are invalid.
+        """
+        _validate_batch_chunk_filters(batch.context, self._band_set, self._bands)
+        _fallback_non_chronological_scenes(batch)
+        if batch.active_scene_ids.size == 0:
+            return
+        objects = _require_optional_frame(batch, "objects")
+        detections = _require_optional_frame(batch, "detections")
+        if detections is None or len(detections) == 0:
+            batch["objects"] = objects
+            batch["detections"] = detections
+            return
+        if objects is None or len(objects) == 0:
+            batch["objects"] = objects
+            batch["detections"] = _attach_detection_deltas(detections)
+            return
+
+        prep = _screen_object_update_fallbacks(
+            batch, detections, objects, history_window=self._history_window
+        )
+        if prep is None:
+            return
+
+        span_sids = prep.det_sid[prep.starts]
+        ra_det, dec_det, ra_err_det, dec_err_det, bad_c7 = _compute_positions_bucketed(
+            det_ra=prep.det_ra,
+            det_dec=prep.det_dec,
+            ra_err=prep.ra_err,
+            dec_err=prep.dec_err,
+            starts=prep.starts,
+            stops=prep.stops,
+            scene_ids_per_span=span_sids,
+        )
+        if bad_c7.size > 0:
+            pruned = _prune_prepared_c7_fallbacks(
+                batch, prep, span_sids, bad_c7, ra_det, dec_det, ra_err_det, dec_err_det
+            )
+            if pruned is None:
+                return
+            prep, ra_det, dec_det, ra_err_det, dec_err_det = pruned
+
+        ctx = batch.context
+        det_mjd = ctx._obs_mjd_col[prep.det_obs_pos]
+        det_filters = ctx._obs_filter_col[prep.det_obs_pos]
+        det_band_idx = np.asarray(pd.Index(self._bands).get_indexer(det_filters), dtype=np.int64)
+        det_obj_pos = np.repeat(prep.scene_obj_rows, prep.stops - prep.starts)
+
+        det_b_fl, det_b_nd, obj_b_fl, obj_b_nd = _compute_band_summaries_bucketed(
+            det_obj_pos,
+            det_band_idx,
+            prep.flux,
+            prep.fluxerr,
+            det_mjd,
+            n_obj=len(prep.objects),
+            n_bands=len(self._bands),
+        )
+        out_det, out_objs = _build_batched_object_update_frames(
+            prep,
+            ra_det=ra_det,
+            dec_det=dec_det,
+            ra_err_det=ra_err_det,
+            dec_err_det=dec_err_det,
+            det_band_floats=det_b_fl,
+            det_band_ndata=det_b_nd,
+            obj_band_floats=obj_b_fl,
+            obj_band_ndata=obj_b_nd,
+            det_mjd=det_mjd,
+            bands=self._bands,
+        )
+        batch["detections"] = out_det
+        batch["objects"] = out_objs

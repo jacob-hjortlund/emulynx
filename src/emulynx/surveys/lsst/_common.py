@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
 from ..._validation import (
+    _not_in_sorted_int64,
     coerce_float64_array,
     coerce_int64_array,
     require_float,
     series_to_int64,
 )
-from ...batch import BatchWorkspace
+from ...batch import BatchContext, BatchWorkspace
 from ...exceptions import CompatibilityError
-from ...workspace import Workspace
+from ...workspace import Workspace, _extract_nonnull_int64
 
 
 def _validate_history_window(value: Any) -> float:
@@ -164,3 +165,58 @@ def _non_increasing_obs_scenes(
     s_pos = det_obs_pos[ord_s]
     non_inc = (s_sid[1:] == s_sid[:-1]) & (s_pos[1:] <= s_pos[:-1])
     return s_sid[1:][non_inc] if bool(np.any(non_inc)) else None
+
+
+class _SingleObjectScreen(NamedTuple):
+    """Validated single-object batch arrays and candidate fallback scene ID slices."""
+
+    det_sid: NDArray[np.int64]
+    det_obs_pos: NDArray[np.int64]
+    obj_sid: NDArray[np.int64]
+    o_ord: NDArray[np.int64]
+    o_sids: NDArray[np.int64]
+    bad_parts: list[NDArray[np.int64]]
+
+
+def _screen_single_object_batch(
+    ctx: BatchContext,
+    objects: pd.DataFrame,
+    detections: pd.DataFrame,
+    *,
+    require_matching_scenes: bool,
+) -> _SingleObjectScreen:
+    """Screen single-object ``local_object_id == 0``, strictly increasing visits, and scene match."""
+    det_sid = series_to_int64(detections["scene_id"], name="detections.scene_id")
+    det_obs_idx = series_to_int64(detections["obs_idx"], name="detections.obs_idx")
+    det_obs_pos = ctx._require_present_obs_positions(det_sid, det_obs_idx)
+    det_oids, valid_oid = _extract_nonnull_int64(
+        detections["local_object_id"], name="detections.local_object_id"
+    )
+    obj_sid = series_to_int64(objects["scene_id"], name="objects.scene_id")
+    obj_oids = series_to_int64(objects["local_object_id"], name="objects.local_object_id")
+
+    o_ord = np.argsort(obj_sid, kind="mergesort").astype(np.int64, copy=False)
+    o_sids = obj_sid[o_ord]
+    bad_parts: list[NDArray[np.int64]] = []
+    if bool(np.any(obj_oids != 0)):
+        bad_parts.append(obj_sid[obj_oids != 0])
+    if o_sids.size > 1:
+        o_dup = o_sids[1:] == o_sids[:-1]
+        if bool(np.any(o_dup)):
+            bad_parts.append(o_sids[1:][o_dup])
+    if valid_oid is not None:
+        bad_parts.append(det_sid[~valid_oid])
+    if det_oids.size > 0 and bool(np.any(det_oids != 0)):
+        bad_parts.append(det_sid[det_oids != 0] if valid_oid is None else det_sid[valid_oid][det_oids != 0])
+    bad_obs = _non_increasing_obs_scenes(det_sid, det_obs_pos)
+    if bad_obs is not None:
+        bad_parts.append(bad_obs)
+    if require_matching_scenes:
+        det_sids_uniq = np.unique(det_sid)
+        missing_obj = _not_in_sorted_int64(det_sids_uniq, o_sids)
+        if bool(np.any(missing_obj)):
+            bad_parts.append(det_sids_uniq[missing_obj])
+        undet_obj = _not_in_sorted_int64(o_sids, det_sids_uniq)
+        if bool(np.any(undet_obj)):
+            bad_parts.append(o_sids[undet_obj])
+    return _SingleObjectScreen(det_sid, det_obs_pos, obj_sid, o_ord, o_sids, bad_parts)
