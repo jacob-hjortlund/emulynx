@@ -12,6 +12,11 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from emulynx.images import SceneGrid
 
 
+def eval_gaussian(u: np.ndarray) -> np.ndarray:
+    """Evaluate dimensionless unit-variance Gaussian radial profile ``exp(-0.5 * u^2)``."""
+    return np.asarray(np.exp(-0.5 * u * u), dtype=np.float64)
+
+
 def _make_seeing_obstable(seeing: float, *, pixel_scale: float = 0.2) -> ObsTable:
     """Build a single-visit ObsTable with the requested seeing and pixel scale."""
     table = pd.DataFrame(

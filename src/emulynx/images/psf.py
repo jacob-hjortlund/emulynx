@@ -36,7 +36,42 @@ __all__ = [
 
 _ADAPTIVE_MOMENT_RTOL: float = 1e-11
 _ADAPTIVE_MOMENT_MAX_ITER: int = 250
-_RADIAL_PROBE_POINTS: int = 65
+_ADAPTIVE_MOMENT_T_MAX: float = 40.0
+_ADAPTIVE_MOMENT_CORE_SPLIT: float = 8.0
+_RADIAL_PROBE_LINEAR: int = 65
+_RADIAL_PROBE_PTS_PER_DECADE: int = 40
+_RADIAL_QUAD_STEP: float = 4.0
+
+
+def _radial_probe_grid(r_max: float) -> NDArray[np.float64]:
+    """Build a sorted multi-scale probe grid on ``[0, r_max]`` with linear and log coverage."""
+    u_lo = max(r_max * 1e-12, min(r_max * 1e-8, 1e-6))
+    parts = [np.linspace(0.0, r_max, _RADIAL_PROBE_LINEAR, dtype=np.float64)]
+    if 0.0 < u_lo < r_max:
+        n_geom = int(math.ceil(math.log10(r_max / u_lo) * _RADIAL_PROBE_PTS_PER_DECADE)) + 1
+        geom = np.geomspace(u_lo, r_max, n_geom, dtype=np.float64)
+        geom[-1] = r_max
+        parts.append(np.clip(geom, 0.0, r_max))
+    grid = np.unique(np.concatenate(parts))
+    grid[0] = 0.0
+    grid[-1] = r_max
+    return grid
+
+
+def _geometric_breakpoints(
+    start: float,
+    stop: float,
+    *,
+    factor: float = _RADIAL_QUAD_STEP,
+) -> list[float]:
+    """Return strictly interior geometric breakpoints ``start * factor**k`` in ``(0, stop)``."""
+    pts: list[float] = []
+    limit_hi = stop * (1.0 - 1e-12)
+    u = start
+    while u > 0.0 and u < limit_hi:
+        pts.append(u)
+        u *= factor
+    return pts
 
 
 def _solve_radial_adaptive_moment(
@@ -44,13 +79,20 @@ def _solve_radial_adaptive_moment(
     r_max: float,
     *,
     init_c_m: float = 1.0,
+    u_hm: float | None = None,
 ) -> float:
     """Solve the Hirata & Seljak (2003) dimensionless adaptive moment ``c_M`` on ``[0, r_max]``."""
     c_m = float(init_c_m)
 
     for _ in range(_ADAPTIVE_MOMENT_MAX_ITER):
         scale = math.sqrt(c_m)
-        t_max = math.inf if math.isinf(r_max) else r_max / scale
+        t_max = _ADAPTIVE_MOMENT_T_MAX if math.isinf(r_max) else min(r_max / scale, _ADAPTIVE_MOMENT_T_MAX)
+        t_start = 1.0 if u_hm is None else min(1.0, u_hm / scale)
+        pts = _geometric_breakpoints(t_start, min(t_max, _ADAPTIVE_MOMENT_CORE_SPLIT))
+        if t_max * (1.0 - 1e-12) > _ADAPTIVE_MOMENT_CORE_SPLIT:
+            pts.append(_ADAPTIVE_MOMENT_CORE_SPLIT)
+        quad_pts = pts or None
+        quad_limit = max(200, len(pts) + 100)
 
         def _num(t: float, _s: float = scale) -> float:
             return (t * t * t) * eval_scalar(_s * t) * math.exp(-0.5 * t * t)
@@ -58,8 +100,8 @@ def _solve_radial_adaptive_moment(
         def _den(t: float, _s: float = scale) -> float:
             return t * eval_scalar(_s * t) * math.exp(-0.5 * t * t)
 
-        num, _ = integrate.quad(_num, 0.0, t_max, epsabs=0.0, epsrel=1e-12, limit=200)
-        den, _ = integrate.quad(_den, 0.0, t_max, epsabs=0.0, epsrel=1e-12, limit=200)
+        num, _ = integrate.quad(_num, 0.0, t_max, epsabs=0.0, epsrel=1e-12, limit=quad_limit, points=quad_pts)
+        den, _ = integrate.quad(_den, 0.0, t_max, epsabs=0.0, epsrel=1e-12, limit=quad_limit, points=quad_pts)
         if not math.isfinite(den) or den <= 0.0:
             raise ValueError("Adaptive moment denominator integral must be finite and positive.")
         if not math.isfinite(num) or num <= 0.0:
@@ -130,7 +172,13 @@ def _moffat_c_m(beta: float) -> float:
 @functools.lru_cache(maxsize=1)
 def _kolmogorov_c_m() -> float:
     """Return the cached dimensionless adaptive moment ``c_M`` for ``Kolmogorov``."""
-    return _solve_radial_adaptive_moment(lambda u: float(eval_kolmogorov(u)), 75.0)
+    u_hm = kolmogorov_u_hm()
+    return _solve_radial_adaptive_moment(
+        lambda u: float(eval_kolmogorov(u)),
+        math.inf,
+        init_c_m=(u_hm * u_hm) / (2.0 * math.log(2.0)),
+        u_hm=u_hm,
+    )
 
 
 class _TruncatedRadialEval:
@@ -151,11 +199,19 @@ class _TruncatedRadialEval:
         inside = u_arr <= self._r_max
         if not bool(np.any(inside)):
             return np.zeros(u_arr.shape, dtype=np.float64)
-        safe_u = np.where(inside, u_arr, 0.0)
-        raw = np.asarray(self._profile_fn(safe_u), dtype=np.float64)
-        if raw.shape != u_arr.shape:
-            raise ValueError(f"RadialPSF profile_fn must return shape {u_arr.shape}, got {raw.shape}.")
-        return np.asarray(np.where(inside, raw / self._f0, 0.0), dtype=np.float64)
+        all_inside = bool(np.all(inside))
+        u_1d = u_arr.ravel() if all_inside else u_arr[inside]
+        raw = np.asarray(self._profile_fn(u_1d), dtype=np.float64)
+        if raw.shape != u_1d.shape:
+            raise ValueError(f"RadialPSF profile_fn must return shape {u_1d.shape}, got {raw.shape}.")
+        if not bool(np.all(np.isfinite(raw))) or bool(np.any(raw < 0.0)):
+            raise ValueError("RadialPSF profile_fn must return finite non-negative values on [0, r_max].")
+        norm = raw / self._f0
+        if all_inside:
+            return np.asarray(norm.reshape(u_arr.shape), dtype=np.float64)
+        out = np.zeros(u_arr.shape, dtype=np.float64)
+        out[inside] = norm
+        return out
 
 
 class PSFProfile(ABC):
@@ -440,18 +496,20 @@ class RadialPSF(PSFProfile):
     Normalizes ``profile_fn(u)`` by ``profile_fn(0.0)`` and truncates strictly to
     ``0.0`` for dimensionless radii ``u > r_max`` without invoking ``profile_fn``
     outside ``[0, r_max]``. Effective-area constant ``c_A = I_1^2 / I_2``,
-    half-maximum radius ``u_hm``, and adaptive-moment constant ``c_M`` are solved
-    eagerly at construction time so :meth:`bind` is O(1).
+    first half-maximum crossing ``u_hm``, and adaptive-moment constant ``c_M`` are
+    solved eagerly at construction time so :meth:`bind` is O(1).
 
     Parameters
     ----------
     profile_fn : callable
-        Stdlib-picklable top-level callable mapping a ``float64`` ndarray of
-        dimensionless radii ``u >= 0`` to finite non-negative radial intensities
-        of matching shape, with ``profile_fn(0.0) > 0`` and
+        Stdlib-picklable top-level callable representing a smooth (e.g., analytic or
+        spline-tabulated) radial profile, vectorized over 1D ``float64`` ndarrays of
+        dimensionless radii ``u >= 0`` and returning finite non-negative intensities
+        of matching 1D shape, with ``profile_fn(0.0) > 0`` and
         ``profile_fn(r_max) < 0.5 * profile_fn(0.0)``.
     r_max : float, default 25.0
-        Dimensionless truncation radius ``u_max = r_max / s`` (> 0, finite).
+        Dimensionless truncation radius ``u_max`` (> 0, finite); the physical cutoff
+        radius for a visit with scale ``s`` is ``s * r_max`` [arcsec].
 
     Raises
     ------
@@ -461,8 +519,9 @@ class RadialPSF(PSFProfile):
         If ``r_max`` is non-positive, non-finite, or boolean; if ``profile_fn``
         returns mismatched shapes, non-finite values, or negative values on
         ``[0, r_max]``; if ``profile_fn(0.0) <= 0`` or
-        ``profile_fn(r_max) >= 0.5 * profile_fn(0.0)``; or if the derived
-        effective-area or adaptive-moment constants fail to converge.
+        ``profile_fn(r_max) >= 0.5 * profile_fn(0.0)``; if the effective-area
+        integral ``I_2`` is non-positive or non-finite; or if the adaptive-moment
+        fixed-point iteration fails to converge.
     """
 
     def __init__(
@@ -475,7 +534,7 @@ class RadialPSF(PSFProfile):
             raise TypeError(f"RadialPSF profile_fn must be callable, got {type(profile_fn).__name__}.")
         r_max_val = require_float(r_max, name="r_max", min_val=0.0, strict_min=True)
 
-        probe_u = np.linspace(0.0, r_max_val, _RADIAL_PROBE_POINTS, dtype=np.float64)
+        probe_u = _radial_probe_grid(r_max_val)
         probe_vals = np.asarray(profile_fn(probe_u), dtype=np.float64)
         if probe_vals.shape != probe_u.shape:
             raise ValueError(
@@ -496,40 +555,50 @@ class RadialPSF(PSFProfile):
         eval_fn = _TruncatedRadialEval(profile_fn, f0, r_max_val)
 
         def _eval_scalar(u: float) -> float:
-            val = float(eval_fn(np.array([u], dtype=np.float64))[0])
-            if not math.isfinite(val) or val < 0.0:
-                raise ValueError(f"RadialPSF profile_fn returned invalid value {val} at u={u}.")
-            return val
+            return float(eval_fn(np.array([u], dtype=np.float64))[0])
 
         norm_vals = probe_vals / f0
         idx = int(np.flatnonzero(norm_vals <= 0.5)[0])
-        if float(norm_vals[idx]) == 0.5:
-            u_hm = float(probe_u[idx])
-        else:
-            u_hm = float(
-                optimize.brentq(
-                    lambda u: _eval_scalar(u) - 0.5,
-                    float(probe_u[idx - 1]),
-                    float(probe_u[idx]),
-                    xtol=1e-12,
-                    rtol=1e-12,
-                )
+        u_hi = float(probe_u[idx])
+        u_hm = float(
+            optimize.brentq(
+                lambda u: _eval_scalar(u) - 0.5,
+                float(probe_u[idx - 1]),
+                u_hi,
+                xtol=min(1e-12, 1e-12 * u_hi),
+                rtol=1e-12,
             )
+        )
 
+        pts = _geometric_breakpoints(u_hm, r_max_val)
+        quad_pts = pts or None
+        quad_limit = max(200, len(pts) + 100)
         i1, _ = integrate.quad(
-            lambda u: u * _eval_scalar(u), 0.0, r_max_val, epsabs=0.0, epsrel=1e-11, limit=200
+            lambda u: u * _eval_scalar(u),
+            0.0,
+            r_max_val,
+            epsabs=0.0,
+            epsrel=1e-11,
+            limit=quad_limit,
+            points=quad_pts,
         )
         i2, _ = integrate.quad(
-            lambda u: u * (_eval_scalar(u) ** 2), 0.0, r_max_val, epsabs=0.0, epsrel=1e-11, limit=200
+            lambda u: u * (_eval_scalar(u) ** 2),
+            0.0,
+            r_max_val,
+            epsabs=0.0,
+            epsrel=1e-11,
+            limit=quad_limit,
+            points=quad_pts,
         )
         i1 = 2.0 * math.pi * i1
         i2 = 2.0 * math.pi * i2
-        c_a = (i1 * i1) / i2 if (math.isfinite(i2) and i2 > 0.0) else math.nan
-        if not (math.isfinite(i1) and i1 > 0.0 and math.isfinite(c_a) and c_a > 0.0):
+        if not (math.isfinite(i2) and i2 > 0.0):
             raise ValueError("RadialPSF integrals must yield finite positive c_A.")
+        c_a = (i1 * i1) / i2
 
         c_m = _solve_radial_adaptive_moment(
-            _eval_scalar, r_max_val, init_c_m=(u_hm * u_hm) / (2.0 * math.log(2.0))
+            _eval_scalar, r_max_val, init_c_m=(u_hm * u_hm) / (2.0 * math.log(2.0)), u_hm=u_hm
         )
 
         self._profile_fn = profile_fn

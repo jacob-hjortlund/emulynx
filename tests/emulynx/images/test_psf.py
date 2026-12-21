@@ -14,14 +14,20 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx.exceptions import CompatibilityError
-from emulynx.images import Gaussian, Moffat, PSFProfile, RadialPSFModel, UsePSF, psf_to_fourier
+from emulynx.images import (
+    Gaussian,
+    Kolmogorov,
+    Moffat,
+    PSFProfile,
+    RadialPSF,
+    RadialPSFModel,
+    UsePSF,
+    psf_to_fourier,
+)
 from emulynx.sampler import compute_psf_sigma
 from emulynx.workspace import GaussianPSFModel, PSFGridSpec
 
-
-def _eval_gaussian(u: np.ndarray) -> np.ndarray:
-    """Evaluate dimensionless unit-variance Gaussian radial profile ``exp(-0.5 * u^2)``."""
-    return np.asarray(np.exp(-0.5 * u * u), dtype=np.float64)
+from .conftest import eval_gaussian
 
 
 def _full_grid_gl_reference(
@@ -134,7 +140,7 @@ def test_exact_gaussian_radial_model_matches_erf_oracle(
     obstable = make_seeing_obstable(seeing, pixel_scale=0.2)
     radial = RadialPSFModel(
         obstable,
-        eval_fn=_eval_gaussian,
+        eval_fn=eval_gaussian,
         c_a=4.0 * math.pi,
         u_hm=math.sqrt(2.0 * math.log(2.0)),
         c_m=1.0,
@@ -217,13 +223,13 @@ def test_radial_psf_model_rejects_negative_weights(simple_obstable: ObsTable) ->
         bad.render(0, PSFGridSpec(shape=(15, 15), pixel_scale=0.2, oversampling=1, convolve_pixel=False))
 
 
-def test_use_psf_stage_workspace_compatibility_and_pickle(
+def test_use_psf_stage_workspace_and_compatibility(
     simple_survey_info: SurveyInfo,
     seeing_only_obstable: ObsTable,
     make_workspace: Any,
     run_stage_in_workspace: Any,
 ) -> None:
-    """UsePSF updates work['psf'], validates profile/compatibility, and round-trips via stdlib pickle."""
+    """UsePSF updates work['psf'] and validates profile type and survey compatibility."""
     stage = UsePSF(Moffat(beta=2.5))
     assert stage.scope == "scene"
     assert stage.writes == ("psf",)
@@ -250,7 +256,28 @@ def test_use_psf_stage_workspace_compatibility_and_pickle(
 
     work = make_workspace(survey_info=simple_survey_info)
     run_stage_in_workspace(work, stage)
-    psf_model = work._get_internal("psf")
+    assert isinstance(work._get_internal("psf"), RadialPSFModel)
+
+
+@pytest.mark.parametrize(
+    "profile_factory",
+    [
+        pytest.param(lambda: Moffat(beta=2.5), id="moffat"),
+        pytest.param(Kolmogorov, id="kolmogorov"),
+        pytest.param(lambda: RadialPSF(eval_gaussian, r_max=15.0), id="radial"),
+    ],
+)
+def test_use_psf_stage_and_model_pickle_roundtrip(
+    simple_survey_info: SurveyInfo,
+    make_workspace: Any,
+    run_stage_in_workspace: Any,
+    profile_factory: Callable[[], PSFProfile],
+) -> None:
+    """UsePSF stage and bound RadialPSFModel round-trip identically via stdlib pickle."""
+    stage = UsePSF(profile_factory())
+    work_orig = make_workspace(survey_info=simple_survey_info)
+    run_stage_in_workspace(work_orig, stage)
+    psf_model = work_orig._get_internal("psf")
     assert isinstance(psf_model, RadialPSFModel)
 
     restored_stage = pickle.loads(pickle.dumps(stage))
@@ -258,13 +285,22 @@ def test_use_psf_stage_workspace_compatibility_and_pickle(
     run_stage_in_workspace(work_restored, restored_stage)
     restored_model = work_restored._get_internal("psf")
     restored_direct = pickle.loads(pickle.dumps(psf_model))
+
     grid_spec = PSFGridSpec(shape=(21, 21), pixel_scale=0.2, oversampling=2, convolve_pixel=True)
     expected_render = psf_model.render(1, grid_spec)
     np.testing.assert_array_equal(restored_model.render(1, grid_spec), expected_render)
     np.testing.assert_array_equal(restored_direct.render(1, grid_spec), expected_render)
 
 
-@pytest.mark.parametrize("profile", [Gaussian(), Moffat(beta=2.5)])
+@pytest.mark.parametrize(
+    "profile_factory",
+    [
+        pytest.param(Gaussian, id="gaussian"),
+        pytest.param(lambda: Moffat(beta=2.5), id="moffat"),
+        pytest.param(Kolmogorov, id="kolmogorov"),
+        pytest.param(lambda: RadialPSF(eval_gaussian, r_max=15.0), id="radial"),
+    ],
+)
 @pytest.mark.parametrize(
     ("ny", "nx", "convolve_pixel", "impulses"),
     [
@@ -277,28 +313,35 @@ def test_psf_to_fourier_zero_centroid_shift_and_dc_gain(
     make_seeing_obstable: Callable[..., ObsTable],
     make_scene_grid: Callable[..., Any],
     assert_zero_shift_fft: Callable[..., None],
-    profile: PSFProfile,
+    profile_factory: Callable[[], PSFProfile],
     ny: int,
     nx: int,
     convolve_pixel: bool,
     impulses: tuple[tuple[int, int], ...],
 ) -> None:
     """psf_to_fourier preserves unit DC gain and <1e-12 px shift on square and non-square grids."""
-    psf = profile.bind(make_seeing_obstable(0.8))
+    psf = profile_factory().bind(make_seeing_obstable(0.8))
     grid = make_scene_grid(ny, nx)
     psf_fft = psf_to_fourier(psf, 0, grid, convolve_pixel=convolve_pixel)
     assert_zero_shift_fft(psf_fft, grid, impulses)
 
 
-@pytest.mark.parametrize("profile", [Gaussian(), Moffat(beta=2.5)])
+@pytest.mark.parametrize(
+    "profile_factory",
+    [
+        pytest.param(Gaussian, id="gaussian"),
+        pytest.param(lambda: Moffat(beta=2.5), id="moffat"),
+        pytest.param(Kolmogorov, id="kolmogorov"),
+    ],
+)
 def test_psf_to_fourier_clamps_support_on_compact_grid(
     make_seeing_obstable: Callable[..., ObsTable],
     make_scene_grid: Callable[..., Any],
     assert_zero_shift_fft: Callable[..., None],
-    profile: PSFProfile,
+    profile_factory: Callable[[], PSFProfile],
 ) -> None:
     """Compact even grid clamps odd PSF stamp to <= min(ny, nx) - 1 for auto and explicit sizes."""
-    psf = profile.bind(make_seeing_obstable(1.2))
+    psf = profile_factory().bind(make_seeing_obstable(1.2))
     grid = make_scene_grid(32, 32)
     psf_fft = psf_to_fourier(psf, 0, grid, convolve_pixel=True)
     assert_zero_shift_fft(psf_fft, grid, ((16, 16), (11, 21)))
