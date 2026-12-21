@@ -5,15 +5,27 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
+from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 
-from .._validation import require_nonempty_str
+from .._validation import require_float, require_nonempty_str
 from ..exceptions import CompatibilityError
-from ..sampler import check_psf_sigma_compatibility
+from ..sampler import check_psf_sigma_compatibility, sky_to_tangent
 from ..stages import StaticLightStage
 from ..workspace import Workspace
-from ._sersic import validate_galaxy_identifier
-from .grid import read_uniform_pixel_scale
+from ._render import StaticLightPlane, _ComponentJob, _GalaxyJob, _MorphParams
+from ._sersic import (
+    SERSIC_N_MAX,
+    SERSIC_N_MIN,
+    SERSIC_Q_MAX,
+    SERSIC_Q_MIN,
+    ParsedGalaxySchema,
+    parse_galaxy_columns,
+    validate_galaxy_identifier,
+)
+from .grid import build_scene_grid, read_uniform_pixel_scale
 
 __all__ = ["StaticLight"]
 
@@ -68,6 +80,77 @@ def _normalize_light_and_wrappers(
             f"StaticLight requires lens_wrappers entries for classes with 'lens' role: {missing_wrappers}."
         )
     return dict(sorted(normalized_light.items())), dict(sorted(resolved_wrappers.items()))
+
+
+def _survey_filter_names(obstable: ObsTable) -> tuple[str, ...]:
+    """Return sorted unique non-empty filter names from the live ``ObsTable['filter']`` column."""
+    if "filter" not in obstable:
+        return ()
+    raw = obstable["filter"]
+    if isinstance(raw, str):
+        return (raw,) if raw.strip() else ()
+    if isinstance(raw, pd.Series):
+        return tuple(sorted({str(v) for v in pd.unique(raw) if not pd.isna(v) and str(v).strip()}))
+    return ()
+
+
+def _deduplicate_group_truth_ids(class_comp_df: pd.DataFrame) -> list[int]:
+    """Return the first ``truth_id`` per unique ``group_id`` in canonical ``truth_id`` order."""
+    tids = class_comp_df["truth_id"].to_numpy(dtype=np.int64)
+    ordered = (
+        class_comp_df
+        if tids.size <= 1 or bool(np.all(tids[1:] >= tids[:-1]))
+        else class_comp_df.sort_values("truth_id", kind="mergesort")
+    )
+    first = ordered.drop_duplicates(subset=["group_id"], keep="first")
+    return [int(tid) for tid in first["truth_id"].tolist()]
+
+
+def _extract_role_center(
+    row: pd.Series, role: str, node_label: str, wrapper_node: str | None
+) -> tuple[float, float]:
+    """Extract and validate finite ``(ra, dec)`` [deg] center for a ``'sky'`` or ``'lens'`` galaxy."""
+    if role == "sky":
+        ra_col, dec_col = f"{node_label}.ra_gal", f"{node_label}.dec_gal"
+    else:
+        assert wrapper_node is not None
+        ra_col, dec_col = f"{wrapper_node}.lens_ra", f"{wrapper_node}.lens_dec"
+    ctx = f"{node_label} ({role})"
+    ra = require_float(row[ra_col], name=f"{ctx} {ra_col}")
+    dec = require_float(row[dec_col], name=f"{ctx} {dec_col}", min_val=-90.0, max_val=90.0)
+    return ra, dec
+
+
+def _extract_morph_params(row: pd.Series, cols: Mapping[str, str]) -> _MorphParams:
+    """Extract and validate one Sersic morphology parameter tuple from ``row``."""
+    return _MorphParams(
+        n=require_float(row[cols["n"]], name=cols["n"], min_val=SERSIC_N_MIN, max_val=SERSIC_N_MAX),
+        r_eff=require_float(row[cols["r_eff"]], name=cols["r_eff"], min_val=0.0, strict_min=True),
+        q=require_float(row[cols["q"]], name=cols["q"], min_val=SERSIC_Q_MIN, max_val=SERSIC_Q_MAX),
+        pa_deg=require_float(row[cols["pa"]], name=cols["pa"]),
+    )
+
+
+def _extract_component_jobs(row: pd.Series, schema: ParsedGalaxySchema) -> tuple[_ComponentJob, ...]:
+    """Extract validated ``_ComponentJob`` specs for every component of one galaxy row."""
+    jobs: list[_ComponentJob] = []
+    for comp in schema.components:
+        fluxes = {
+            band: require_float(row[col], name=col, min_val=0.0) for band, col in comp.flux_cols.items()
+        }
+        if comp.achromatic:
+            morph: _MorphParams | dict[str, _MorphParams] = _extract_morph_params(
+                row, {p: c for p, c in comp.morph_cols.items() if isinstance(c, str)}
+            )
+        else:
+            morph = {
+                band: _extract_morph_params(
+                    row, {p: c[band] if isinstance(c, dict) else c for p, c in comp.morph_cols.items()}
+                )
+                for band in comp.flux_cols
+            }
+        jobs.append(_ComponentJob(name=comp.name, fluxes=fluxes, morph=morph))
+    return tuple(jobs)
 
 
 def _build_param_patterns(
@@ -186,17 +269,68 @@ class StaticLight(StaticLightStage):
                 )
 
     def run(self, work: Workspace) -> None:
-        """Execute static galaxy light rendering for the scene.
+        """Build a lazy ``StaticLightPlane`` for all active ``'sky'`` and ``'lens'`` galaxies.
+
+        Reads ``work["components"]``, builds the deterministic north-up oversampled
+        :class:`~emulynx.images.SceneGrid`, deduplicates each class by ``group_id`` using
+        the first ``truth_id`` in canonical ascending order, validates finite fluxes,
+        morphology, and role centers, projects sky positions via ``sky_to_tangent``, and
+        writes a lazy :class:`~emulynx.images.StaticLightPlane` to ``work["static_light"]``
+        without importing optional ``[images]`` dependencies.
 
         Parameters
         ----------
         work : Workspace
-            Per-scene workspace supplying ``components`` and receiving ``static_light``.
+            Per-scene workspace supplying ``components``, ``survey_info``, and
+            ``stamp_size``, and receiving ``static_light``.
 
         Raises
         ------
-        NotImplementedError
-            Always raised until scene rendering is implemented.
+        KeyError
+            If a required galaxy flux, morphology, or role-center column is missing.
+        ValueError
+            If any galaxy flux, morphology parameter, or sky coordinate is non-finite or
+            out of bounds, or if a node's columns fail galaxy schema parsing.
+        CompatibilityError
+            If ``work.survey_info.obstable`` lacks valid uniform ``pixel_scale`` or PSF
+            metadata needed to build the scene grid.
         """
-        _ = work
-        raise NotImplementedError("StaticLight.run(work) is not yet implemented.")
+        components = work["components"]
+        grid = build_scene_grid(components, work.survey_info, stamp_size=work.stamp_size)
+        survey_bands = _survey_filter_names(work.survey_info.obstable)
+
+        jobs: list[_GalaxyJob] = []
+        for cls in sorted(self._light):
+            if cls not in components.params:
+                continue
+            cls_params = components.params[cls]
+            class_comp_df = components.components.loc[components.components["class_label"] == cls]
+            rep_tids = _deduplicate_group_truth_ids(class_comp_df)
+            if not rep_tids:
+                continue
+            role_map = self._light[cls]
+            wrapper = self._lens_wrappers.get(cls)
+            cols = [str(c) for c in cls_params.columns]
+            schemas = {node_label: parse_galaxy_columns(cols, node_label) for node_label in role_map}
+            for tid in rep_tids:
+                row = cls_params.loc[tid]
+                for node_label, role in role_map.items():
+                    ra, dec = _extract_role_center(row, role, node_label, wrapper)
+                    cx, cy = sky_to_tangent(ra, dec, grid.ra0, grid.dec0)
+                    jobs.append(
+                        _GalaxyJob(
+                            node_label=node_label,
+                            class_label=cls,
+                            role=role,
+                            cx=float(cx),
+                            cy=float(cy),
+                            components=_extract_component_jobs(row, schemas[node_label]),
+                        )
+                    )
+
+        work["static_light"] = StaticLightPlane(
+            grid=grid,
+            jobs=tuple(jobs),
+            survey_name=work.survey_info.survey_name,
+            survey_bands=survey_bands,
+        )
