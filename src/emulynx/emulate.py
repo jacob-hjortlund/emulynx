@@ -428,20 +428,16 @@ def _run_region_task(
         survey_name=task.survey_info.survey_name,
         obstable=task.survey_info.obstable,
     )
-    slicer = _SceneTableSlicer(region_components)
     shared_psf = GaussianPSFModel(task.survey_info.obstable)
-    scene_results: list[SceneExecutionResult] = [
-        task.emulator._run_scene_with_psf(
-            slicer.slice_scene(scene_truth_ids),
-            scene_id=scene_id,
-            region=task.region,
-            survey_info=task.survey_info,
-            sampler=sampler,
-            stage_dir=task.stage_dir,
-            default_psf=shared_psf,
-        )
-        for scene_id, scene_truth_ids in scene_entries
-    ]
+    scene_results: list[SceneExecutionResult] = task.emulator._run_scenes_with_psf(
+        region_components,
+        scene_entries,
+        region=task.region,
+        survey_info=task.survey_info,
+        sampler=sampler,
+        stage_dir=task.stage_dir,
+        default_psf=shared_psf,
+    )
     frame, payloads_by_stage = assemble_region_output(
         scene_results,
         declared_columns=task.emulator.declared_columns,
