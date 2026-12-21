@@ -15,11 +15,12 @@ from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 from scipy import integrate
 
-from .._validation import require_float
+from .._validation import require_float, require_int
 from ..exceptions import CompatibilityError
 from ..sampler import check_psf_sigma_compatibility
 from ..stages import PSFStage, StageScope
 from ..workspace import GaussianPSFModel, ProductSpec, PSFGridSpec, PSFModel, Workspace
+from .grid import PSF_SUPPORT_SIGMA_MULTIPLIER, SceneGrid
 
 __all__ = [
     "Gaussian",
@@ -27,6 +28,7 @@ __all__ = [
     "PSFProfile",
     "RadialPSFModel",
     "UsePSF",
+    "psf_to_fourier",
 ]
 
 _ADAPTIVE_MOMENT_RTOL: float = 1e-11
@@ -411,3 +413,74 @@ class UsePSF(PSFStage):
             Per-scene workspace receiving the bound :class:`PSFModel`.
         """
         work["psf"] = self._profile.bind(work.survey_info.obstable)
+
+
+def psf_to_fourier(
+    psf: PSFModel,
+    obs_idx: int,
+    grid: SceneGrid,
+    *,
+    convolve_pixel: bool = True,
+    stamp_half_px: int | None = None,
+) -> NDArray[np.complex128]:
+    """Render a visit PSF on a compact odd stamp and return its zero-shift ``rfft2``.
+
+    The PSF is rendered on an odd ``(2 * half + 1, 2 * half + 1)`` stamp clamped to
+    ``<= min(grid.ny, grid.nx) - 1``, placed centered on ``(grid.ny // 2, grid.nx // 2)``
+    in a zero-padded ``float64`` array, shifted via ``np.fft.ifftshift``, and transformed
+    with ``np.fft.rfft2``. On even-sized :class:`SceneGrid` instances this guarantees
+    exact zero centroid shift across spatial frequencies.
+
+    Parameters
+    ----------
+    psf : PSFModel
+        Bound PSF model providing ``effective_area(obs_idx)`` and ``render(obs_idx, spec)``.
+    obs_idx : int
+        Visit index into the survey's ``ObsTable``.
+    grid : SceneGrid
+        Even-sized north-up oversampled scene grid supplying target FFT geometry and scales.
+    convolve_pixel : bool, default True
+        Whether to convolve the PSF with the native detector pixel response once.
+    stamp_half_px : int or None, optional
+        Explicit PSF stamp half-width [oversampled pixels], clamped to
+        ``(min(grid.ny, grid.nx) - 1) // 2``. When ``None``, sized automatically from
+        ``PSF_SUPPORT_SIGMA_MULTIPLIER`` times the equal-effective-area Gaussian ``sigma``.
+
+    Returns
+    -------
+    numpy.ndarray of complex128
+        Read-only half-complex FFT array of shape ``(grid.ny, grid.nx // 2 + 1)`` with
+        unit DC gain at index ``(0, 0)``.
+
+    Raises
+    ------
+    TypeError
+        If ``stamp_half_px`` is provided and is not a non-boolean integer.
+    ValueError
+        If ``stamp_half_px`` is provided and is less than 1, or if ``psf.render`` fails.
+    """
+    max_half = (min(grid.ny, grid.nx) - 1) // 2
+    if stamp_half_px is None:
+        sigma_eq = math.sqrt(psf.effective_area(obs_idx) / (4.0 * math.pi)) * grid.native_pixel_scale
+        margin = grid.oversampling if convolve_pixel else 0
+        raw_half = max(1, math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * sigma_eq / grid.pixel_scale) + margin)
+        half = min(max_half, raw_half)
+    else:
+        half = min(require_int(stamp_half_px, name="stamp_half_px", min_val=1), max_half)
+
+    stamp_size = 2 * half + 1
+    stamp = psf.render(
+        obs_idx,
+        PSFGridSpec(
+            shape=(stamp_size, stamp_size),
+            pixel_scale=grid.native_pixel_scale,
+            oversampling=grid.oversampling,
+            convolve_pixel=convolve_pixel,
+        ),
+    )
+    padded = np.zeros(grid.shape, dtype=np.float64)
+    cy, cx = grid.ny // 2, grid.nx // 2
+    padded[cy - half : cy + half + 1, cx - half : cx + half + 1] = stamp
+    out = np.asarray(np.fft.rfft2(np.fft.ifftshift(padded)), dtype=np.complex128)
+    out.flags.writeable = False
+    return out

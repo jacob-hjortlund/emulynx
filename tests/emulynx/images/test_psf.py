@@ -13,7 +13,7 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx.exceptions import CompatibilityError
-from emulynx.images import Gaussian, Moffat, PSFProfile, RadialPSFModel, UsePSF
+from emulynx.images import Gaussian, Moffat, PSFProfile, RadialPSFModel, SceneGrid, UsePSF, psf_to_fourier
 from emulynx.sampler import compute_psf_sigma
 from emulynx.workspace import GaussianPSFModel, PSFGridSpec
 
@@ -189,3 +189,96 @@ def test_radial_psf_model_far_wings_match_midpoint_and_normalize() -> None:
     assert float(np.max(np.abs(img_conv[0, :] / img_conv[-1, :] - 1.0))) < 1e-12
     # Corner far-wing ratio to midpoint stays close (only differs by tiny global normalization shift).
     assert img_conv[0, 0] == pytest.approx(img_mid[0, 0], rel=2e-2)
+
+
+def _assert_zero_shift_fft(
+    psf_fft: np.ndarray,
+    grid: SceneGrid,
+    impulses: tuple[tuple[int, int], ...],
+) -> None:
+    """Assert read-only complex128 unit-DC zero-shift FFT across impulse positions."""
+    assert psf_fft.dtype == np.complex128
+    assert psf_fft.shape == (grid.ny, grid.nx // 2 + 1)
+    assert not psf_fft.flags.writeable
+    assert psf_fft[0, 0] == pytest.approx(1.0 + 0j, abs=1e-12)
+    assert float(np.max(np.abs(psf_fft.imag))) < 1e-12
+    for j0, i0 in impulses:
+        delta = np.zeros(grid.shape, dtype=np.float64)
+        delta[j0, i0] = 1.0
+        conv = np.fft.irfft2(np.fft.rfft2(delta) * psf_fft, s=grid.shape)
+        assert np.unravel_index(int(np.argmax(conv)), conv.shape) == (j0, i0)
+        assert float(conv.sum()) == pytest.approx(1.0, abs=1e-12)
+        dj = (np.arange(grid.ny, dtype=np.float64) - j0 + grid.ny // 2) % grid.ny - grid.ny // 2
+        di = (np.arange(grid.nx, dtype=np.float64) - i0 + grid.nx // 2) % grid.nx - grid.nx // 2
+        assert abs(float(np.sum(conv * dj[:, None]))) < 1e-12
+        assert abs(float(np.sum(conv * di[None, :]))) < 1e-12
+
+
+@pytest.mark.parametrize("profile", [Gaussian(), Moffat(beta=2.5)])
+def test_psf_to_fourier_zero_centroid_shift_and_dc_gain(profile: PSFProfile) -> None:
+    """psf_to_fourier preserves unit DC gain and gives <1e-12 px shift on centered and off-center impulses."""
+    table = pd.DataFrame({"ra": [180.0], "dec": [0.0], "time": [60000.0], "filter": ["r"], "seeing": [0.8]})
+    psf = profile.bind(ObsTable(table, pixel_scale=0.2, survey_name="fft_survey"))
+    grid = SceneGrid(
+        ra0=180.0,
+        dec0=0.0,
+        native_pixel_scale=0.2,
+        oversampling=2,
+        nx=128,
+        ny=128,
+        origin_i=-64,
+        origin_j=-64,
+        pad_native_px=0,
+    )
+    psf_fft = psf_to_fourier(psf, 0, grid, convolve_pixel=True)
+    _assert_zero_shift_fft(psf_fft, grid, ((64, 64), (41, 83)))
+
+
+@pytest.mark.parametrize("profile", [Gaussian(), Moffat(beta=2.5)])
+def test_psf_to_fourier_clamps_support_on_compact_grid(profile: PSFProfile) -> None:
+    """Compact even grid clamps odd PSF stamp to <= min(ny, nx) - 1 and validates stamp_half_px."""
+    table = pd.DataFrame({"ra": [180.0], "dec": [0.0], "time": [60000.0], "filter": ["r"], "seeing": [1.2]})
+    psf = profile.bind(ObsTable(table, pixel_scale=0.2, survey_name="compact_fft_survey"))
+    grid = SceneGrid(
+        ra0=180.0,
+        dec0=0.0,
+        native_pixel_scale=0.2,
+        oversampling=2,
+        nx=32,
+        ny=32,
+        origin_i=-16,
+        origin_j=-16,
+        pad_native_px=0,
+    )
+    psf_fft = psf_to_fourier(psf, 0, grid, convolve_pixel=True)
+    _assert_zero_shift_fft(psf_fft, grid, ((16, 16), (11, 21)))
+    # Wide seeing (6 * sigma_eq / 0.1 ~ 31 px) and explicit stamp_half_px=40 both clamp to max_half=15.
+    np.testing.assert_array_equal(
+        psf_fft, psf_to_fourier(psf, 0, grid, convolve_pixel=True, stamp_half_px=15)
+    )
+    np.testing.assert_array_equal(
+        psf_fft, psf_to_fourier(psf, 0, grid, convolve_pixel=True, stamp_half_px=40)
+    )
+
+
+@pytest.mark.parametrize(
+    ("bad_half", "exc_type"),
+    [(0, ValueError), (-1, ValueError), (True, TypeError), (False, TypeError)],
+)
+def test_psf_to_fourier_rejects_invalid_stamp_half_px(bad_half: Any, exc_type: type[Exception]) -> None:
+    """psf_to_fourier rejects non-positive and boolean stamp_half_px."""
+    table = pd.DataFrame({"ra": [180.0], "dec": [0.0], "time": [60000.0], "filter": ["r"], "seeing": [0.8]})
+    psf = Gaussian().bind(ObsTable(table, pixel_scale=0.2, survey_name="bad_half_survey"))
+    grid = SceneGrid(
+        ra0=180.0,
+        dec0=0.0,
+        native_pixel_scale=0.2,
+        oversampling=2,
+        nx=32,
+        ny=32,
+        origin_i=-16,
+        origin_j=-16,
+        pad_native_px=0,
+    )
+    with pytest.raises(exc_type):
+        psf_to_fourier(psf, 0, grid, stamp_half_px=bad_half)

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from .psf import PSFProfile as PSFProfile
     from .psf import RadialPSFModel as RadialPSFModel
     from .psf import UsePSF as UsePSF
+    from .psf import psf_to_fourier as psf_to_fourier
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Gaussian": (".psf", "Gaussian"),
@@ -24,6 +25,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "UsePSF": (".psf", "UsePSF"),
     "build_scene_grid": (".grid", "build_scene_grid"),
     "compute_scene_reference": (".grid", "compute_scene_reference"),
+    "psf_to_fourier": (".psf", "psf_to_fourier"),
 }
 
 __all__: list[str] = sorted(_LAZY_EXPORTS)
