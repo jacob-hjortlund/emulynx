@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 
 import emulynx
+from emulynx.batch import BatchContext, BatchWorkspace
 from emulynx.sampler import KeyedSampler
 from emulynx.vetting import (
     ConstantVettingModel,
@@ -57,6 +58,8 @@ def test_top_level_exports() -> None:
         "KeyedSampler",
         "AssociationStage",
         "BaseVettingStage",
+        "BatchContext",
+        "BatchWorkspace",
         "CandidatesStage",
         "DetectionStage",
         "ForcedPhotometryStage",
@@ -91,6 +94,8 @@ def test_top_level_exports() -> None:
         "VisitContext",
         "Workspace",
     }
+    assert emulynx.BatchContext is BatchContext
+    assert emulynx.BatchWorkspace is BatchWorkspace
     assert emulynx.KeyedSampler is KeyedSampler
     assert emulynx.ConstantVettingModel is ConstantVettingModel
     assert emulynx.DetectionDraws is DetectionDraws

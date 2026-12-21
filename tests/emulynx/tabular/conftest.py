@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
-from lightcurvelynx.astro_utils.passbands import Passband, PassbandGroup
+from lightcurvelynx.astro_utils.passbands import PassbandGroup
 from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
 from lightcurvelynx.noise_models.base_noise_models import ConstantFluxNoiseModel, FluxNoiseModel
 from lightcurvelynx.obstable.obs_table import ObsTable
@@ -24,28 +24,8 @@ from emulynx.stages import DetectionStage, SceneStage, Stage
 from emulynx.workspace import Workspace
 
 
-def _build_passbands(filters: Sequence[str] = ("g", "r", "i", "z"), *, survey: str = "test") -> PassbandGroup:
-    """Create lightweight top-hat passbands for tabular stage tests."""
-    return PassbandGroup(
-        [
-            Passband(
-                np.array([[4000.0 + i * 1000.0, 1.0], [5000.0 + i * 1000.0, 1.0]]),
-                survey=survey,
-                filter_name=f,
-            )
-            for i, f in enumerate(filters)
-        ]
-    )
-
-
 @pytest.fixture
-def make_passbands() -> Callable[..., PassbandGroup]:
-    """Return a factory creating lightweight top-hat ``PassbandGroup`` objects."""
-    return _build_passbands
-
-
-@pytest.fixture
-def make_tabular_survey() -> Callable[..., SurveyInfo]:
+def make_tabular_survey(make_passbands: Callable[..., PassbandGroup]) -> Callable[..., SurveyInfo]:
     """Return a factory building synthetic photometric ``SurveyInfo`` objects for tabular tests."""
 
     def _factory(
@@ -94,7 +74,7 @@ def make_tabular_survey() -> Callable[..., SurveyInfo]:
         nm = ConstantFluxNoiseModel(noise_level) if noise_model is None else noise_model
         return SurveyInfo(
             obstable=obstable,
-            passbands=_build_passbands(tuple(dict.fromkeys(filters)), survey=survey_name),
+            passbands=make_passbands(tuple(dict.fromkeys(filters)), survey=survey_name),
             noise_model=nm,
             survey_name=survey_name,
         )

@@ -23,7 +23,9 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedDtype, NestedFrame
 
+from emulynx.batch import BatchWorkspace
 from emulynx.components import ComponentTable, build_component_table
+from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.sampler import KeyedSampler
 from emulynx.stages import Stage
 from emulynx.workspace import STANDARD_PRODUCTS, SceneContext, VisitContext, Workspace
@@ -341,15 +343,96 @@ def run_stage_in_workspace() -> Callable[..., None]:
     return _run_stage_in_workspace
 
 
-def _make_test_passbands(filters: Sequence[str] = ("g", "r", "i", "z")) -> PassbandGroup:
+def _seed_batch_workspace(batch: BatchWorkspace, products: Mapping[str, Any]) -> None:
+    """Seed ``products`` onto ``batch`` via a temporary stage write scope."""
+    writes = frozenset(products.keys())
+    with batch._stage_scope(0, Stage(), reads=frozenset(), writes=writes):
+        for name, value in products.items():
+            batch[name] = value
+
+
+@pytest.fixture
+def seed_batch_workspace() -> Callable[[BatchWorkspace, Mapping[str, Any]], None]:
+    """Return a helper seeding products onto a ``BatchWorkspace`` via a temporary write scope."""
+    return _seed_batch_workspace
+
+
+def _make_counting_stage(
+    base_cls: type[Stage], counter: dict[str, int], key: str, *args: Any, **kwargs: Any
+) -> Stage:
+    """Instantiate a dynamic subclass of ``base_cls`` counting ``run_batch`` and ``run`` calls."""
+
+    class _CountingStage(base_cls):  # type: ignore[valid-type, misc]
+        def run_batch(self, batch: BatchWorkspace) -> None:
+            counter[f"{key}_batch"] = counter.get(f"{key}_batch", 0) + 1
+            super().run_batch(batch)
+
+        def run(self, work: Workspace) -> None:
+            counter[f"{key}_run"] = counter.get(f"{key}_run", 0) + 1
+            super().run(work)
+
+    _CountingStage.__name__ = f"_Counting{base_cls.__name__}"
+    return _CountingStage(*args, **kwargs)
+
+
+@pytest.fixture
+def make_counting_stage() -> Callable[..., Stage]:
+    """Return a factory wrapping a ``Stage`` subclass to count ``run_batch`` and ``run`` calls."""
+    return _make_counting_stage
+
+
+def _spy_stage_counts(
+    monkeypatch: pytest.MonkeyPatch, emu: PipelineEmulator
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Wrap eager stages on ``emu`` to record ``run_batch`` and ``run`` call counts by class name."""
+    batch_calls: dict[str, int] = {}
+    loop_calls: dict[str, int] = {}
+    for st in emu.stages[1:]:
+        if st.on_demand:
+            continue
+        name = st.__class__.__name__
+        orig_r, orig_b = st.run, st.run_batch
+
+        def _wr(work: Workspace, _fn: Callable[[Workspace], None] = orig_r, _n: str = name) -> None:
+            loop_calls[_n] = loop_calls.get(_n, 0) + 1
+            _fn(work)
+
+        def _wb(
+            batch: BatchWorkspace, _fn: Callable[[BatchWorkspace], None] = orig_b, _n: str = name
+        ) -> None:
+            batch_calls[_n] = batch_calls.get(_n, 0) + 1
+            _fn(batch)
+
+        monkeypatch.setattr(st, "run", _wr)
+        monkeypatch.setattr(st, "run_batch", _wb)
+    return batch_calls, loop_calls
+
+
+@pytest.fixture
+def spy_stage_counts() -> Callable[
+    [pytest.MonkeyPatch, PipelineEmulator], tuple[dict[str, int], dict[str, int]]
+]:
+    """Return a helper wrapping eager stages on an emulator to record batch and loop call counts."""
+    return _spy_stage_counts
+
+
+def _make_test_passbands(
+    filters: Sequence[str] = ("g", "r", "i", "z"), *, survey: str = "test"
+) -> PassbandGroup:
     """Build lightweight top-hat passbands for unit-test ``SurveyInfo`` fixtures."""
     pbs = [
         Passband(
-            np.array([[4000.0 + i * 1000.0, 1.0], [5000.0 + i * 1000.0, 1.0]]), survey="test", filter_name=f
+            np.array([[4000.0 + i * 1000.0, 1.0], [5000.0 + i * 1000.0, 1.0]]), survey=survey, filter_name=f
         )
         for i, f in enumerate(filters)
     ]
     return PassbandGroup(pbs)
+
+
+@pytest.fixture
+def make_passbands() -> Callable[..., PassbandGroup]:
+    """Return a factory building lightweight top-hat passband groups."""
+    return _make_test_passbands
 
 
 @pytest.fixture

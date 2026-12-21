@@ -1,6 +1,7 @@
 """Survey-neutral alert and catalog emulation framework stacked on ``lightcurvelynx``."""
 
 from ._version import __version__
+from .batch import BatchContext, BatchWorkspace
 from .components import DEFAULT_CLASS_LABEL, ClassRound, ComponentTable, SimulationRounds
 from .emulate import emulate_products, get_default_emulator, register_default_emulator
 from .exceptions import (
@@ -56,6 +57,8 @@ __all__ = [
     "DEFAULT_CLASS_LABEL",
     "AssociationStage",
     "BaseVettingStage",
+    "BatchContext",
+    "BatchWorkspace",
     "CandidatesStage",
     "ClassRound",
     "ColumnSpec",

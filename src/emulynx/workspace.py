@@ -520,6 +520,31 @@ class VisitContext:
     sigma_f: Callable[[ArrayLike], NDArray[np.float64]] | None
 
 
+def _extract_col_value(ser: pd.Series, index: pd.Index | None = None) -> Any:
+    """Return bare NumPy/Extension array for ``ser``, preserving ``object`` dtype on ``index``."""
+    if ser.dtype == object:
+        return pd.Series(ser.to_numpy(copy=False), dtype=object, index=index, copy=False)
+    return ser.to_numpy(copy=False) if isinstance(ser.dtype, np.dtype) else ser.array
+
+
+def _replace_frame_columns(
+    df: pd.DataFrame,
+    replacements: Mapping[str, Any],
+    *,
+    target_index: pd.Index | None = None,
+) -> pd.DataFrame:
+    """Build a fresh isolated DataFrame replacing or appending ``replacements`` in one shot."""
+    idx = df.index if target_index is None else target_index
+    data: dict[str, Any] = {
+        col: (replacements[col] if col in replacements else _extract_col_value(df[col], idx))
+        for col in df.columns
+    }
+    for col, val in replacements.items():
+        if col not in data:
+            data[col] = val
+    return pd.DataFrame(data, index=idx, copy=True)
+
+
 def _normalize_arrow_cell(val: Any) -> Any:
     """Convert NumPy arrays, pandas containers, or PyArrow scalars cleanly for ``pa.array``."""
     if isinstance(val, pa.Scalar):
@@ -1276,6 +1301,60 @@ class SceneHistory:
         self._det_summary_err: Exception | None = None
         self._col_buffers: dict[str, _ColumnBuffer] = {}
         self._col_cache: dict[tuple[str, ...], tuple[int, pd.DataFrame]] = {}
+
+    @classmethod
+    def _from_batched_frames(
+        cls,
+        det_df: pd.DataFrame | None,
+        forced_df: pd.DataFrame | None,
+    ) -> SceneHistory:
+        """Construct a ``SceneHistory`` directly from pre-materialized per-scene frames."""
+        hist = cls()
+        if det_df is not None and len(det_df) > 0:
+            hist._det_chunks = [det_df]
+            hist._det_extras = [{}]
+            hist._det_homogeneous = True
+            hist._det_count = len(det_df)
+            hist._det_cache = det_df
+            hist._det_cache_n = 1
+            mjd_arr = coerce_float64_array(det_df["mjd"], name="history.detections.mjd")
+            hist._det_mjd_sorted = not bool(np.any(mjd_arr[1:] < mjd_arr[:-1]))
+            hist._det_last_mjd = float(mjd_arr[-1])
+            if "local_object_id" in det_df.columns:
+                try:
+                    det_oids, valid_mask = _extract_nonnull_int64(
+                        det_df["local_object_id"], name="history.detections.local_object_id"
+                    )
+                except Exception as exc:
+                    hist._det_summary_err = exc
+                else:
+                    if det_oids.size > 0:
+                        valid_mjds = mjd_arr if valid_mask is None else mjd_arr[valid_mask]
+                        order = np.argsort(det_oids, kind="mergesort")
+                        s_oids = det_oids[order]
+                        s_mjds = valid_mjds[order]
+                        uniq, starts, counts = np.unique(s_oids, return_index=True, return_counts=True)
+                        firsts = np.minimum.reduceat(s_mjds, starts)
+                        lasts = np.maximum.reduceat(s_mjds, starts)
+                        hist._det_summary = {
+                            int(u): (int(c), float(f), float(last_m))
+                            for u, c, f, last_m in zip(
+                                uniq.tolist(),
+                                counts.tolist(),
+                                firsts.tolist(),
+                                lasts.tolist(),
+                                strict=True,
+                            )
+                        }
+
+        if forced_df is not None and len(forced_df) > 0:
+            hist._forced_chunks = [forced_df]
+            hist._forced_extras = [{}]
+            hist._forced_homogeneous = True
+            hist._forced_cache = forced_df
+            hist._forced_cache_n = 1
+
+        return hist
 
     def _detections_view(self) -> pd.DataFrame:
         """Return the cached archived detections DataFrame without copying (internal use)."""

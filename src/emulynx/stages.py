@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 import pandas as pd
@@ -19,7 +19,11 @@ from ._validation import (
     require_int,
     series_to_int64,
 )
+from .batch import _method_owner
 from .exceptions import CompatibilityError, WorkspaceAccessError
+
+if TYPE_CHECKING:
+    from .batch import BatchContext, BatchWorkspace
 from .hats_io import DEFAULT_MAX_HATS_ORDER, MAX_HATS_ORDER
 from .workspace import (
     _DETECTION_FLOAT_COLUMNS,
@@ -223,6 +227,54 @@ class Stage:
     columns: tuple[ColumnSpec, ...] = ()
     params: Mapping[str, tuple[str, ...]] = {}
     group_invariant_params: Mapping[str, tuple[str, ...]] = {}
+    _batch_guarded_methods: ClassVar[tuple[str, ...]] = ("run",)
+
+    def can_run_batch(self, ctx: BatchContext) -> bool:
+        """Return True if this stage implements a batch-compatible ``run_batch`` for ``ctx``.
+
+        Parameters
+        ----------
+        ctx : BatchContext
+            Read-only batch execution context describing the active chunk and survey.
+
+        Returns
+        -------
+        bool
+            True if the most-derived ``run_batch`` definition on ``type(self)`` is a
+            subclass of every guarded method owner in ``_batch_guarded_methods``.
+        """
+        _ = ctx
+        cls = type(self)
+        batch_owner = _method_owner(cls, "run_batch")
+        if batch_owner is None or batch_owner is Stage:
+            return False
+        for method_name in cls._batch_guarded_methods:
+            owner = _method_owner(cls, method_name)
+            if owner is not None and not issubclass(batch_owner, owner):
+                return False
+        return True
+
+    def run_batch(self, batch: BatchWorkspace) -> None:
+        """Execute this stage in batch across multiple one-component scenes and visits.
+
+        Batched visit-lifetime tabular products carry ``("scene_id", "obs_idx")`` columns
+        identifying each row's scene and visit in chunk chronological order (preserving
+        within-visit row order). Random draws and collision-disambiguation keys must be
+        scoped strictly per ``(scene_id, obs_idx)`` (never keyed by ``scene_id``). Batched
+        execution does not expose ``defer_payload`` or ``add_nested_rows``; stages declaring
+        nested tables or requiring deferred payloads execute through the per-scene loop.
+
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded multi-scene, multi-visit batch workspace for the active chunk.
+
+        Raises
+        ------
+        NotImplementedError
+            Always raised unless overridden by a batch-capable subclass.
+        """
+        raise NotImplementedError(f"{self.__class__.__name__}.run_batch(batch) is not implemented.")
 
     def resolve_columns(self, *, stamp_size: int) -> tuple[ColumnSpec, ...]:
         """Return concrete ``ColumnSpec`` declarations for this stage given ``stamp_size``.
