@@ -15,6 +15,7 @@ from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import ArrayLike, NDArray
 
 from ._validation import (
+    _isin_sorted_int64,
     _sorted_run_spans,
     coerce_float64_array,
     coerce_int64_array,
@@ -51,6 +52,9 @@ from .workspace import (
     SceneHistory,
     VisitContext,
     Workspace,
+    _apply_obj_coord_fill,
+    _extract_nonnull_int64,
+    _missing_coord_mask,
     _PendingPayload,
 )
 
@@ -627,16 +631,14 @@ def _slice_chunk_single_scene(
 
 
 def _index_handoff_products(
-    batch: BatchWorkspace,
-    handoff_products: Sequence[str],
+    products: Mapping[str, Any],
     ctx: BatchContext,
+    *,
+    filter_scene_ids: NDArray[np.int64] | None = None,
 ) -> dict[str, _HandoffProductIndex | None]:
     """Index written batched visit-lifetime handoff products once per chunk by observation position."""
     indexed: dict[str, _HandoffProductIndex | None] = {}
-    for prod in handoff_products:
-        val = batch._raw_product_or_unset(prod)
-        if val is _UNSET:
-            continue
+    for prod, val in products.items():
         if val is None:
             indexed[prod] = None
             continue
@@ -652,6 +654,14 @@ def _index_handoff_products(
         if len(val) == 0:
             indexed[prod] = _HandoffProductIndex(empty_tmpl, None, None)
             continue
+        if filter_scene_ids is not None:
+            row_sids = series_to_int64(val["scene_id"], name=f"{prod}.scene_id")
+            keep_f = _isin_sorted_int64(row_sids, filter_scene_ids)
+            if not bool(keep_f.any()):
+                indexed[prod] = _HandoffProductIndex(empty_tmpl, None, None)
+                continue
+            if not bool(keep_f.all()):
+                val = val.iloc[np.flatnonzero(keep_f)].reset_index(drop=True)
         obs_pos = ctx._obs_positions_for_rows(val["scene_id"], val["obs_idx"])
         if bool(np.any(obs_pos < 0)):
             raise ValueError(
@@ -705,18 +715,92 @@ def _attach_batched_frame_mjd_filter(
     return out, obs_pos
 
 
-def _fill_batched_obj_coords(det_df: pd.DataFrame) -> None:
-    """Attach ``NaN`` ``obj_ra``/``obj_dec`` columns on stateless batched detections if absent."""
+def _lookup_obj_coords_for_dets(
+    det_slots: NDArray[np.int64],
+    det_oids: NDArray[np.int64],
+    objs_df: pd.DataFrame,
+    ctx: BatchContext,
+) -> tuple[NDArray[np.bool_], NDArray[np.float64], NDArray[np.float64]]:
+    """Vectorized lookup of ``objects.(ra, dec)`` for ``(det_slots, det_oids)`` keeping last duplicate."""
+    obj_slots = ctx._scene_slots(objs_df["scene_id"])
+    obj_oids = series_to_int64(objs_df["local_object_id"], name="objects.local_object_id")
+    obj_ra = coerce_float64_array(objs_df["ra"], name="objects.ra")
+    obj_dec = coerce_float64_array(objs_df["dec"], name="objects.dec")
+    obj_mi = pd.MultiIndex.from_arrays([obj_slots, obj_oids])
+    if not obj_mi.is_unique:
+        keep = ~obj_mi.duplicated(keep="last")
+        obj_mi, obj_ra, obj_dec = obj_mi[keep], obj_ra[keep], obj_dec[keep]
+    pos = obj_mi.get_indexer(pd.MultiIndex.from_arrays([det_slots, det_oids]))
+    matched = pos >= 0
+    mpos = pos[matched]
+    return np.asarray(matched, dtype=np.bool_), obj_ra[mpos], obj_dec[mpos]
+
+
+def _fill_batched_obj_coords(
+    det_df: pd.DataFrame,
+    det_obs_pos: NDArray[np.int64],
+    objs_raw: Any,
+    ctx: BatchContext,
+) -> None:
+    """Attach or fill missing ``obj_ra``/``obj_dec`` on batched detections from ``objects.(ra, dec)``."""
     n_det = len(det_df)
-    if "obj_ra" not in det_df.columns:
-        det_df["obj_ra"] = np.full(n_det, np.nan, dtype=np.float64)
-    if "obj_dec" not in det_df.columns:
-        det_df["obj_dec"] = np.full(n_det, np.nan, dtype=np.float64)
+    has_ra, has_dec = "obj_ra" in det_df.columns, "obj_dec" in det_df.columns
+
+    def _fill_absent_nan() -> None:
+        if not has_ra:
+            det_df["obj_ra"] = np.full(n_det, np.nan, dtype=np.float64)
+        if not has_dec:
+            det_df["obj_dec"] = np.full(n_det, np.nan, dtype=np.float64)
+
+    if (
+        not isinstance(objs_raw, pd.DataFrame)
+        or len(objs_raw) == 0
+        or "local_object_id" not in det_df.columns
+        or not {"scene_id", "local_object_id", "ra", "dec"}.issubset(objs_raw.columns)
+    ):
+        _fill_absent_nan()
+        return
+
+    need_ra = _missing_coord_mask(det_df["obj_ra"]) if has_ra else None
+    need_dec = _missing_coord_mask(det_df["obj_dec"]) if has_dec else None
+    want_ra = (not has_ra) or bool(need_ra is not None and need_ra.any())
+    want_dec = (not has_dec) or bool(need_dec is not None and need_dec.any())
+    if not (want_ra or want_dec):
+        return
+
+    det_oids, valid_oid = _extract_nonnull_int64(det_df["local_object_id"], name="detections.local_object_id")
+    if det_oids.size == 0:
+        _fill_absent_nan()
+        return
+
+    det_slots_all = ctx._obs_scene_slots[det_obs_pos]
+    det_slots = det_slots_all if valid_oid is None else det_slots_all[valid_oid]
+    matched, fill_ra, fill_dec = _lookup_obj_coords_for_dets(det_slots, det_oids, objs_raw, ctx)
+    if not bool(matched.any()):
+        _fill_absent_nan()
+        return
+
+    rows = np.flatnonzero(matched) if valid_oid is None else np.flatnonzero(valid_oid)[matched]
+    out_ra, out_dec = _apply_obj_coord_fill(
+        det_df,
+        has_ra=has_ra,
+        has_dec=has_dec,
+        need_ra=need_ra,
+        need_dec=need_dec,
+        rows=rows,
+        fill_ra=fill_ra,
+        fill_dec=fill_dec,
+    )
+    if out_ra is not None:
+        det_df["obj_ra"] = out_ra
+    if out_dec is not None:
+        det_df["obj_dec"] = out_dec
 
 
 def _attach_batched_history_extras(
     det_raw: Any,
     forced_raw: Any,
+    objs_raw: Any,
     ctx: BatchContext,
 ) -> tuple[pd.DataFrame | None, NDArray[np.int64] | None, pd.DataFrame | None, NDArray[np.int64] | None]:
     """Validate, chronologically order, and attach history extra columns on final chunk frames."""
@@ -727,7 +811,7 @@ def _attach_batched_history_extras(
             raise TypeError(f"Batched detections must be a DataFrame or None, got {type(det_raw).__name__}.")
         if len(det_raw) > 0:
             det_mat, det_obs_pos = _attach_batched_frame_mjd_filter(det_raw, ctx, label="detections")
-            _fill_batched_obj_coords(det_mat)
+            _fill_batched_obj_coords(det_mat, det_obs_pos, objs_raw, ctx)
 
     forced_mat: pd.DataFrame | None = None
     forced_obs_pos: NDArray[np.int64] | None = None
@@ -738,6 +822,32 @@ def _attach_batched_history_extras(
             forced_mat, forced_obs_pos = _attach_batched_frame_mjd_filter(forced_raw, ctx, label="forced")
 
     return det_mat, det_obs_pos, forced_mat, forced_obs_pos
+
+
+def _group_scene_table(
+    raw: Any,
+    ctx: BatchContext,
+    *,
+    label: str,
+) -> tuple[pd.DataFrame | None, dict[int, tuple[int, int]], tuple[str, ...]]:
+    """Validate and group a scene-lifetime DataFrame by chunk scene slot preserving row order."""
+    if raw is None:
+        return None, {}, ()
+    if not isinstance(raw, pd.DataFrame):
+        raise TypeError(f"Batched {label} must be a DataFrame or None, got {type(raw).__name__}.")
+    arrow_cols = _arrow_columns(raw)
+    if len(raw) == 0:
+        return raw, {}, arrow_cols
+    if "scene_id" not in raw.columns:
+        raise ValueError(f"Batched {label} table must contain 'scene_id' column.")
+    row_slots = ctx._scene_slots(raw["scene_id"])
+    if row_slots.size > 1 and not bool(np.all(row_slots[1:] >= row_slots[:-1])):
+        order = np.argsort(row_slots, kind="mergesort")
+        sorted_df = raw.iloc[order].reset_index(drop=True)
+        row_slots = row_slots[order]
+    else:
+        sorted_df = raw if has_default_range_index(raw.index) else raw.reset_index(drop=True)
+    return sorted_df, _span_map(row_slots), arrow_cols
 
 
 def _scene_spans_from_obs_pos(obs_pos: NDArray[np.int64], ctx: BatchContext) -> dict[int, tuple[int, int]]:
@@ -1156,7 +1266,7 @@ class PipelineEmulator:
             target_visit_block_idx, p_handoff, handoff_index, handoff_ctx, handoff_slot = handoff
             obs_offset = int(handoff_ctx.scene_obs_offsets[handoff_slot])
             n_vis = len(visit_contexts)
-            if handoff_ctx._obs_is_chronological:
+            if bool(handoff_ctx._scene_is_chronological[handoff_slot]):
                 visit_obs_pos = np.arange(obs_offset, obs_offset + n_vis, dtype=np.int64)
             else:
                 visit_obs_arr = np.array([v.obs_idx for v in visit_contexts], dtype=np.int64)
@@ -1209,8 +1319,8 @@ class PipelineEmulator:
 
     def _plan_visit_block_batch(
         self, visit_block: StageBlock, ctx: BatchContext
-    ) -> tuple[list[tuple[int, Stage, _StageMeta]], int, list[str]]:
-        """Discover the maximal stateless batchable prefix and required handoff products."""
+    ) -> tuple[list[tuple[int, Stage, _StageMeta]], int, int, list[str]]:
+        """Discover maximal stateless prefix, all-or-nothing stateful suffix, and handoff products."""
         eager_stages: list[tuple[int, Stage, _StageMeta]] = []
         on_demand_stages: list[tuple[int, Stage, _StageMeta]] = []
         for idx, stage in visit_block.stages:
@@ -1235,6 +1345,32 @@ class PipelineEmulator:
             else:
                 break
 
+        p_batch_end = p_stateless
+        if len(self._blocks) == 1 and p_stateless < len(eager_stages):
+            avail: set[str] = {"components", "history"} | prefix_visit_writes
+            suffix_ok = True
+            seen_history_reader = False
+            seen_scene_writer = False
+            for _, stage, meta in eager_stages[p_stateless:]:
+                self_scene_writes = {p for p in meta.writes if self._product_lifetimes.get(p) == "scene"}
+                if (
+                    not stage.can_run_batch(ctx)
+                    or not (meta.reads <= (avail | self_scene_writes))
+                    or (
+                        "detections" in meta.writes
+                        and (seen_history_reader or (seen_scene_writer and not self_scene_writes))
+                    )
+                ):
+                    suffix_ok = False
+                    break
+                avail.update(meta.writes)
+                if "history" in meta.reads:
+                    seen_history_reader = True
+                if self_scene_writes:
+                    seen_scene_writer = True
+            if suffix_ok:
+                p_batch_end = len(eager_stages)
+
         remainder_reads: set[str] = set()
         for _, _, meta in eager_stages[p_stateless:]:
             remainder_reads.update(meta.reads)
@@ -1243,7 +1379,7 @@ class PipelineEmulator:
         handoff_products = sorted(
             (prefix_visit_writes & remainder_reads) | (prefix_visit_writes & {"detections", "forced"})
         )
-        return eager_stages, p_stateless, handoff_products
+        return eager_stages, p_stateless, p_batch_end, handoff_products
 
     def _materialize_batched_results(
         self,
@@ -1253,10 +1389,30 @@ class PipelineEmulator:
         slice_meta: tuple[
             NDArray[Any], NDArray[np.int64], tuple[str, ...], tuple[str, ...], dict[str, tuple[str, ...]]
         ],
-    ) -> list[SceneExecutionResult]:
-        """Materialize ``SceneExecutionResult`` objects directly from completed stateless batch products."""
+    ) -> dict[int, SceneExecutionResult]:
+        """Materialize ``SceneExecutionResult`` objects for surviving active scenes in ``batch``."""
+        active_sids = batch.active_scene_ids
+        if active_sids.size == 0:
+            return {}
+        active_slots = ctx._scene_slots(active_sids)
+
+        objs_val = batch._raw_product("objects")
+        objs_sorted, obj_spans, obj_arrow = _group_scene_table(objs_val, ctx, label="objects")
+        empty_obj_tmpl: pd.DataFrame | None = None
+        if objs_sorted is not None:
+            init_obj_tmpl = batch._initial_empty_objects
+            tmpl_src = objs_sorted if init_obj_tmpl is None else init_obj_tmpl
+            empty_obj_tmpl = _owned_slice(tmpl_src, 0, 0, arrow_cols=_arrow_columns(tmpl_src))
+
+        links_sorted, link_spans, link_arrow = _group_scene_table(
+            batch._raw_product("detection_links"), ctx, label="detection_links"
+        )
+        empty_links_tmpl = (
+            None if links_sorted is None else _owned_slice(links_sorted, 0, 0, arrow_cols=link_arrow)
+        )
+
         det_mat, det_obs_pos, forced_mat, forced_obs_pos = _attach_batched_history_extras(
-            batch._raw_product("detections"), batch._raw_product("forced"), ctx
+            batch._raw_product("detections"), batch._raw_product("forced"), objs_val, ctx
         )
         det_spans = _scene_spans_from_obs_pos(det_obs_pos, ctx) if det_obs_pos is not None else {}
         forced_spans = _scene_spans_from_obs_pos(forced_obs_pos, ctx) if forced_obs_pos is not None else {}
@@ -1264,9 +1420,10 @@ class PipelineEmulator:
         forced_arrow = _arrow_columns(forced_mat) if forced_mat is not None else ()
 
         offsets = ctx.scene_obs_offsets
-        out: list[SceneExecutionResult] = []
-        for slot in range(ctx.n_scenes):
+        out: dict[int, SceneExecutionResult] = {}
+        for slot in active_slots.tolist():
             sid = int(ctx.scene_ids[slot])
+            has_visits = int(offsets[slot + 1]) > int(offsets[slot])
             scene_ct = _slice_chunk_single_scene(chunk_ct, offsets, slot, slice_meta)
 
             d_span = det_spans.get(slot)
@@ -1281,18 +1438,133 @@ class PipelineEmulator:
                 if f_span is None or forced_mat is None
                 else _owned_slice(forced_mat, f_span[0], f_span[1], arrow_cols=forced_arrow)
             )
-            out.append(
-                SceneExecutionResult(
-                    scene_id=sid,
-                    components=scene_ct,
-                    objects=None,
-                    detection_links=None,
-                    history=SceneHistory._from_batched_frames(det_s, forced_s),
-                    nested_rows={},
-                    deferred_payloads=[],
+            o_span = obj_spans.get(slot)
+            if o_span is not None and objs_sorted is not None:
+                obj_s: pd.DataFrame | None = _owned_slice(
+                    objs_sorted, o_span[0], o_span[1], arrow_cols=obj_arrow
                 )
+            elif empty_obj_tmpl is not None and has_visits:
+                obj_s = empty_obj_tmpl.copy(deep=True)
+            else:
+                obj_s = None
+
+            l_span = link_spans.get(slot)
+            if l_span is not None and links_sorted is not None:
+                links_s: pd.DataFrame | None = _owned_slice(
+                    links_sorted, l_span[0], l_span[1], arrow_cols=link_arrow
+                )
+            elif empty_links_tmpl is not None and has_visits:
+                links_s = empty_links_tmpl.copy(deep=True)
+            else:
+                links_s = None
+
+            out[slot] = SceneExecutionResult(
+                scene_id=sid,
+                components=scene_ct,
+                objects=obj_s,
+                detection_links=links_s,
+                history=SceneHistory._from_batched_frames(det_s, forced_s),
+                nested_rows={},
+                deferred_payloads=[],
             )
         return out
+
+    def _run_batch_chunk_stages(
+        self,
+        batch: BatchWorkspace,
+        ctx: BatchContext,
+        chunk_ct: ComponentTable,
+        offsets: NDArray[np.int64],
+        slice_meta: tuple[
+            NDArray[Any], NDArray[np.int64], tuple[str, ...], tuple[str, ...], dict[str, tuple[str, ...]]
+        ],
+        eager_stages: Sequence[tuple[int, Stage, _StageMeta]],
+        p_stateless: int,
+        p_batch_end: int,
+        handoff_products: Sequence[str],
+        *,
+        region: tuple[int, int],
+        survey_info: SurveyInfo,
+        sampler: KeyedSampler,
+        stage_dir: Path | None,
+        default_psf: GaussianPSFModel,
+        visit_meta_cache: _VisitMetaCache,
+        target_visit_block_idx: int,
+    ) -> list[SceneExecutionResult]:
+        """Run stateless prefix, optional stateful suffix + validation, and fallback/handoff loops."""
+        for idx, stage, meta in eager_stages[:p_stateless]:
+            with batch._stage_scope(idx, stage, reads=meta.reads, writes=meta.writes):
+                stage.run_batch(batch)
+
+        pre_suffix_fallbacks = batch.fallback_scene_ids
+        snapshot_products: dict[str, Any] = {}
+        if p_stateless < p_batch_end:
+            deep_snap = pd.options.mode.copy_on_write is not True
+            for prod in handoff_products:
+                val = batch._raw_product_or_unset(prod)
+                if val is not _UNSET:
+                    snapshot_products[prod] = (
+                        val.copy(deep=deep_snap) if isinstance(val, pd.DataFrame) else val
+                    )
+            for idx, stage, meta in eager_stages[p_stateless:p_batch_end]:
+                with batch._stage_scope(idx, stage, reads=meta.reads, writes=meta.writes):
+                    stage.run_batch(batch)
+            for idx, stage, meta in eager_stages[p_stateless:p_batch_end]:
+                with batch._stage_scope(idx, stage, reads=meta.reads, writes=frozenset()):
+                    stage.validate_batch(batch)
+
+        if p_batch_end == len(eager_stages) and len(self._blocks) == 1:
+            by_slot = self._materialize_batched_results(batch, ctx, chunk_ct, slice_meta)
+            fallback_sids = batch.fallback_scene_ids
+            if not fallback_sids:
+                return [by_slot[slot] for slot in range(ctx.n_scenes)]
+            suffix_fallbacks = fallback_sids - pre_suffix_fallbacks
+            handoff_index: dict[str, _HandoffProductIndex | None] | None = None
+            if p_stateless > 0 and suffix_fallbacks:
+                fb_arr = np.array(sorted(suffix_fallbacks), dtype=np.int64)
+                handoff_index = _index_handoff_products(snapshot_products, ctx, filter_scene_ids=fb_arr)
+            for slot in range(ctx.n_scenes):
+                if slot in by_slot:
+                    continue
+                sid = int(ctx.scene_ids[slot])
+                ho = (
+                    (target_visit_block_idx, p_stateless, handoff_index, ctx, slot)
+                    if (handoff_index is not None and sid in suffix_fallbacks)
+                    else None
+                )
+                by_slot[slot] = self._run_scene_with_psf(
+                    _slice_chunk_single_scene(chunk_ct, offsets, slot, slice_meta),
+                    scene_id=sid,
+                    region=region,
+                    survey_info=survey_info,
+                    sampler=sampler,
+                    stage_dir=stage_dir,
+                    default_psf=default_psf,
+                    visit_meta_cache=visit_meta_cache,
+                    handoff=ho,
+                )
+            return [by_slot[slot] for slot in range(ctx.n_scenes)]
+
+        raw_handoff = {
+            p: val for p in handoff_products if (val := batch._raw_product_or_unset(p)) is not _UNSET
+        }
+        handoff_index_all = _index_handoff_products(raw_handoff, ctx)
+        return [
+            self._run_scene_with_psf(
+                _slice_chunk_single_scene(chunk_ct, offsets, slot, slice_meta),
+                scene_id=int(ctx.scene_ids[slot]),
+                region=region,
+                survey_info=survey_info,
+                sampler=sampler,
+                stage_dir=stage_dir,
+                default_psf=default_psf,
+                visit_meta_cache=visit_meta_cache,
+                handoff=(target_visit_block_idx, p_batch_end, handoff_index_all, ctx, slot)
+                if int(ctx.scene_ids[slot]) not in pre_suffix_fallbacks
+                else None,
+            )
+            for slot in range(ctx.n_scenes)
+        ]
 
     def _run_single_component_chunk(
         self,
@@ -1312,7 +1584,7 @@ class PipelineEmulator:
         visit_meta_cache: _VisitMetaCache,
         target_visit_block_idx: int,
     ) -> list[SceneExecutionResult]:
-        """Execute one observation-bounded chunk of 1-component scenes via batch prefix + handoff."""
+        """Execute one observation-bounded chunk of 1-component scenes via batch prefix + suffix/handoff."""
         chunk_ct, offsets = slicer.slice_preindexed(
             chunk_tids, chunk_comp_pos, chunk_obs_starts, chunk_obs_ends, chunk_obs_counts
         )
@@ -1332,7 +1604,7 @@ class PipelineEmulator:
             stage_dir=stage_dir,
             visit_meta_cache=visit_meta_cache,
         )
-        eager_stages, p_batch_end, handoff_products = self._plan_visit_block_batch(
+        eager_stages, p_stateless, p_batch_end, handoff_products = self._plan_visit_block_batch(
             self._blocks[target_visit_block_idx], ctx
         )
         if p_batch_end == 0:
@@ -1351,28 +1623,24 @@ class PipelineEmulator:
             ]
 
         batch = BatchWorkspace(ctx, product_lifetimes=self._product_lifetimes)
-        for idx, stage, meta in eager_stages[:p_batch_end]:
-            with batch._stage_scope(idx, stage, reads=meta.reads, writes=meta.writes):
-                stage.run_batch(batch)
-
-        if p_batch_end == len(eager_stages) and len(self._blocks) == 1:
-            return self._materialize_batched_results(batch, ctx, chunk_ct, slice_meta)
-
-        handoff_index = _index_handoff_products(batch, handoff_products, ctx)
-        return [
-            self._run_scene_with_psf(
-                _slice_chunk_single_scene(chunk_ct, offsets, slot, slice_meta),
-                scene_id=sid,
-                region=region,
-                survey_info=survey_info,
-                sampler=sampler,
-                stage_dir=stage_dir,
-                default_psf=default_psf,
-                visit_meta_cache=visit_meta_cache,
-                handoff=(target_visit_block_idx, p_batch_end, handoff_index, ctx, slot),
-            )
-            for slot, (_, sid, _) in enumerate(chunk_entries)
-        ]
+        return self._run_batch_chunk_stages(
+            batch,
+            ctx,
+            chunk_ct,
+            offsets,
+            slice_meta,
+            eager_stages,
+            p_stateless,
+            p_batch_end,
+            handoff_products,
+            region=region,
+            survey_info=survey_info,
+            sampler=sampler,
+            stage_dir=stage_dir,
+            default_psf=default_psf,
+            visit_meta_cache=visit_meta_cache,
+            target_visit_block_idx=target_visit_block_idx,
+        )
 
     def _run_scenes_with_psf(
         self,

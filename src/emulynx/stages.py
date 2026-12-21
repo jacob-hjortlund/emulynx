@@ -261,8 +261,11 @@ class Stage:
         identifying each row's scene and visit in chunk chronological order (preserving
         within-visit row order). Random draws and collision-disambiguation keys must be
         scoped strictly per ``(scene_id, obs_idx)`` (never keyed by ``scene_id``). Batched
-        execution does not expose ``defer_payload`` or ``add_nested_rows``; stages declaring
-        nested tables or requiring deferred payloads execute through the per-scene loop.
+        execution does not expose ``defer_payload`` or ``add_nested_rows``; stages that emit
+        nested rows or register deferred payloads for a scene must either decline batching in
+        :meth:`can_run_batch` or route affected scenes to the per-scene loop via
+        :meth:`~emulynx.batch.BatchWorkspace.mark_fallback` (for example, conditional nested
+        tables such as ``band_updates`` on aging scenes).
 
         Parameters
         ----------
@@ -275,6 +278,23 @@ class Stage:
             Always raised unless overridden by a batch-capable subclass.
         """
         raise NotImplementedError(f"{self.__class__.__name__}.run_batch(batch) is not implemented.")
+
+    def validate_batch(self, batch: BatchWorkspace) -> None:
+        """Validate batched stateful-suffix assumptions inside a read-only stage scope.
+
+        Invoked once per stage in the batched stateful suffix, in pipeline order, after all
+        suffix stages finish executing :meth:`run_batch`. Executes with this stage's
+        declared ``reads`` and empty ``writes`` so implementations may inspect their
+        declared products and call :meth:`~emulynx.batch.BatchWorkspace.mark_fallback` for
+        any scene requiring canonical per-scene loop re-execution from the post-stateless
+        snapshot. Default implementation is a no-op.
+
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded batch workspace in read-only validation scope for the active chunk.
+        """
+        _ = batch
 
     def resolve_columns(self, *, stamp_size: int) -> tuple[ColumnSpec, ...]:
         """Return concrete ``ColumnSpec`` declarations for this stage given ``stamp_size``.

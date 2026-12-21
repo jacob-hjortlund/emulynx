@@ -433,27 +433,29 @@ def empty_objects_frame() -> pd.DataFrame:
 
 def _build_new_objects_frame(
     *,
-    scene_id: int,
+    scene_id: int | NDArray[np.int64],
     new_oids: NDArray[np.int64],
     ra: NDArray[np.float64],
     dec: NDArray[np.float64],
     ra_err: NDArray[np.float64] | None,
     dec_err: NDArray[np.float64] | None,
-    visit_mjd: float,
+    visit_mjd: float | NDArray[np.float64],
 ) -> pd.DataFrame:
     """Build a canonical-schema ``objects`` DataFrame for newly spawned objects."""
     n_new = new_oids.shape[0]
+    sids = scene_id if isinstance(scene_id, np.ndarray) else np.full(n_new, scene_id, dtype=np.int64)
+    mjds = visit_mjd if isinstance(visit_mjd, np.ndarray) else np.full(n_new, visit_mjd, dtype=np.float64)
     return pd.DataFrame(
         {
-            "scene_id": np.full(n_new, scene_id, dtype=np.int64),
+            "scene_id": sids,
             "local_object_id": new_oids,
             "ra": ra,
             "dec": dec,
             "ra_err": np.full(n_new, np.nan, dtype=np.float64) if ra_err is None else ra_err,
             "dec_err": np.full(n_new, np.nan, dtype=np.float64) if dec_err is None else dec_err,
             "n_detections": np.ones(n_new, dtype=np.int64),
-            "first_mjd": np.full(n_new, visit_mjd, dtype=np.float64),
-            "last_mjd": np.full(n_new, visit_mjd, dtype=np.float64),
+            "first_mjd": mjds,
+            "last_mjd": mjds.copy(),
         }
     )
 
@@ -908,6 +910,36 @@ def _missing_coord_mask(ser: pd.Series) -> NDArray[np.bool_]:
     return ser.isna().to_numpy(dtype=np.bool_)
 
 
+def _apply_obj_coord_fill(
+    det_df: pd.DataFrame,
+    *,
+    has_ra: bool,
+    has_dec: bool,
+    need_ra: NDArray[np.bool_] | None,
+    need_dec: NDArray[np.bool_] | None,
+    rows: NDArray[np.intp],
+    fill_ra: float | NDArray[np.float64],
+    fill_dec: float | NDArray[np.float64],
+) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None]:
+    """Build replacement ``(obj_ra, obj_dec)`` arrays for missing entries at ``rows``."""
+    n_det = len(det_df)
+    out: list[NDArray[np.float64] | None] = [None, None]
+    for idx_c, (col, has_col, need, src_vals) in enumerate(
+        (("obj_ra", has_ra, need_ra, fill_ra), ("obj_dec", has_dec, need_dec, fill_dec))
+    ):
+        if not has_col:
+            arr = np.full(n_det, np.nan, dtype=np.float64)
+            arr[rows] = src_vals
+            out[idx_c] = arr
+        elif need is not None:
+            fill_mask = need[rows]
+            if bool(fill_mask.any()):
+                arr = np.array(coerce_float64_array(det_df[col], name=f"detections.{col}"), copy=True)
+                arr[rows[fill_mask]] = src_vals if isinstance(src_vals, float) else src_vals[fill_mask]
+                out[idx_c] = arr
+    return out[0], out[1]
+
+
 def _fill_obj_coords(
     detections: pd.DataFrame,
     objects: pd.DataFrame | None,
@@ -963,22 +995,16 @@ def _fill_obj_coords(
         mpos = pos[matched]
         fill_ra, fill_dec = obj_ra_arr[mpos], obj_dec_arr[mpos]
     rows = np.flatnonzero(matched) if valid_oid is None else np.flatnonzero(valid_oid)[matched]
-
-    out: list[NDArray[np.float64] | None] = [None, None]
-    for idx_c, (col, has_col, need, src_vals) in enumerate(
-        (("obj_ra", has_ra, need_ra, fill_ra), ("obj_dec", has_dec, need_dec, fill_dec))
-    ):
-        if not has_col:
-            arr = np.full(n_det, np.nan, dtype=np.float64)
-            arr[rows] = src_vals
-            out[idx_c] = arr
-        elif need is not None:
-            fill_mask = need[rows]
-            if bool(fill_mask.any()):
-                arr = np.array(coerce_float64_array(detections[col], name=f"detections.{col}"), copy=True)
-                arr[rows[fill_mask]] = src_vals if isinstance(src_vals, float) else src_vals[fill_mask]
-                out[idx_c] = arr
-    return out[0], out[1]
+    return _apply_obj_coord_fill(
+        detections,
+        has_ra=has_ra,
+        has_dec=has_dec,
+        need_ra=need_ra,
+        need_dec=need_dec,
+        rows=rows,
+        fill_ra=fill_ra,
+        fill_dec=fill_dec,
+    )
 
 
 def _build_extra_column(col: str, new_extras: Sequence[dict[str, Any]], lens: Sequence[int]) -> Any:

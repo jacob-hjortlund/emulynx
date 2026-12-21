@@ -14,6 +14,7 @@ from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import ArrayLike, NDArray
 
 from ._validation import (
+    _not_in_sorted_int64,
     coerce_float64_array,
     coerce_int64_array,
     require_float,
@@ -410,14 +411,17 @@ class BatchContext:
         self._key_to_obs_pos: NDArray[np.int64] | None = key_to_obs_pos
         self._obs_idx_col: NDArray[np.int64] = obs_idx_col
         self._obs_mjd_col: NDArray[np.float64] = obs_mjd_col
-        same_scene = obs_slots[1:] == obs_slots[:-1]
-        self._obs_is_chronological: bool = n_obs <= 1 or bool(
-            np.all(
-                ~same_scene
-                | (obs_mjd_col[1:] > obs_mjd_col[:-1])
+        scene_is_chronological = np.ones(sids.shape[0], dtype=np.bool_)
+        if n_obs > 1:
+            bad_trans = (obs_slots[1:] == obs_slots[:-1]) & ~(
+                (obs_mjd_col[1:] > obs_mjd_col[:-1])
                 | ((obs_mjd_col[1:] == obs_mjd_col[:-1]) & (obs_idx_col[1:] > obs_idx_col[:-1]))
             )
-        )
+            if bool(np.any(bad_trans)):
+                scene_is_chronological[obs_slots[1:][bad_trans]] = False
+        scene_is_chronological.flags.writeable = False
+        self._scene_is_chronological: NDArray[np.bool_] = scene_is_chronological
+        self._obs_is_chronological: bool = bool(scene_is_chronological.all())
         self._obs_filter_col: NDArray[Any] = obs_filter_col
         self._obs_flux_col: NDArray[np.float64] = obs_flux_col
         self._obs_kappa_col: NDArray[np.float64] | None = obs_kappa_col
@@ -816,7 +820,11 @@ class BatchWorkspace:
         self._product_lifetimes: dict[str, ProductLifetime] = lifetimes
         self._products: dict[str, Any] = {"components": context._components}
         self._stage_stack: list[_BatchActiveFrame] = []
+        self._last_modified_stage: dict[str, int] = {}
+        self._modified_stages: dict[str, set[int]] = {}
+        self._initial_empty_objects: pd.DataFrame | None = None
         self._active_scene_ids: NDArray[np.int64] = context.scene_ids
+        self._fallback_scene_ids: set[int] = set()
 
     @property
     def context(self) -> BatchContext:
@@ -853,6 +861,58 @@ class BatchWorkspace:
         """Return read-only 1D ``int64`` scene IDs currently active in this batch chunk."""
         return self._active_scene_ids
 
+    @property
+    def fallback_scene_ids(self) -> frozenset[int]:
+        """Return immutable set of chunk ``scene_id`` values marked for per-scene loop fallback."""
+        return frozenset(self._fallback_scene_ids)
+
+    def mark_fallback(self, scene_ids: ArrayLike) -> None:
+        """Route ``scene_ids`` to canonical per-scene loop fallback and prune their batch rows.
+
+        Immediately removes marked scenes from :attr:`active_scene_ids`, adds them to
+        :attr:`fallback_scene_ids`, and drops their rows from every currently populated
+        ``pandas.DataFrame`` product carrying a ``"scene_id"`` column (releasing buffers
+        via ``.take([]).reset_index(drop=True)`` on full depletion while preserving
+        column schemas and dtypes). Does not alter :meth:`last_modified_stage`.
+
+        Parameters
+        ----------
+        scene_ids : 1D array-like of int
+            Chunk ``scene_id`` values to route back to the per-scene loop. Duplicate
+            or already-marked identifiers are handled idempotently.
+
+        Raises
+        ------
+        ValueError
+            If ``scene_ids`` is not 1D integer-valued or contains any ``scene_id``
+            absent from this chunk's :attr:`context`.
+        """
+        ids = coerce_int64_array(scene_ids, name="scene_ids", ndim=1)
+        if ids.size == 0:
+            return
+        _ = self._context._scene_slots(ids)
+        fb_sorted = np.unique(ids)
+        self._fallback_scene_ids.update(fb_sorted.tolist())
+
+        keep_active = _not_in_sorted_int64(self._active_scene_ids, fb_sorted)
+        updated_active = self._active_scene_ids[keep_active]
+        updated_active.flags.writeable = False
+        self._active_scene_ids = updated_active
+
+        for prod_name, val in list(self._products.items()):
+            if prod_name == "components" or not isinstance(val, pd.DataFrame):
+                continue
+            if "scene_id" not in val.columns or len(val) == 0:
+                continue
+            row_sids = series_to_int64(val["scene_id"], name=f"{prod_name}.scene_id")
+            keep_rows = _not_in_sorted_int64(row_sids, fb_sorted)
+            if bool(keep_rows.all()):
+                continue
+            if not bool(keep_rows.any()):
+                self._products[prod_name] = val.take([]).reset_index(drop=True)
+            else:
+                self._products[prod_name] = val.iloc[np.flatnonzero(keep_rows)].reset_index(drop=True)
+
     def _current_frame(self) -> _BatchActiveFrame:
         """Return the active batched stage stack frame or raise ``WorkspaceAccessError``."""
         if not self._stage_stack:
@@ -871,9 +931,14 @@ class BatchWorkspace:
         writes: frozenset[str],
     ) -> Iterator[None]:
         """Push an active batched stage permission frame and pop it cleanly on exit."""
-        self._stage_stack.append(_BatchActiveFrame(stage_index, stage, reads, writes))
+        frame = _BatchActiveFrame(stage_index, stage, reads, writes)
+        self._stage_stack.append(frame)
         try:
             yield
+            if "objects" in frame.writes and self._initial_empty_objects is None:
+                objs = self._products.get("objects")
+                if isinstance(objs, pd.DataFrame):
+                    self._initial_empty_objects = objs.take([]).reset_index(drop=True)
         finally:
             self._stage_stack.pop()
 
@@ -885,6 +950,50 @@ class BatchWorkspace:
         """Read a batch product directly for framework orchestration (``None`` if unset)."""
         val = self._raw_product_or_unset(name)
         return None if val is _UNSET else val
+
+    def _record_modification(self, product_name: str, stage_index: int) -> None:
+        """Record that stage ``stage_index`` wrote or accessed mutable product ``product_name``."""
+        self._last_modified_stage[product_name] = stage_index
+        self._modified_stages.setdefault(product_name, set()).add(stage_index)
+
+    def _modified_stage_count(self, product_name: str) -> int:
+        """Return the number of distinct stage indices that modified ``product_name``."""
+        return len(self._modified_stages.get(product_name, ()))
+
+    def last_modified_stage(self, product_name: str) -> int:
+        """Return the highest stage index that wrote or mutably accessed ``product_name``.
+
+        Parameters
+        ----------
+        product_name : str
+            Workspace product name to query.
+
+        Returns
+        -------
+        int
+            Stage index of the latest write or mutable read, or ``-1`` if unmodified.
+        """
+        return self._last_modified_stage.get(product_name, -1)
+
+    def was_modified_after_self(self, product_name: str) -> bool:
+        """Return True if a stage strictly after the active stage modified ``product_name``.
+
+        Parameters
+        ----------
+        product_name : str
+            Workspace product name to query.
+
+        Returns
+        -------
+        bool
+            True if a downstream stage wrote or mutably accessed ``product_name``.
+
+        Raises
+        ------
+        WorkspaceAccessError
+            If called outside an active stage scope.
+        """
+        return self._last_modified_stage.get(product_name, -1) > self._current_frame().stage_index
 
     def component_for_rows(
         self, scene_id: ArrayLike, obs_idx: ArrayLike
@@ -964,6 +1073,8 @@ class BatchWorkspace:
             )
         if isinstance(val, pd.DataFrame) and name not in frame.writes:
             return val.copy(deep=True)
+        if name in frame.writes and val is not None:
+            self._record_modification(name, frame.stage_index)
         return val
 
     def __setitem__(self, name: str, value: Any) -> None:
@@ -992,3 +1103,4 @@ class BatchWorkspace:
                 f"Stage {frame.stage.__class__.__name__} attempted to write undeclared product {name!r}."
             )
         self._products[name] = value
+        self._record_modification(name, frame.stage_index)

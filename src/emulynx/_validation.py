@@ -276,6 +276,22 @@ def _sorted_run_spans(sorted_keys: NDArray[np.int64]) -> tuple[NDArray[np.int64]
     return starts, stops
 
 
+def _isin_sorted_int64(values: NDArray[np.int64], sorted_targets: NDArray[np.int64]) -> NDArray[np.bool_]:
+    """Return boolean mask of entries in ``values`` present in sorted ``sorted_targets``."""
+    if sorted_targets.size == 0 or values.size == 0:
+        return np.zeros(values.shape[0], dtype=np.bool_)
+    if sorted_targets.size == 1:
+        return np.asarray(values == sorted_targets[0], dtype=np.bool_)
+    pos = np.searchsorted(sorted_targets, values)
+    safe_pos = np.minimum(pos, sorted_targets.size - 1)
+    return np.asarray((pos < sorted_targets.size) & (sorted_targets[safe_pos] == values), dtype=np.bool_)
+
+
+def _not_in_sorted_int64(values: NDArray[np.int64], sorted_targets: NDArray[np.int64]) -> NDArray[np.bool_]:
+    """Return boolean mask of entries in ``values`` absent from sorted ``sorted_targets``."""
+    return np.asarray(~_isin_sorted_int64(values, sorted_targets), dtype=np.bool_)
+
+
 def normalize_str_tuple(
     values: Any, *, name: str, exc_type: type[Exception] = ValueError, deduplicate: bool = False
 ) -> tuple[str, ...]:

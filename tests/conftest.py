@@ -25,7 +25,7 @@ from nested_pandas import NestedDtype, NestedFrame
 
 from emulynx.batch import BatchWorkspace
 from emulynx.components import ComponentTable, build_component_table
-from emulynx.pipeline_emulator import PipelineEmulator
+from emulynx.pipeline_emulator import PipelineEmulator, SceneExecutionResult
 from emulynx.sampler import KeyedSampler
 from emulynx.stages import Stage
 from emulynx.workspace import STANDARD_PRODUCTS, SceneContext, VisitContext, Workspace
@@ -186,13 +186,13 @@ def _comp_row(
     return {"id": row_id, "ra": ra, "dec": dec, "lightcurve": [_obs_dict()] if lc is None else list(lc)}
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def obs_dict() -> Callable[..., dict[str, Any]]:
     """Return a factory constructing one synthetic lightcurve observation dict."""
     return _obs_dict
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def comp_row() -> Callable[..., dict[str, Any]]:
     """Return a factory constructing one synthetic outer NestedFrame component row dict."""
     return _comp_row
@@ -260,7 +260,7 @@ def spawn_pool(_spawn_pool_manager: _SpawnPoolManager) -> Iterator[ProcessPoolEx
         _spawn_pool_manager.close()
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def make_nested_frame() -> Callable[..., NestedFrame]:
     """Return a factory function constructing ``lightcurvelynx``-shaped ``NestedFrame``s."""
     return _build_nested_frame
@@ -429,7 +429,7 @@ def _make_test_passbands(
     return PassbandGroup(pbs)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def make_passbands() -> Callable[..., PassbandGroup]:
     """Return a factory building lightweight top-hat passband groups."""
     return _make_test_passbands
@@ -618,6 +618,131 @@ def _assert_catalog_blinded(frame: NestedFrame) -> None:
         if isinstance(blinded[ncol].dtype, NestedDtype):
             for sub in blinded[ncol].nest.columns:
                 assert not sub.startswith("_") and sub not in forbidden
+
+
+def _assert_frames_equal(
+    actual: pd.DataFrame,
+    expected: pd.DataFrame,
+    *,
+    exact: bool = True,
+    rtol: float = 1e-12,
+    atol: float = 1e-12,
+    check_column_order: bool = True,
+) -> None:
+    """Assert two DataFrames match exactly or within tight float tolerances preserving discrete/null cols."""
+    assert len(actual.columns) == len(expected.columns) and set(actual.columns) == set(expected.columns)
+    actual_aligned = (
+        actual[expected.columns]
+        if (not check_column_order or not exact) and list(actual.columns) != list(expected.columns)
+        else actual
+    )
+    if exact:
+        pd.testing.assert_frame_equal(actual_aligned, expected, check_exact=True, check_dtype=True)
+        pd.testing.assert_index_equal(actual_aligned.index, expected.index, exact=True)
+        return
+    assert len(actual_aligned) == len(expected)
+    pd.testing.assert_index_equal(actual_aligned.index, expected.index, exact=True)
+    for col in expected.columns:
+        s_a, s_e = actual_aligned[col], expected[col]
+        assert s_a.dtype == s_e.dtype, f"dtype mismatch on {col!r}: {s_a.dtype} vs {s_e.dtype}"
+        if pd.api.types.is_float_dtype(s_e.dtype):
+            arr_a = s_a.to_numpy(dtype=np.float64, na_value=np.nan)
+            arr_e = s_e.to_numpy(dtype=np.float64, na_value=np.nan)
+            np.testing.assert_array_equal(np.isnan(arr_a), np.isnan(arr_e), err_msg=f"NaN mask {col!r}")
+            ok = ~np.isnan(arr_e)
+            if bool(np.any(ok)):
+                np.testing.assert_allclose(
+                    arr_a[ok], arr_e[ok], rtol=rtol, atol=atol, err_msg=f"Float mismatch on {col!r}"
+                )
+        else:
+            pd.testing.assert_series_equal(s_a, s_e, check_exact=True, check_dtype=True)
+
+
+def _assert_optional_frame_equal(
+    actual: pd.DataFrame | None,
+    expected: pd.DataFrame | None,
+    *,
+    exact: bool = True,
+    rtol: float = 1e-12,
+    atol: float = 1e-12,
+    check_column_order: bool = True,
+) -> None:
+    """Assert two optional DataFrames are both ``None`` or match under ``_assert_frames_equal``."""
+    if expected is None:
+        assert actual is None
+    else:
+        assert actual is not None
+        _assert_frames_equal(
+            actual, expected, exact=exact, rtol=rtol, atol=atol, check_column_order=check_column_order
+        )
+
+
+def _assert_scene_results_equal(
+    actual: Sequence[SceneExecutionResult],
+    expected: Sequence[SceneExecutionResult],
+    *,
+    exact: bool = True,
+    rtol: float = 1e-12,
+    atol: float = 1e-12,
+    check_column_order: bool = True,
+) -> None:
+    """Assert two ``SceneExecutionResult`` sequences match across components, objects, history, and rows."""
+    assert len(actual) == len(expected)
+    for res_a, res_e in zip(actual, expected, strict=True):
+        assert res_a.scene_id == res_e.scene_id
+        _assert_frames_equal(res_a.components.components, res_e.components.components, exact=True)
+        _assert_frames_equal(res_a.components.observations, res_e.components.observations, exact=True)
+        assert set(res_a.components.params.keys()) == set(res_e.components.params.keys())
+        for cls_k, exp_p in res_e.components.params.items():
+            _assert_frames_equal(res_a.components.params[cls_k], exp_p, exact=True)
+        _assert_optional_frame_equal(
+            res_a.objects,
+            res_e.objects,
+            exact=exact,
+            rtol=rtol,
+            atol=atol,
+            check_column_order=check_column_order,
+        )
+        _assert_optional_frame_equal(
+            res_a.detection_links,
+            res_e.detection_links,
+            exact=exact,
+            rtol=rtol,
+            atol=atol,
+            check_column_order=check_column_order,
+        )
+        assert res_a.history.n_detections == res_e.history.n_detections
+        _assert_frames_equal(
+            res_a.history.detections,
+            res_e.history.detections,
+            exact=exact,
+            rtol=rtol,
+            atol=atol,
+            check_column_order=check_column_order,
+        )
+        _assert_frames_equal(
+            res_a.history.forced,
+            res_e.history.forced,
+            exact=exact,
+            rtol=rtol,
+            atol=atol,
+            check_column_order=check_column_order,
+        )
+        assert set(res_a.nested_rows.keys()) == set(res_e.nested_rows.keys())
+        for tname, exp_list in res_e.nested_rows.items():
+            act_list = res_a.nested_rows[tname]
+            assert len(act_list) == len(exp_list)
+            for df_a, df_e in zip(act_list, exp_list, strict=True):
+                _assert_frames_equal(
+                    df_a, df_e, exact=exact, rtol=rtol, atol=atol, check_column_order=check_column_order
+                )
+        assert res_a.deferred_payloads == res_e.deferred_payloads
+
+
+@pytest.fixture
+def assert_scene_results_equal() -> Callable[..., None]:
+    """Return a helper asserting parity between two sequences of ``SceneExecutionResult``."""
+    return _assert_scene_results_equal
 
 
 @pytest.fixture

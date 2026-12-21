@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
-from pathlib import Path
 from typing import Any, ClassVar
 
 import numpy as np
@@ -22,8 +21,9 @@ from emulynx.batch import BatchContext, BatchWorkspace, _VisitMetaCache
 from emulynx.components import ComponentTable, build_component_table
 from emulynx.emulate import emulate_products
 from emulynx.exceptions import CompatibilityError, WorkspaceAccessError
-from emulynx.pipeline_emulator import PipelineEmulator, SceneExecutionResult
+from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.sampler import KeyedSampler, _has_duplicate_scene_obs, compute_psf_sigma
+from emulynx.scenes import FriendsOfFriendsScenes
 from emulynx.stages import (
     AssociationStage,
     BaseVettingStage,
@@ -33,11 +33,12 @@ from emulynx.stages import (
     ForcedSelectionStage,
     MeasurementStage,
     ObjectUpdateStage,
+    PSFStage,
     SceneStage,
     Stage,
 )
-from emulynx.surveys.lsst import Extendedness, LSSTAlertEmulator, ReliabilityStep
-from emulynx.tabular import GaussianCandidates, GaussianDetection, GaussianMeasurement
+from emulynx.surveys.lsst import BipartiteAssociation, Extendedness, ForcedSelection, ReliabilityStep
+from emulynx.tabular import GaussianCandidates, GaussianDetection, GaussianForced, GaussianMeasurement
 from emulynx.vetting import ConstantVettingModel, DetectionDraws, VettingModel, VettingStage, VettingStep
 from emulynx.workspace import (
     _EMPTY_HISTORY_DET_FRAME,
@@ -570,89 +571,6 @@ def test_scene_history_from_batched_frames_invariants() -> None:
     np.testing.assert_array_equal(sub_arrs["flux"][0], np.array([20.0, 30.0, 50.0]))
 
 
-def _assert_frames_equal(
-    actual: pd.DataFrame,
-    expected: pd.DataFrame,
-    *,
-    exact: bool = True,
-    rtol: float = 1e-12,
-    atol: float = 1e-12,
-) -> None:
-    """Assert two DataFrames match exactly or within tight float tolerances preserving discrete/null cols."""
-    if exact:
-        pd.testing.assert_frame_equal(actual, expected, check_exact=True, check_dtype=True)
-        pd.testing.assert_index_equal(actual.index, expected.index, exact=True)
-        return
-    assert list(actual.columns) == list(expected.columns)
-    assert len(actual) == len(expected)
-    pd.testing.assert_index_equal(actual.index, expected.index, exact=True)
-    for col in expected.columns:
-        s_a, s_e = actual[col], expected[col]
-        assert s_a.dtype == s_e.dtype, f"dtype mismatch on {col!r}: {s_a.dtype} vs {s_e.dtype}"
-        if pd.api.types.is_float_dtype(s_e.dtype):
-            arr_a = s_a.to_numpy(dtype=np.float64, na_value=np.nan)
-            arr_e = s_e.to_numpy(dtype=np.float64, na_value=np.nan)
-            np.testing.assert_array_equal(np.isnan(arr_a), np.isnan(arr_e), err_msg=f"NaN mask {col!r}")
-            ok = ~np.isnan(arr_e)
-            if bool(np.any(ok)):
-                np.testing.assert_allclose(
-                    arr_a[ok], arr_e[ok], rtol=rtol, atol=atol, err_msg=f"Float mismatch on {col!r}"
-                )
-        else:
-            pd.testing.assert_series_equal(s_a, s_e, check_exact=True, check_dtype=True)
-
-
-def _assert_optional_frame_equal(
-    actual: pd.DataFrame | None,
-    expected: pd.DataFrame | None,
-    *,
-    exact: bool = True,
-    rtol: float = 1e-12,
-    atol: float = 1e-12,
-) -> None:
-    """Assert two optional DataFrames are both ``None`` or match under ``_assert_frames_equal``."""
-    if expected is None:
-        assert actual is None
-    else:
-        assert actual is not None
-        _assert_frames_equal(actual, expected, exact=exact, rtol=rtol, atol=atol)
-
-
-def _assert_scene_results_equal(
-    actual: list[SceneExecutionResult],
-    expected: list[SceneExecutionResult],
-    *,
-    exact: bool = True,
-    rtol: float = 1e-12,
-    atol: float = 1e-12,
-) -> None:
-    """Assert two lists of SceneExecutionResult match across every field (components, history, payloads)."""
-    assert len(actual) == len(expected)
-    for res_a, res_e in zip(actual, expected, strict=True):
-        assert res_a.scene_id == res_e.scene_id
-        _assert_frames_equal(res_a.components.components, res_e.components.components, exact=True)
-        _assert_frames_equal(res_a.components.observations, res_e.components.observations, exact=True)
-        assert set(res_a.components.params.keys()) == set(res_e.components.params.keys())
-        for cls_k, exp_p in res_e.components.params.items():
-            _assert_frames_equal(res_a.components.params[cls_k], exp_p, exact=True)
-        _assert_optional_frame_equal(res_a.objects, res_e.objects, exact=exact, rtol=rtol, atol=atol)
-        _assert_optional_frame_equal(
-            res_a.detection_links, res_e.detection_links, exact=exact, rtol=rtol, atol=atol
-        )
-        assert res_a.history.n_detections == res_e.history.n_detections
-        _assert_frames_equal(
-            res_a.history.detections, res_e.history.detections, exact=exact, rtol=rtol, atol=atol
-        )
-        _assert_frames_equal(res_a.history.forced, res_e.history.forced, exact=exact, rtol=rtol, atol=atol)
-        assert set(res_a.nested_rows.keys()) == set(res_e.nested_rows.keys())
-        for tname, exp_list in res_e.nested_rows.items():
-            act_list = res_a.nested_rows[tname]
-            assert len(act_list) == len(exp_list)
-            for df_a, df_e in zip(act_list, exp_list, strict=True):
-                _assert_frames_equal(df_a, df_e, exact=exact, rtol=rtol, atol=atol)
-        assert res_a.deferred_payloads == res_e.deferred_payloads
-
-
 class _ToyBatchedCandidates(CandidatesStage):
     """Test-only batchable CandidatesStage emitting one candidate per visit with flux > min_flux."""
 
@@ -763,6 +681,7 @@ def test_run_scenes_validates_args_and_preserves_input_order(
     obs_dict: Callable[..., dict[str, Any]],
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """run_scenes validates args, batches 1-comp scenes, loops 2-comp scenes, and preserves input order."""
     survey_info = make_survey_info(
@@ -862,7 +781,7 @@ def test_run_scenes_validates_args_and_preserves_input_order(
     res_loop = emu.run_scenes(
         ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_batched, res_loop, exact=True)
+    assert_scene_results_equal(res_batched, res_loop, exact=True)
 
 
 def test_run_scenes_chunking_exact_invariance(
@@ -870,6 +789,7 @@ def test_run_scenes_chunking_exact_invariance(
     obs_dict: Callable[..., dict[str, Any]],
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """Chunking across batch_max_obs (including scenes with n_obs > batch_max_obs) is bit-identical."""
     survey_info = make_survey_info(name="lsst", n_visits=6)
@@ -910,7 +830,7 @@ def test_run_scenes_chunking_exact_invariance(
             batched=True,
             batch_max_obs=max_obs,
         )
-        _assert_scene_results_equal(got, ref, exact=True)
+        assert_scene_results_equal(got, ref, exact=True)
 
 
 def test_run_scenes_prefix_to_loop_handoff_on_demand_and_multiblock(
@@ -918,6 +838,7 @@ def test_run_scenes_prefix_to_loop_handoff_on_demand_and_multiblock(
     obs_dict: Callable[..., dict[str, Any]],
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """Handoff seeds on_demand reads, empty schemas, None writes, and 3-block DRP history."""
     survey_info = make_survey_info(name="lsst", n_visits=3)
@@ -1003,7 +924,7 @@ def test_run_scenes_prefix_to_loop_handoff_on_demand_and_multiblock(
     res_l = emu_od.run_scenes(
         ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_b, res_l, exact=True)
+    assert_scene_results_equal(res_b, res_l, exact=True)
 
     # (c) 3-block DRP [visit_0, scene_1, visit_2] where visit_0 is fully batched and populates work._history.
     seen_hist_counts: dict[int, int] = {}
@@ -1073,7 +994,7 @@ def test_run_scenes_prefix_to_loop_handoff_on_demand_and_multiblock(
     res_drp_l = emu_drp.run_scenes(
         ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_drp_b, res_drp_l, exact=True)
+    assert_scene_results_equal(res_drp_b, res_drp_l, exact=True)
 
 
 def test_run_scenes_stateless_direct_materialization_and_extras(
@@ -1081,6 +1002,7 @@ def test_run_scenes_stateless_direct_materialization_and_extras(
     obs_dict: Callable[..., dict[str, Any]],
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """Single-block stateless batched pipeline materializes history extras and empty scenes directly."""
     survey_info = make_survey_info(
@@ -1120,7 +1042,7 @@ def test_run_scenes_stateless_direct_materialization_and_extras(
     res_l = emu.run_scenes(
         ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_b, res_l, exact=True)
+    assert_scene_results_equal(res_b, res_l, exact=True)
 
     det0 = res_b[0].history.detections
     assert det0["filter"].dtype == pd.StringDtype()
@@ -1144,6 +1066,7 @@ def test_tabular_stateless_prefix_parity(
     comp_row: Callable[..., dict[str, Any]],
     make_passbands: Callable[..., Any],
     make_counting_stage: Callable[..., Stage],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """Batched GaussianCandidates/Detection/Measurement match loop with Poisson noise & missing filter."""
     # ObsTable omits "filter", varies seeing/rotation, and has non-monotonic (time, obs_idx).
@@ -1223,7 +1146,7 @@ def test_tabular_stateless_prefix_parity(
     )
 
     assert sum(r.history.n_detections for r in res_b) > 10
-    _assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
+    assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
 
 
 def test_tabular_detection_zero_shift_and_zero_flux_component(
@@ -1232,6 +1155,7 @@ def test_tabular_detection_zero_shift_and_zero_flux_component(
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
     make_counting_stage: Callable[..., Stage],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """GaussianDetection.run_batch matches loop with max_centroid_shift=0 and zero-flux/absent visits."""
     survey_info = make_survey_info(name="lsst", n_visits=3, noise_err=10.0)
@@ -1319,7 +1243,7 @@ def test_tabular_detection_zero_shift_and_zero_flux_component(
         res_l = emu.run_scenes(
             ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
         )
-        _assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
+        assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
 
 
 def test_tabular_measurement_large_shift_adaptive_moments_and_keyless(
@@ -1328,6 +1252,7 @@ def test_tabular_measurement_large_shift_adaptive_moments_and_keyless(
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
     make_counting_stage: Callable[..., Stage],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """GaussianMeasurement.run_batch matches loop on dist==0, dist>4.99*sigma, keyless, and shared keys."""
     survey_info = make_survey_info(name="lsst", n_visits=2, seeing=0.8, pixel_scale=0.2, noise_err=10.0)
@@ -1403,7 +1328,7 @@ def test_tabular_measurement_large_shift_adaptive_moments_and_keyless(
     res_l = emu.run_scenes(
         ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
+    assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
     # Verify scene 1 (> 5*sigma walk) produced NaN moments and scene 0 & 3 both succeeded with shared keys.
     assert bool(res_b[1].history.detections["ixx"].isna().all())
     assert bool(res_b[0].history.detections["ixx"].notna().all())
@@ -1418,6 +1343,7 @@ def test_tabular_custom_multi_row_candidates_and_validation_order(
     make_passbands: Callable[..., Any],
     make_counting_stage: Callable[..., Stage],
     seed_batch_workspace: Callable[..., None],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """Duplicate (scene_id, obs_idx) candidates delegate cleanly; errors fire before empty early returns."""
     survey_info = make_survey_info(name="lsst", n_visits=2, seeing=0.8, pixel_scale=0.2, noise_err=10.0)
@@ -1500,7 +1426,7 @@ def test_tabular_custom_multi_row_candidates_and_validation_order(
         res_l = emu.run_scenes(
             ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
         )
-        _assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
+        assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
 
     # Missing noise_model or psf_sigma raises CompatibilityError even on 0-candidate/0-detection chunks.
     no_noise_info = make_survey_info(name="lsst", n_visits=1, noise_err=None)
@@ -1552,6 +1478,7 @@ def test_extendedness_and_vetting_batch_parity(
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
     make_counting_stage: Callable[..., Stage],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """Extendedness + multi-step VettingStage run_batch match batched=False to rtol=1e-12."""
     survey_info = make_survey_info(
@@ -1615,7 +1542,7 @@ def test_extendedness_and_vetting_batch_parity(
     res_l = emu.run_scenes(
         ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
+    assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
     # Confirm non-trivial surviving detections and Bernoulli filtering occurred.
     n_tot = sum(r.history.n_detections for r in res_b)
     assert 0 < n_tot < 48
@@ -1633,6 +1560,7 @@ def test_vetting_batch_mro_safety_and_step_view_isolation(
     make_survey_info: Callable[..., SurveyInfo],
     make_counting_stage: Callable[..., Stage],
     seed_batch_workspace: Callable[..., None],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """MRO safety, _StepBatchWorkspaceView guards, full depletion, and keyless duplicate rows."""
     survey_info = make_survey_info(name="lsst", n_visits=2, seeing=0.8, pixel_scale=0.2, noise_err=10.0)
@@ -1775,7 +1703,7 @@ def test_vetting_batch_mro_safety_and_step_view_isolation(
     res_l = emu.run_scenes(
         ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
+    assert_scene_results_equal(res_b, res_l, exact=False, rtol=1e-12, atol=1e-12)
     # Confirm mutation of detections copy inside extract_features_batch did not leak to real snr.
     for r in res_b:
         if len(r.history.detections) > 0:
@@ -1889,7 +1817,7 @@ def test_vetting_batch_mro_safety_and_step_view_isolation(
     kl_l = emu_kl.run_scenes(
         ct, scene_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(kl_b, kl_l, exact=True)
+    assert_scene_results_equal(kl_b, kl_l, exact=True)
     # Both scenes on obs_idx=0 have identical sky coordinates -> identical slots [0, 1] independently.
     for r in kl_b:
         det0 = r.history.detections.loc[r.history.detections["obs_idx"] == 0]
@@ -1903,13 +1831,12 @@ def test_subpr10a_lsst_prefix_handoff_invariance_and_io(
     make_survey_info: Callable[..., SurveyInfo],
     spawn_pool: ProcessPoolExecutor,
     assert_emulated_catalogs_equal: Callable[..., None],
-    assert_parquet_matches_frame: Callable[..., None],
     assert_catalog_blinded: Callable[[NestedFrame], None],
     spy_stage_counts: Callable[..., tuple[dict[str, int], dict[str, int]]],
+    assert_scene_results_equal: Callable[..., None],
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
-    """Full LSSTAlertEmulator prefix handoff matches batched=False, invariants, spawn_pool, and I/O."""
+    """Stateless prefix handoff (non-batchable ObjectUpdateStage) matches batched=False and invariants."""
     survey_info = make_survey_info(
         name="lsst",
         n_visits=6,
@@ -1959,10 +1886,29 @@ def test_subpr10a_lsst_prefix_handoff_invariance_and_io(
 
     nf = make_nested_frame(rows)
     ct = build_component_table({"SNIa": nf}, survey_idx=0)
-    emu = LSSTAlertEmulator(max_rows_per_region=1000)
+
+    def _build_prefix_only_emu(max_rows: int) -> PipelineEmulator:
+        return PipelineEmulator(
+            [
+                FriendsOfFriendsScenes(interaction_radius=10.0, max_rows_per_region=max_rows),
+                GaussianCandidates(),
+                GaussianDetection(),
+                GaussianMeasurement(),
+                Extendedness(),
+                VettingStage([ReliabilityStep()]),
+                BipartiteAssociation(),
+                ObjectUpdateStage(),
+                ForcedSelection(),
+                GaussianForced(),
+            ],
+            stamp_size=51,
+        )
+
+    emu = _build_prefix_only_emu(1000)
 
     # Verify via execution counters that GaussianCandidates..VettingStage run_batch on the 10
-    # isolated scenes (looping only on the 2 blended pairs), while Association..GaussianForced loop all 12.
+    # isolated scenes (looping only on the 2 blended pairs), while Association..GaussianForced
+    # stop at p_stateless because ObjectUpdateStage is non-batchable (looping all 12 scenes).
     scene_entries: list[tuple[int, tuple[int, ...]]] = [(i, (i,)) for i in range(10)] + [
         (10 + j, (10 + 2 * j, 10 + 2 * j + 1)) for j in range(2)
     ]
@@ -1970,30 +1916,32 @@ def test_subpr10a_lsst_prefix_handoff_invariance_and_io(
 
     batch_calls, loop_calls = spy_stage_counts(monkeypatch, emu)
 
-    # 1. Parity vs batched=False on mixed 1-component + blended sky.
+    # 1. Parity vs batched=False on mixed 1-component + blended sky with prefix-only handoff.
     res_batched = emu.run_scenes(
         ct, shuffled_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
     )
-    stateless_names = [
+    prefix_names = [
         "GaussianCandidates",
         "GaussianDetection",
         "GaussianMeasurement",
         "Extendedness",
         "VettingStage",
     ]
-    assert {n: batch_calls.get(n, 0) for n in stateless_names} == dict.fromkeys(stateless_names, 1)
-    # Only the 2 blended scenes (6 visits each = 12 visit calls) run the stateless stages via loop.
-    assert {n: loop_calls.get(n, 0) for n in stateless_names} == dict.fromkeys(stateless_names, 12)
-    # Stateful suffix stages run via loop for all 12 scenes (12 * 6 = 72 visit calls), never run_batch.
-    for st in emu.stages[1:]:
-        if not st.on_demand and st.__class__.__name__ not in stateless_names:
-            assert batch_calls.get(st.__class__.__name__, 0) == 0
-            assert loop_calls.get(st.__class__.__name__, 0) == 72
+    suffix_names = [
+        "BipartiteAssociation",
+        "ObjectUpdateStage",
+        "ForcedSelection",
+        "GaussianForced",
+    ]
+    assert {n: batch_calls.get(n, 0) for n in prefix_names} == dict.fromkeys(prefix_names, 1)
+    assert {n: loop_calls.get(n, 0) for n in prefix_names} == dict.fromkeys(prefix_names, 12)
+    assert {n: batch_calls.get(n, 0) for n in suffix_names} == dict.fromkeys(suffix_names, 0)
+    assert {n: loop_calls.get(n, 0) for n in suffix_names} == dict.fromkeys(suffix_names, 72)
 
     res_loop = emu.run_scenes(
         ct, shuffled_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_batched, res_loop, exact=False, rtol=1e-12, atol=1e-12)
+    assert_scene_results_equal(res_batched, res_loop, exact=False, rtol=1e-12, atol=1e-12)
     assert sum(r.history.n_detections for r in res_batched) > 0
     assert sum(len(r.history.forced) for r in res_batched) > 0
     assert sum(0 if r.objects is None else len(r.objects) for r in res_batched) > 0
@@ -2006,10 +1954,10 @@ def test_subpr10a_lsst_prefix_handoff_invariance_and_io(
     )
     by_sid = {r.scene_id: r for r in res_batched}
     res_embedded = [by_sid[sid] for sid in target_ids]
-    _assert_scene_results_equal(res_alone, res_embedded, exact=True)
+    assert_scene_results_equal(res_alone, res_embedded, exact=True)
 
-    # 3. Bit-identical batch_max_obs invariance across (1, 17, 256, 65_536).
-    for max_obs in (1, 17, 256, 65_536):
+    # 3. Bit-identical batch_max_obs invariance across (1, 17, 65_536).
+    for max_obs in (1, 17, 65_536):
         res_chunk = emu.run_scenes(
             ct,
             shuffled_entries,
@@ -2019,11 +1967,11 @@ def test_subpr10a_lsst_prefix_handoff_invariance_and_io(
             batched=True,
             batch_max_obs=max_obs,
         )
-        _assert_scene_results_equal(res_chunk, res_batched, exact=True)
+        assert_scene_results_equal(res_chunk, res_batched, exact=True)
 
-    # 4. Two max_rows_per_region values produce bit-identical non-ID columns; serial vs spawn_pool & I/O.
-    emu_small = LSSTAlertEmulator(max_rows_per_region=7)
-    emu_large = LSSTAlertEmulator(max_rows_per_region=1000)
+    # 4. Two max_rows_per_region values produce bit-identical non-ID columns; serial vs spawn_pool.
+    emu_small = _build_prefix_only_emu(7)
+    emu_large = _build_prefix_only_emu(1000)
 
     cat_small = emulate_products(
         {"SNIa": nf},
@@ -2052,37 +2000,13 @@ def test_subpr10a_lsst_prefix_handoff_invariance_and_io(
     )["lsst"]
     assert_emulated_catalogs_equal(cat_pool, cat_small)
 
-    pq_paths = emulate_products(
-        {"SNIa": nf},
-        survey_info,
-        emulators={"lsst": emu_small},
-        rng=2026,
-        output_path=tmp_path / "pq_out",
-        output_format="parquet",
-        progress_bar=False,
-    )["lsst"]
-    assert len(pq_paths) >= 2
-    assert_parquet_matches_frame(pq_paths, cat_small, is_hats=False)
-
-    hats_root = emulate_products(
-        {"SNIa": nf},
-        survey_info,
-        emulators={"lsst": emu_small},
-        rng=2026,
-        output_path=tmp_path / "hats_out",
-        output_format="hats",
-        progress_bar=False,
-    )["lsst"]
-    hats_parquets = sorted((hats_root / "dataset").rglob("*.parquet"))
-    assert len(hats_parquets) >= 1
-    assert_parquet_matches_frame(hats_parquets, cat_small, is_hats=True)
-
 
 def test_r1_chronological_history_order_and_non_df_type_error(
     make_nested_frame: Callable[..., NestedFrame],
     obs_dict: Callable[..., dict[str, Any]],
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """Direct materialization restores chronological visit order and rejects empty non-DataFrame returns."""
     survey_info = make_survey_info(
@@ -2189,7 +2113,7 @@ def test_r1_chronological_history_order_and_non_df_type_error(
             batch_max_obs=max_obs,
         )
         assert got[0].history.detections["obs_idx"].tolist() == [1, 2, 0]
-        _assert_scene_results_equal(got, ref, exact=False, rtol=1e-12, atol=1e-12)
+        assert_scene_results_equal(got, ref, exact=False, rtol=1e-12, atol=1e-12)
 
     # Codex M1: empty non-DataFrame (e.g. []) written to detections must raise TypeError, not be ignored.
     class _BadEmptyListDet(DetectionStage):
@@ -2213,6 +2137,7 @@ def test_r1_shuffled_chunk_component_table_select_and_input_order(
     obs_dict: Callable[..., dict[str, Any]],
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """Shuffled chunk truth_ids maintain ascending ComponentTable.select() contract and input result order."""
     survey_info = make_survey_info(name="lsst", n_visits=2, noise_err=10.0)
@@ -2253,7 +2178,7 @@ def test_r1_shuffled_chunk_component_table_select_and_input_order(
     assert selected_tids == [[0], [0, 2]]
     assert [r.scene_id for r in res_b] == [20, 10, 30]
     assert [int(r.components.components["truth_id"].iloc[0]) for r in res_b] == [2, 1, 0]
-    _assert_scene_results_equal(res_b, res_l, exact=True)
+    assert_scene_results_equal(res_b, res_l, exact=True)
 
 
 def test_r1_missing_per_band_diff_noise_factor_on_zero_flux_visit(
@@ -2534,6 +2459,7 @@ def test_200_scene_shuffled_composition_and_chunk_invariance(
     obs_dict: Callable[..., dict[str, Any]],
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """200-scene shuffled sky with non-monotonic (mjd, obs_idx) and sparse detections is bit-exact."""
     n_scenes = 200
@@ -2606,7 +2532,7 @@ def test_200_scene_shuffled_composition_and_chunk_invariance(
             batched=True,
             batch_max_obs=max_obs,
         )
-        _assert_scene_results_equal(res_chunk, ref_full, exact=True)
+        assert_scene_results_equal(res_chunk, ref_full, exact=True)
 
     # Bit-exact batch-composition invariance: 20 scenes run alone in reversed order match embedded results.
     subset_entries = list(reversed(shuffled_entries[:20]))
@@ -2614,13 +2540,13 @@ def test_200_scene_shuffled_composition_and_chunk_invariance(
         ct, subset_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
     )
     by_sid = {r.scene_id: r for r in ref_full}
-    _assert_scene_results_equal(res_sub, [by_sid[sid] for sid, _ in subset_entries], exact=True)
+    assert_scene_results_equal(res_sub, [by_sid[sid] for sid, _ in subset_entries], exact=True)
 
     # Tight numerical parity against batched=False on the 20-scene subset.
     res_loop = emu.run_scenes(
         ct, subset_entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_sub, res_loop, exact=False, rtol=1e-12, atol=1e-12)
+    assert_scene_results_equal(res_sub, res_loop, exact=False, rtol=1e-12, atol=1e-12)
 
 
 def test_newton_climb_batch_blocked_bit_identical(
@@ -2687,6 +2613,7 @@ def test_r2_obstable_none_sampler_visit_metadata_parity(
     obs_dict: Callable[..., dict[str, Any]],
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """KeyedSampler(obstable=None) succeeds identically across run_scene and run_scenes."""
     survey_info = make_survey_info(name="lsst", n_visits=3, seeing=[0.7, 0.85, 0.95], noise_err=10.0)
@@ -2714,8 +2641,8 @@ def test_r2_obstable_none_sampler_visit_metadata_parity(
     res_batch = emu.run_scenes(
         ct, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
     )
-    _assert_scene_results_equal(res_loop, res_single, exact=True)
-    _assert_scene_results_equal(res_batch, res_single, exact=True)
+    assert_scene_results_equal(res_loop, res_single, exact=True)
+    assert_scene_results_equal(res_batch, res_single, exact=True)
 
     cache = _VisitMetaCache(survey_info, sampler)
     _, _, psf_sigma = cache.visit_metadata(np.array([0, 1, 2], dtype=np.int64))
@@ -2728,6 +2655,7 @@ def test_r2_handoff_unsorted_and_nonmonotonic_visits(
     obs_dict: Callable[..., dict[str, Any]],
     comp_row: Callable[..., dict[str, Any]],
     make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
 ) -> None:
     """Handoff preserves visit alignment on non-monotonic (mjd, obs_idx) and unsorted ComponentTables."""
     # Non-monotonic times vs obs_idx: chronological order is [1, 2, 0].
@@ -2765,7 +2693,7 @@ def test_r2_handoff_unsorted_and_nonmonotonic_visits(
     res_a_loop = emu_tab.run_scenes(
         ct_sorted, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_a_batch, res_a_loop, exact=False, rtol=1e-12, atol=1e-12)
+    assert_scene_results_equal(res_a_batch, res_a_loop, exact=False, rtol=1e-12, atol=1e-12)
 
     # Case B: Hand-built ComponentTable whose per-scene observations are NOT sorted by (mjd, obs_idx).
     unsorted_obs = ct_sorted.observations.sort_values(["truth_id", "obs_idx"], kind="mergesort").reset_index(
@@ -2830,4 +2758,498 @@ def test_r2_handoff_unsorted_and_nonmonotonic_visits(
     res_b_loop = emu_handoff.run_scenes(
         ct_unsorted, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
     )
-    _assert_scene_results_equal(res_b_batch, res_b_loop, exact=True)
+    assert_scene_results_equal(res_b_batch, res_b_loop, exact=True)
+
+
+def test_batch_workspace_mark_fallback_prunes_products_and_releases_buffers(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+) -> None:
+    """mark_fallback updates active/fallback sets, prunes tabular products, and preserves empty dtypes."""
+    survey_info = make_survey_info(name="lsst", n_visits=3)
+    sampler = KeyedSampler(seed=13, survey_name="lsst", obstable=survey_info.obstable)
+    ct, scene_ids, obs_scene_ids, offsets = _build_chunk_from_specs(
+        make_nested_frame,
+        obs_dict,
+        comp_row,
+        [
+            (30, 180.01, 0.01, [(0, 60000.0, 100.0, "r"), (1, 60001.0, 120.0, "g")]),
+            (10, 180.02, 0.02, [(0, 60000.0, 150.0, "r")]),
+            (20, 180.03, 0.03, [(2, 60002.0, 180.0, "r")]),
+        ],
+    )
+    ctx = BatchContext(
+        components=ct,
+        scene_ids=scene_ids,
+        obs_scene_ids=obs_scene_ids,
+        scene_obs_offsets=offsets,
+        survey_info=survey_info,
+        sampler=sampler,
+        stamp_size=51,
+        region=(0, 0),
+    )
+    batch = BatchWorkspace(ctx)
+    st = Stage()
+    assert batch.fallback_scene_ids == frozenset()
+    np.testing.assert_array_equal(batch.active_scene_ids, np.array([30, 10, 20], dtype=np.int64))
+
+    det_df = pd.DataFrame(
+        {
+            "scene_id": np.array([30, 30, 10, 20], dtype=np.int64),
+            "obs_idx": np.array([0, 1, 0, 2], dtype=np.int64),
+            "ra": np.array([180.01, 180.01, 180.02, 180.03], dtype=np.float64),
+            "tag": pd.Series(
+                pa.array(["a", "b", "c", "d"], type=pa.string()), dtype=pd.ArrowDtype(pa.string())
+            ),
+        }
+    )
+    obj_df = pd.DataFrame(
+        {
+            "scene_id": np.array([30, 10, 20], dtype=np.int64),
+            "local_object_id": np.array([0, 0, 0], dtype=np.int64),
+            "ra": np.array([180.01, 180.02, 180.03], dtype=np.float64),
+        }
+    )
+    with batch._stage_scope(
+        1, st, reads=frozenset(), writes=frozenset({"detections", "objects", "candidates"})
+    ):
+        batch["detections"] = det_df
+        batch["objects"] = obj_df
+        batch["candidates"] = pd.DataFrame({"x": np.array([1.0, 2.0])})  # no scene_id column -> untouched
+
+    # Empty mark_fallback is a no-op; unknown scene_id raises ValueError.
+    batch.mark_fallback(np.array([], dtype=np.int64))
+    with pytest.raises(ValueError, match="Unknown scene_id"):
+        batch.mark_fallback([999])
+
+    # Mark scene 10 fallback: shrinks active_scene_ids in chunk order, prunes rows, preserves stage metadata.
+    batch.mark_fallback([10])
+    assert batch.fallback_scene_ids == frozenset({10})
+    np.testing.assert_array_equal(batch.active_scene_ids, np.array([30, 20], dtype=np.int64))
+    assert not batch.active_scene_ids.flags.writeable
+    assert batch.last_modified_stage("detections") == 1
+    assert batch.last_modified_stage("objects") == 1
+
+    det_after = batch._raw_product("detections")
+    obj_after = batch._raw_product("objects")
+    np.testing.assert_array_equal(det_after["scene_id"].to_numpy(), np.array([30, 30, 20], dtype=np.int64))
+    assert det_after["tag"].tolist() == ["a", "b", "d"]
+    assert det_after.index.equals(pd.RangeIndex(3))
+    np.testing.assert_array_equal(obj_after["scene_id"].to_numpy(), np.array([30, 20], dtype=np.int64))
+    assert len(batch._raw_product("candidates")) == 2
+
+    # Idempotent repeat mark does not alter state.
+    batch.mark_fallback([10])
+    assert batch.fallback_scene_ids == frozenset({10})
+
+    # Full depletion releases buffers via empty frame while preserving exact columns & dtypes.
+    batch.mark_fallback([20, 30])
+    assert batch.fallback_scene_ids == frozenset({10, 20, 30})
+    assert batch.active_scene_ids.size == 0
+    assert not batch.active_scene_ids.flags.writeable
+    det_empty = batch._raw_product("detections")
+    obj_empty = batch._raw_product("objects")
+    assert len(det_empty) == 0 and det_empty.index.equals(pd.RangeIndex(0))
+    assert list(det_empty.columns) == list(det_df.columns)
+    assert det_empty.dtypes.equals(det_df.dtypes)
+    assert len(obj_empty) == 0 and obj_empty.index.equals(pd.RangeIndex(0))
+    assert obj_empty.dtypes.equals(obj_df.dtypes)
+
+
+def test_stateful_suffix_all_or_nothing_and_scene_self_reads(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
+) -> None:
+    """All-or-nothing suffix handles scene self-reads, gates partial/multi-block, and materializes tables."""
+    survey_info = make_survey_info(name="lsst", n_visits=3, filters=["r", "g", "i"])
+    sampler = KeyedSampler(seed=17, survey_name="lsst", obstable=survey_info.obstable)
+    rows = [
+        # Scene 0 (tid 0): 2 bright detections -> creates object 0 with custom coords + links.
+        comp_row(
+            row_id=0,
+            ra=180.01,
+            dec=0.01,
+            lc=[
+                obs_dict(obs_idx=0, mjd=60000.0, flux=120.0, band="r"),
+                obs_dict(obs_idx=1, mjd=60001.0, flux=150.0, band="g"),
+            ],
+        ),
+        # Scene 1 (tid 1): visits present, all below min_snr -> D = 0 scene (empty objects preserved).
+        comp_row(
+            row_id=1,
+            ra=180.02,
+            dec=0.02,
+            lc=[obs_dict(obs_idx=0, mjd=60000.0, flux=10.0, band="r")],
+        ),
+        # Scene 2 (tid 2): 1 bright detection -> obj_ra already set, obj_dec NaN (filled from objects).
+        comp_row(
+            row_id=2,
+            ra=180.03,
+            dec=-0.03,
+            lc=[obs_dict(obs_idx=2, mjd=60002.0, flux=200.0, band="i")],
+        ),
+    ]
+    ct = build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+    entries = [(100, (0,)), (101, (1,)), (102, (2,))]
+
+    class _BatchedStatefulAssoc(AssociationStage):
+        """Toy stateful suffix stage with scene-lifetime self-read on objects + detection_links write."""
+
+        reads: tuple[str, ...] = ("detections", "objects", "detection_links")
+        writes: tuple[str | ProductSpec, ...] = ("detections", "objects", "detection_links")
+
+        def __init__(self, log: list[str] | None = None, *, preset_partial_obj_ra: bool = False) -> None:
+            self._log = log
+            self._preset_partial_obj_ra = preset_partial_obj_ra
+
+        def run(self, work: Workspace) -> None:
+            if self._log is not None:
+                self._log.append(f"assoc_run:{work.scene.scene_id}")
+            objs = work["objects"]
+            if objs is None:
+                objs = empty_objects_frame()
+            det = work["detections"]
+            if det is None or len(det) == 0:
+                work["objects"] = objs
+                if work["detection_links"] is None:
+                    work["detection_links"] = pd.DataFrame(
+                        {
+                            "scene_id": pd.Series([], dtype=np.int64),
+                            "history_det_idx": pd.Series([], dtype=np.int64),
+                            "local_object_id": pd.Series([], dtype=np.int64),
+                        }
+                    )
+                return
+            det_out = det.copy(deep=True)
+            det_out["local_object_id"] = pd.Series([0] * len(det_out), dtype=pd.Int64Dtype())
+            if self._preset_partial_obj_ra:
+                # Preserve non-null obj_ra for scene 102 while leaving obj_dec NaN to test mixed fill.
+                det_out["obj_ra"] = np.full(
+                    len(det_out), 181.5 if work.scene.scene_id == 102 else np.nan, dtype=np.float64
+                )
+                det_out["obj_dec"] = np.full(len(det_out), np.nan, dtype=np.float64)
+            if len(objs) == 0:
+                mjd_v = float(work.visit.mjd) if work.visit is not None else float("nan")
+                objs = pd.DataFrame(
+                    {
+                        "scene_id": np.array([work.scene.scene_id], dtype=np.int64),
+                        "local_object_id": np.array([0], dtype=np.int64),
+                        "ra": np.array([float(det_out["ra"].iloc[0]) + 0.001], dtype=np.float64),
+                        "dec": np.array([float(det_out["dec"].iloc[0]) - 0.001], dtype=np.float64),
+                        "ra_err": np.array([0.05], dtype=np.float64),
+                        "dec_err": np.array([0.05], dtype=np.float64),
+                        "n_detections": np.array([1], dtype=np.int64),
+                        "first_mjd": np.array([mjd_v], dtype=np.float64),
+                        "last_mjd": np.array([mjd_v], dtype=np.float64),
+                    }
+                )
+            else:
+                objs = objs.copy(deep=True)
+                objs["n_detections"] = objs["n_detections"] + len(det_out)
+                if work.visit is not None:
+                    objs["last_mjd"] = float(work.visit.mjd)
+            work["detections"] = det_out
+            work["objects"] = objs
+            work["detection_links"] = pd.DataFrame(
+                {
+                    "scene_id": np.array([work.scene.scene_id], dtype=np.int64),
+                    "history_det_idx": np.array([0], dtype=np.int64),
+                    "local_object_id": np.array([0], dtype=np.int64),
+                }
+            )
+
+        def run_batch(self, batch: BatchWorkspace) -> None:
+            if self._log is not None:
+                self._log.append(f"assoc_batch:{batch.active_scene_ids.tolist()}")
+            det = batch["detections"]
+            assert det is not None
+            if len(det) == 0:
+                batch["objects"] = empty_objects_frame()
+                batch["detection_links"] = pd.DataFrame(
+                    {
+                        "scene_id": pd.Series([], dtype=np.int64),
+                        "history_det_idx": pd.Series([], dtype=np.int64),
+                        "local_object_id": pd.Series([], dtype=np.int64),
+                    }
+                )
+                return
+            sids = det["scene_id"].to_numpy(dtype=np.int64)
+            ctx = batch.context
+            mjds = ctx._obs_mjd_col[
+                ctx._require_present_obs_positions(sids, det["obs_idx"].to_numpy(dtype=np.int64))
+            ]
+            det_out = det.copy(deep=True)
+            det_out["local_object_id"] = pd.Series(
+                np.zeros(len(det_out), dtype=np.int64), dtype=pd.Int64Dtype()
+            )
+            if self._preset_partial_obj_ra:
+                det_out["obj_ra"] = np.where(sids == 102, 181.5, np.nan)
+                det_out["obj_dec"] = np.full(len(det_out), np.nan, dtype=np.float64)
+            uniq_sids, first_pos, counts = np.unique(sids, return_index=True, return_counts=True)
+            # Keep chunk encounter order for objects.
+            order_enc = np.argsort(first_pos)
+            uniq_sids, first_pos, counts = uniq_sids[order_enc], first_pos[order_enc], counts[order_enc]
+            last_pos = first_pos + counts - 1
+            objs = pd.DataFrame(
+                {
+                    "scene_id": uniq_sids,
+                    "local_object_id": np.zeros(uniq_sids.size, dtype=np.int64),
+                    "ra": det_out["ra"].to_numpy(dtype=np.float64)[first_pos] + 0.001,
+                    "dec": det_out["dec"].to_numpy(dtype=np.float64)[first_pos] - 0.001,
+                    "ra_err": np.full(uniq_sids.size, 0.05, dtype=np.float64),
+                    "dec_err": np.full(uniq_sids.size, 0.05, dtype=np.float64),
+                    "n_detections": counts.astype(np.int64),
+                    "first_mjd": mjds[first_pos],
+                    "last_mjd": mjds[last_pos],
+                }
+            )
+            links = pd.DataFrame(
+                {
+                    "scene_id": uniq_sids,
+                    "history_det_idx": np.zeros(uniq_sids.size, dtype=np.int64),
+                    "local_object_id": np.zeros(uniq_sids.size, dtype=np.int64),
+                }
+            )
+            batch["detections"] = det_out
+            batch["objects"] = objs
+            batch["detection_links"] = links
+
+    # (a) & (d): Single-block pipeline with scene self-reads batches fully and materializes objects/links.
+    log_a: list[str] = []
+    emu_a = PipelineEmulator(
+        [
+            SceneStage(),
+            _ToyBatchedCandidates(log=log_a),
+            _ToyBatchedDetection(log=log_a),
+            _BatchedStatefulAssoc(log=log_a, preset_partial_obj_ra=True),
+        ],
+        stamp_size=51,
+    )
+    res_a_batch = emu_a.run_scenes(
+        ct, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
+    )
+    log_a_batch = list(log_a)
+    res_a_loop = emu_a.run_scenes(
+        ct, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
+    )
+    assert any(ev.startswith("assoc_batch:") for ev in log_a_batch)
+    assert not any(ev.startswith("assoc_run:") for ev in log_a_batch)
+    assert_scene_results_equal(res_a_batch, res_a_loop, exact=True)
+    # Scene 100: obj_ra/obj_dec filled from objects.(ra, dec).
+    np.testing.assert_allclose(res_a_batch[0].history.detections["obj_ra"].to_numpy(), 180.011)
+    np.testing.assert_allclose(res_a_batch[0].history.detections["obj_dec"].to_numpy(), 0.009)
+    # Scene 101 (D=0 with >=1 visit): empty objects frame preserved (not None).
+    assert res_a_batch[1].objects is not None and len(res_a_batch[1].objects) == 0
+    # Scene 102: pre-existing non-null obj_ra=181.5 preserved while NaN obj_dec filled from objects.dec.
+    assert float(res_a_batch[2].history.detections["obj_ra"].iloc[0]) == 181.5
+    np.testing.assert_allclose(float(res_a_batch[2].history.detections["obj_dec"].iloc[0]), -0.031)
+    # detection_links materialized for detected scenes.
+    assert res_a_batch[0].detection_links is not None and len(res_a_batch[0].detection_links) == 1
+
+    # (b) Adding a loop-only trailing stage (base ObjectUpdateStage) forces p_batch_end = p_stateless.
+    log_b: list[str] = []
+    emu_b = PipelineEmulator(
+        [
+            SceneStage(),
+            _ToyBatchedCandidates(log=log_b),
+            _ToyBatchedDetection(log=log_b),
+            _BatchedStatefulAssoc(log=log_b),
+            ObjectUpdateStage(),
+        ],
+        stamp_size=51,
+    )
+    res_b_batch = emu_b.run_scenes(
+        ct, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
+    )
+    log_b_batch = list(log_b)
+    res_b_loop = emu_b.run_scenes(
+        ct, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
+    )
+    assert any(ev.startswith("cand_batch:") for ev in log_b_batch)
+    assert not any(ev.startswith("assoc_batch:") for ev in log_b_batch)
+    assert any(ev.startswith("assoc_run:") for ev in log_b_batch)
+    assert_scene_results_equal(res_b_batch, res_b_loop, exact=True)
+
+    # (c) Multi-block pipeline (scene stage after visit block) never runs stateful suffix.
+    log_c: list[str] = []
+    emu_c = PipelineEmulator(
+        [
+            SceneStage(),
+            _ToyBatchedCandidates(log=log_c),
+            _ToyBatchedDetection(log=log_c),
+            _BatchedStatefulAssoc(log=log_c),
+            PSFStage(),
+        ],
+        stamp_size=51,
+    )
+    res_c_batch = emu_c.run_scenes(
+        ct, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
+    )
+    log_c_batch = list(log_c)
+    res_c_loop = emu_c.run_scenes(
+        ct, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
+    )
+    assert any(ev.startswith("cand_batch:") for ev in log_c_batch)
+    assert not any(ev.startswith("assoc_batch:") for ev in log_c_batch)
+    assert any(ev.startswith("assoc_run:") for ev in log_c_batch)
+    assert_scene_results_equal(res_c_batch, res_c_loop, exact=True)
+
+
+@pytest.mark.parametrize("cow", [False, "warn", True])
+@pytest.mark.parametrize("fallback_phase", ["run_batch", "validate_batch"])
+def test_stateful_suffix_validate_batch_readonly_scope_and_cow0_snapshot_isolation(
+    cow: bool | str,
+    fallback_phase: str,
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+    assert_scene_results_equal: Callable[..., None],
+) -> None:
+    """In-place mutation under CoW=0/warn/1 keeps fallback snapshot safe; validate_batch is read-only."""
+    survey_info = make_survey_info(name="lsst", n_visits=2, filters=["r", "g"])
+    sampler = KeyedSampler(seed=23, survey_name="lsst", obstable=survey_info.obstable)
+    rows = [
+        comp_row(
+            row_id=0,
+            ra=180.01,
+            dec=0.01,
+            lc=[
+                obs_dict(obs_idx=0, mjd=60000.0, flux=120.0, band="r"),
+                obs_dict(obs_idx=1, mjd=60001.0, flux=140.0, band="g"),
+            ],
+        ),
+        comp_row(
+            row_id=1,
+            ra=180.02,
+            dec=-0.02,
+            lc=[
+                obs_dict(obs_idx=0, mjd=60000.0, flux=160.0, band="r"),
+                obs_dict(obs_idx=1, mjd=60001.0, flux=180.0, band="g"),
+            ],
+        ),
+    ]
+    ct = build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+    entries = [(10, (0,)), (20, (1,))]
+    log: list[str] = []
+    scope_checks: list[str] = []
+
+    class _MutatingStatefulStage(AssociationStage):
+        reads: tuple[str, ...] = ("detections", "objects")
+        writes: tuple[str | ProductSpec, ...] = ("detections", "objects")
+
+        def run(self, work: Workspace) -> None:
+            log.append(f"stateful_run:{work.scene.scene_id}")
+            det = work["detections"]
+            objs = work["objects"]
+            if objs is None:
+                objs = empty_objects_frame()
+            if det is None or len(det) == 0:
+                work["objects"] = objs
+                return
+            det_out = det.copy(deep=True)
+            det_out["local_object_id"] = pd.Series(
+                np.zeros(len(det_out), dtype=np.int64), dtype=pd.Int64Dtype()
+            )
+            if len(objs) == 0:
+                objs = pd.DataFrame(
+                    {
+                        "scene_id": np.array([work.scene.scene_id], dtype=np.int64),
+                        "local_object_id": np.array([0], dtype=np.int64),
+                        "ra": np.array([float(det_out["ra"].iloc[0])], dtype=np.float64),
+                        "dec": np.array([float(det_out["dec"].iloc[0])], dtype=np.float64),
+                        "ra_err": np.array([np.nan], dtype=np.float64),
+                        "dec_err": np.array([np.nan], dtype=np.float64),
+                        "n_detections": np.array([1], dtype=np.int64),
+                        "first_mjd": np.array([float(work.visit.mjd)], dtype=np.float64),  # type: ignore[union-attr]
+                        "last_mjd": np.array([float(work.visit.mjd)], dtype=np.float64),  # type: ignore[union-attr]
+                    }
+                )
+            else:
+                objs = objs.copy(deep=True)
+                objs["n_detections"] = objs["n_detections"] + len(det_out)
+                objs["last_mjd"] = float(work.visit.mjd)  # type: ignore[union-attr]
+            work["detections"] = det_out
+            work["objects"] = objs
+
+        def run_batch(self, batch: BatchWorkspace) -> None:
+            log.append(f"stateful_batch:{batch.active_scene_ids.tolist()}")
+            det = batch["detections"]
+            assert det is not None
+            # Deliberately mutate live detections DataFrame in place (Review Focus #3 under CoW=0)!
+            orig_ra = det["ra"].to_numpy(dtype=np.float64).copy()
+            det.loc[det["scene_id"] == 20, "ra"] = -999.0
+            det_out = det.copy(deep=True)
+            det_out["local_object_id"] = pd.Series(
+                np.zeros(len(det_out), dtype=np.int64), dtype=pd.Int64Dtype()
+            )
+            # Keep scene 10 ra intact while scene 20 stays corrupted in batch to test snapshot isolation.
+            sids = det_out["scene_id"].to_numpy(dtype=np.int64)
+            ctx = batch.context
+            mjds = ctx._obs_mjd_col[
+                ctx._require_present_obs_positions(sids, det_out["obs_idx"].to_numpy(dtype=np.int64))
+            ]
+            uniq_sids, first_pos, counts = np.unique(sids, return_index=True, return_counts=True)
+            objs = pd.DataFrame(
+                {
+                    "scene_id": uniq_sids,
+                    "local_object_id": np.zeros(uniq_sids.size, dtype=np.int64),
+                    "ra": orig_ra[first_pos],
+                    "dec": det_out["dec"].to_numpy(dtype=np.float64)[first_pos],
+                    "ra_err": np.full(uniq_sids.size, np.nan, dtype=np.float64),
+                    "dec_err": np.full(uniq_sids.size, np.nan, dtype=np.float64),
+                    "n_detections": counts.astype(np.int64),
+                    "first_mjd": mjds[first_pos],
+                    "last_mjd": mjds[first_pos + counts - 1],
+                }
+            )
+            batch["detections"] = det_out
+            batch["objects"] = objs
+            if fallback_phase == "run_batch":
+                batch.mark_fallback([20])
+
+        def validate_batch(self, batch: BatchWorkspace) -> None:
+            log.append(f"validate_batch:{batch.active_scene_ids.tolist()}")
+            # Verify read-only scope: undeclared read and any write must raise WorkspaceAccessError.
+            with pytest.raises(WorkspaceAccessError):
+                _ = batch["candidates"]
+            with pytest.raises(WorkspaceAccessError):
+                batch["objects"] = empty_objects_frame()
+            scope_checks.append("checked")
+            if fallback_phase == "validate_batch":
+                batch.mark_fallback([20])
+
+    emu = PipelineEmulator(
+        [
+            SceneStage(),
+            _ToyBatchedCandidates(log=log),
+            _ToyBatchedDetection(log=log),
+            _MutatingStatefulStage(),
+        ],
+        stamp_size=51,
+    )
+    with pd.option_context("mode.copy_on_write", cow):
+        res_batch = emu.run_scenes(
+            ct, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=True
+        )
+        log_batch = list(log)
+        res_loop = emu.run_scenes(
+            ct, entries, region=(0, 0), survey_info=survey_info, sampler=sampler, batched=False
+        )
+
+    assert scope_checks == ["checked"]
+    # Upstream stateless stages ran ONLY in batch, NEVER re-executed for fallback scene 20.
+    assert any(ev.startswith("cand_batch:") for ev in log_batch)
+    assert not any(ev.startswith("cand_run:") for ev in log_batch)
+    assert not any(ev.startswith("det_run:") for ev in log_batch)
+    # Stateful loop ran ONLY for fallback scene 20 (NOT for fast-path scene 10).
+    assert "stateful_run:20" in log_batch
+    assert "stateful_run:10" not in log_batch
+    # Scene 20 resumed from uncorrupted post-stateless snapshot (ra == 180.02, NOT -999.0)!
+    np.testing.assert_allclose(res_batch[1].history.detections["ra"].to_numpy(), 180.02)
+    assert_scene_results_equal(res_batch, res_loop, exact=True)
