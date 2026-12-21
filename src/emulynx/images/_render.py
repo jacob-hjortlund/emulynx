@@ -1,9 +1,10 @@
-"""Internal AstroPhot 1.0.0 unlensed rendering engine and runtime context."""
+"""Internal AstroPhot 1.0.0 unlensed and strong-lensed rendering engine and runtime context."""
 
 from __future__ import annotations
 
+import functools
 import math
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -14,9 +15,12 @@ from scipy.special import gammainc, roots_legendre
 
 from .._validation import normalize_str_tuple
 from ..exceptions import CompatibilityError
+from ._lens_prep import _PreparedLens, extract_lens_centers
 from ._optional import import_astrophot, import_torch
 from ._sersic import sersic_b_n, sersic_truncation_radius, sersic_unit_flux_ie
 from .grid import ImagePlane, SceneGrid
+
+_LENS_CENTER_AVOIDANCE_EPS_ARCSEC: float = 1e-6
 
 _AP_INTEGRATE_FRACTION: float = 0.05
 # Floor integrate_fraction so >=16 pixels reach depth-2 5x5 refinement (n_px * f^2 >= 16).
@@ -59,14 +63,27 @@ class _ComponentJob:
 
 
 @dataclass(frozen=True)
+class _LensedPayload:
+    """Prepared strong-lens ray-tracing payload for one lensed galaxy system."""
+
+    prepared_lens: _PreparedLens
+    param_values: tuple[float, ...]
+    lens_x: float
+    lens_y: float
+    src_rel_lens_x: float
+    src_rel_lens_y: float
+
+
+@dataclass(frozen=True)
 class _GalaxyJob:
-    """Prepared rendering specification for one unlensed galaxy system."""
+    """Prepared rendering specification for one unlensed or strong-lensed galaxy system."""
 
     node_label: str
     class_label: str
     cx: float
     cy: float
     components: tuple[_ComponentJob, ...]
+    lens_payload: _LensedPayload | None = None
 
 
 @contextmanager
@@ -203,6 +220,20 @@ def _thin_ridge_mask(
     return mask
 
 
+def _sersic_component_kwargs(morph: _MorphParams, n_px: int) -> dict[str, Any]:
+    """Build pinned AstroPhot SersicGalaxy keyword arguments for a unit-flux component."""
+    integrate_fraction = min(1.0, max(_AP_INTEGRATE_FRACTION, math.sqrt(_AP_MIN_DEPTH2_REFINED_PX / n_px)))
+    return {
+        **_AP_SERSIC_KWARGS,
+        "q": morph.q,
+        "PA": (-math.radians(morph.pa_deg)) % math.pi,
+        "n": morph.n,
+        "Re": morph.r_eff,
+        "Ie": sersic_unit_flux_ie(morph.n, morph.r_eff, morph.q),
+        "integrate_fraction": integrate_fraction,
+    }
+
+
 def _render_unlensed_component(
     ap: Any,
     target: Any,
@@ -227,22 +258,12 @@ def _render_unlensed_component(
     if core_bounds == bounds or (ridge_mask is not None and bool(np.all(ridge_mask))):
         ii, jj = np.meshgrid(np.arange(i0, i1, dtype=np.intp), np.arange(j0, j1, dtype=np.intp))
         return bounds, _integrate_sersic_pixels(grid, ii, jj, cx, cy, morph)
-    n_px = (i1 - i0) * (j1 - j0)
-    integrate_fraction = min(1.0, max(_AP_INTEGRATE_FRACTION, math.sqrt(_AP_MIN_DEPTH2_REFINED_PX / n_px)))
-    pa_ap = (-math.radians(morph.pa_deg)) % math.pi
-    ie = sersic_unit_flux_ie(morph.n, morph.r_eff, morph.q)
     model = ap.models.SersicGalaxy(
         name="comp",
         target=target,
         window=ap.Window(bounds, target),
         center=[cx, cy],
-        q=morph.q,
-        PA=pa_ap,
-        n=morph.n,
-        Re=morph.r_eff,
-        Ie=ie,
-        integrate_fraction=integrate_fraction,
-        **_AP_SERSIC_KWARGS,
+        **_sersic_component_kwargs(morph, (i1 - i0) * (j1 - j0)),
     )
     stamp = np.asarray(model().data, dtype=np.float64)
     if ridge_mask is not None:
@@ -256,6 +277,110 @@ def _render_unlensed_component(
             grid, ii, jj, cx, cy, morph
         )
     return bounds, stamp
+
+
+@functools.lru_cache(maxsize=1)
+def _get_lensed_sersic_cls() -> type[Any]:
+    """Lazily define and cache the AstroPhot SersicGalaxy subclass for ray-traced rendering."""
+    ap = import_astrophot()
+    torch = import_torch()
+    base_cls: Any = ap.models.SersicGalaxy
+
+    class _LensedSersicGalaxy(base_cls):
+        """SersicGalaxy evaluating source-plane brightness via an external ray-trace closure."""
+
+        def __init__(self, *, raytrace_fn: Callable[[Any, Any], tuple[Any, Any]], **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            # Bypass caskade.Module.__setattr__ so no caustics lens is adopted into children.
+            object.__setattr__(self, "_raytrace_fn", raytrace_fn)
+
+        def brightness(self, x: Any, y: Any) -> Any:
+            """Evaluate ray-traced Sersic brightness, masking any non-finite ray outputs to zero."""
+            x_t = torch.as_tensor(x, dtype=torch.float64, device="cpu")
+            y_t = torch.as_tensor(y, dtype=torch.float64, device="cpu")
+            beta_x, beta_y = self._raytrace_fn(x_t, y_t)
+            val = super().brightness(x=beta_x, y=beta_y)
+            finite = torch.isfinite(beta_x) & torch.isfinite(beta_y) & torch.isfinite(val)
+            return torch.where(finite, val, torch.zeros_like(val))
+
+    return _LensedSersicGalaxy
+
+
+def _make_raytrace_closure(torch: Any, payload: _LensedPayload) -> Callable[[Any, Any], tuple[Any, Any]]:
+    """Build a CPU float64 ray-trace closure with radial singularity avoidance around sub-lens centers."""
+    prepared = payload.prepared_lens
+    x_params = (
+        torch.tensor(payload.param_values, dtype=torch.float64, device="cpu")
+        if payload.param_values
+        else None
+    )
+    centers = extract_lens_centers(prepared, payload.param_values, x_params)
+    stored_lens = prepared.stored_lens
+    lens_x, lens_y = payload.lens_x, payload.lens_y
+    eps = _LENS_CENTER_AVOIDANCE_EPS_ARCSEC
+
+    def _raytrace(x: Any, y: Any) -> tuple[Any, Any]:
+        dx, dy = x - lens_x, y - lens_y
+        for x0, y0 in centers:
+            rx, ry = dx - x0, dy - y0
+            r = torch.hypot(rx, ry)
+            close = r < eps
+            if bool(torch.any(close)):
+                zero = r <= 1e-300
+                scale = eps / torch.where(zero, torch.ones_like(r), r)
+                safe_rx = torch.where(zero, torch.full_like(r, eps), rx * scale)
+                safe_ry = torch.where(zero, torch.zeros_like(r), ry * scale)
+                dx = torch.where(close, x0 + safe_rx, dx)
+                dy = torch.where(close, y0 + safe_ry, dy)
+        beta_x, beta_y = (
+            stored_lens.raytrace(dx, dy, params=x_params)
+            if x_params is not None
+            else stored_lens.raytrace(dx, dy)
+        )
+        return beta_x, beta_y
+
+    return _raytrace
+
+
+def _render_lensed_component(
+    ap: Any,
+    torch: Any,
+    target: Any,
+    grid: SceneGrid,
+    *,
+    payload: _LensedPayload,
+    morph: _MorphParams,
+) -> NDArray[np.float64]:
+    """Render one unit-flux strong-lensed Sersic component across the full SceneGrid."""
+    lensed_cls = _get_lensed_sersic_cls()
+    model = lensed_cls(
+        name="lensed",
+        target=target,
+        window=ap.Window((0, grid.nx, 0, grid.ny), target),
+        raytrace_fn=_make_raytrace_closure(torch, payload),
+        center=[payload.src_rel_lens_x, payload.src_rel_lens_y],
+        **_sersic_component_kwargs(morph, grid.nx * grid.ny),
+    )
+    return np.asarray(model().data, dtype=np.float64)
+
+
+def _render_component_for_job(
+    ap: Any,
+    torch: Any,
+    target: Any,
+    grid: SceneGrid,
+    job: _GalaxyJob,
+    morph: _MorphParams,
+) -> tuple[tuple[int, int, int, int], NDArray[np.float64]] | None:
+    """Dispatch one galaxy component to the full-grid lensed or windowed unlensed renderer."""
+    if job.role == "lensed":
+        if job.lens_payload is None:
+            raise ValueError(
+                f"Lensed galaxy job {job.node_label!r} in class {job.class_label!r} is missing lens_payload."
+            )
+        stamp = _render_lensed_component(ap, torch, target, grid, payload=job.lens_payload, morph=morph)
+        return (0, grid.nx, 0, grid.ny), stamp
+    return _render_unlensed_component(ap, target, grid, cx=job.cx, cy=job.cy, morph=morph)
 
 
 def _try_resolve_band_key(comp: _ComponentJob, survey_name: str, band: str) -> str | None:
@@ -313,9 +438,10 @@ class StaticLightPlane:
 
     Band lookups resolve ``<survey_name>_<band>`` before ``<band>`` per component and
     validate every job before taking a zero-flux short-circuit. Achromatic components are
-    rendered once per uncovered batch of bands into their tight windows, accumulated directly
-    into active band planes, discarded immediately, and stored solely as read-only ``rfft2``
-    arrays. Band-varying components remain lazy and render only when their band is requested.
+    rendered once per uncovered batch of bands into their tight windows (or full grid when
+    strong-lensed), accumulated directly into active band planes, discarded immediately, and
+    stored solely as read-only ``rfft2`` arrays. Band-varying components remain lazy and render
+    only when their band is requested.
 
     Parameters
     ----------
@@ -367,6 +493,7 @@ class StaticLightPlane:
     def _render_achromatic(
         self,
         ap: Any,
+        torch: Any,
         target: Any,
         achromatic: Sequence[tuple[_GalaxyJob, _ComponentJob, _MorphParams, str]],
         band: str,
@@ -380,7 +507,7 @@ class StaticLightPlane:
             flux_entries = [(tb, f) for tb, keys in target_specs if (f := comp.fluxes[keys[comp_idx]]) != 0.0]
             if not flux_entries:
                 continue
-            rendered = _render_unlensed_component(ap, target, self._grid, cx=job.cx, cy=job.cy, morph=morph)
+            rendered = _render_component_for_job(ap, torch, target, self._grid, job, morph)
             if rendered is None:
                 continue
             (i0, i1, j0, j1), stamp = rendered
@@ -402,13 +529,14 @@ class StaticLightPlane:
     def _render_band_varying(
         self,
         ap: Any,
+        torch: Any,
         target: Any,
         active_varying: Sequence[tuple[_GalaxyJob, _MorphParams, float]],
     ) -> NDArray[np.complex128]:
         """Render active band-varying components into one real-space sum and return its ``rfft2``."""
         band_accum = np.zeros(self._grid.shape, dtype=np.float64)
         for job, morph, flux in active_varying:
-            rendered = _render_unlensed_component(ap, target, self._grid, cx=job.cx, cy=job.cy, morph=morph)
+            rendered = _render_component_for_job(ap, torch, target, self._grid, job, morph)
             if rendered is None:
                 continue
             (i0, i1, j0, j1), stamp = rendered
@@ -473,12 +601,12 @@ class StaticLightPlane:
         need_achromatic = (band not in self._achromatic_covered) and has_nonzero_achrom
         var_fft: NDArray[np.complex128] | None = None
         if need_achromatic or active_varying:
-            with _render_context() as (ap, _):
+            with _render_context() as (ap, torch):
                 target = _make_target_image(ap, self._grid)
                 if need_achromatic:
-                    self._render_achromatic(ap, target, achromatic, band)
+                    self._render_achromatic(ap, torch, target, achromatic, band)
                 if active_varying:
-                    var_fft = self._render_band_varying(ap, target, active_varying)
+                    var_fft = self._render_band_varying(ap, torch, target, active_varying)
 
         achrom_fft = self._achromatic_fourier.pop(band, None)
         if var_fft is not None:
