@@ -2,32 +2,44 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
+from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
+from lightcurvelynx.noise_models.base_noise_models import PoissonFluxNoiseModel
+from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
-from nested_pandas import NestedFrame
+from nested_pandas import NestedDtype, NestedFrame
 
 from emulynx.batch import BatchContext, BatchWorkspace
 from emulynx.components import ComponentTable, build_component_table
+from emulynx.emulate import emulate_products
 from emulynx.hats_io import angular_separation_arcsec
-from emulynx.pipeline_emulator import PipelineEmulator
+from emulynx.pipeline_emulator import PipelineEmulator, SceneExecutionResult
 from emulynx.sampler import KeyedSampler, tangent_to_sky
+from emulynx.scenes import FriendsOfFriendsScenes
+from emulynx.schema import assemble_region_output
 from emulynx.stages import AssociationStage, DetectionStage, ObjectUpdateStage, SceneStage, Stage
 from emulynx.surveys.lsst import (
     BipartiteAssociation,
+    Extendedness,
     ForcedSelection,
+    LSSTAlertEmulator,
     NearestNeighbourAssociation,
     ObjectUpdate,
     ReliabilityStep,
+    expand_object_state,
 )
 from emulynx.surveys.lsst.object_update import _compute_mean_position
 from emulynx.surveys.lsst.summaries import BAND_FLUX_METRICS, _compute_band_summary
 from emulynx.tabular import GaussianCandidates, GaussianDetection, GaussianForced, GaussianMeasurement
-from emulynx.vetting import DetectionDraws, VettingModel, VettingStage
+from emulynx.vetting import ConstantVettingModel, DetectionDraws, VettingModel, VettingStage, VettingStep
 from emulynx.workspace import Workspace, empty_detections_frame
 
 
@@ -63,6 +75,21 @@ def _det_row(
         "ixy_psf": 0.0,
         "local_object_id": pd.NA,
     }
+
+
+def _assemble_catalog(
+    results: Sequence[SceneExecutionResult], emu: PipelineEmulator, info: SurveyInfo
+) -> NestedFrame:
+    """Assemble region output for ``results`` using ``emu``'s schema and ``info``'s obstable."""
+    catalog, _ = assemble_region_output(
+        results,
+        region=(0, 0),
+        obstable=info.obstable,
+        declared_columns=emu.declared_columns,
+        stamp_size=emu.stamp_size,
+        n_stages=len(emu.stages),
+    )
+    return catalog
 
 
 class _ObsIdxScoreModel(VettingModel):
@@ -1469,6 +1496,589 @@ def test_gaussian_forced_batch_zero_flux_and_absent_visit_skip(
     assert len(forced_df) == 2
     np.testing.assert_allclose(forced_df["forced_fluxerr"].to_numpy(), np.array([10.0, 13.0]))
     assert bool(np.all(np.isfinite(forced_df["forced_flux"].to_numpy())))
+
+
+def _assert_lsst_nested_catalog_parity(actual: NestedFrame, expected: NestedFrame) -> None:
+    """Assert full Section 7 discrete-exact and tight-float parity on LSST catalogs and object_state."""
+    assert list(actual.columns) == list(expected.columns)
+    assert len(actual) == len(expected)
+
+    act_exp = expand_object_state(actual)
+    exp_exp = expand_object_state(expected)
+
+    nested_cols = [c for c in act_exp.columns if isinstance(act_exp[c].dtype, NestedDtype)]
+    assert nested_cols == [c for c in exp_exp.columns if isinstance(exp_exp[c].dtype, NestedDtype)]
+    outer_cols = [c for c in act_exp.columns if c not in nested_cols]
+
+    def _check_col_tol(
+        col: str, s_a: pd.Series, s_e: pd.Series, *, ferr_ref: np.ndarray | None = None
+    ) -> None:
+        assert s_a.dtype == s_e.dtype, f"dtype mismatch on {col!r}: {s_a.dtype} vs {s_e.dtype}"
+        if not pd.api.types.is_float_dtype(s_e.dtype):
+            pd.testing.assert_series_equal(
+                s_a.reset_index(drop=True), s_e.reset_index(drop=True), check_exact=True
+            )
+            return
+        a = s_a.to_numpy(dtype=np.float64, na_value=np.nan)
+        e = s_e.to_numpy(dtype=np.float64, na_value=np.nan)
+        np.testing.assert_array_equal(np.isnan(a), np.isnan(e), err_msg=f"NaN mask mismatch on {col!r}")
+        ok = ~np.isnan(e)
+        if not bool(np.any(ok)):
+            return
+        av, ev = a[ok], e[ok]
+        if col in ("ra", "dec", "obj_ra", "obj_dec"):
+            diff = np.abs(av - ev)
+            if col in ("ra", "obj_ra"):
+                diff = np.minimum(diff, 360.0 - diff)
+            assert bool(np.all(diff < 1e-11)), f"{col!r} max coord diff {float(diff.max()):.3e} >= 1e-11 deg"
+        elif col in ("ra_err", "dec_err", "obj_ra_err", "obj_dec_err"):
+            np.testing.assert_allclose(av, ev, rtol=1e-7, atol=1e-12, err_msg=f"Mismatch on {col!r}")
+        elif col == "forced_flux":
+            assert ferr_ref is not None
+            tol = 1e-8 * np.abs(ev) + 1e-8 * ferr_ref[ok]
+            diff = np.abs(av - ev)
+            assert bool(np.all(diff <= tol)), f"forced_flux max diff {float(diff.max()):.3e} > tol"
+        elif "_flux_" in col or col.startswith("band_flux_"):
+            np.testing.assert_allclose(av, ev, rtol=1e-8, atol=1e-11, err_msg=f"Mismatch on {col!r}")
+        else:
+            np.testing.assert_allclose(av, ev, rtol=1e-11, atol=1e-11, err_msg=f"Mismatch on {col!r}")
+
+    for col in outer_cols:
+        _check_col_tol(col, act_exp[col], exp_exp[col])
+
+    for ncol in nested_cols:
+        assert act_exp[ncol].dtype == exp_exp[ncol].dtype
+        len_a = np.asarray(act_exp[ncol].array.list_lengths, dtype=np.int64)
+        len_e = np.asarray(exp_exp[ncol].array.list_lengths, dtype=np.int64)
+        np.testing.assert_array_equal(len_a, len_e, err_msg=f"List lengths differ for {ncol!r}")
+        if int(len_e.sum()) == 0:
+            continue
+        flat_a = act_exp[ncol].nest.to_flat()
+        flat_e = exp_exp[ncol].nest.to_flat()
+        assert list(flat_a.columns) == list(flat_e.columns)
+        if ncol in ("truth", "band_updates"):
+            arr_a = pa.array(act_exp[ncol].array)
+            arr_e = pa.array(exp_exp[ncol].array)
+            arr_a = arr_a.combine_chunks() if isinstance(arr_a, pa.ChunkedArray) else arr_a
+            arr_e = arr_e.combine_chunks() if isinstance(arr_e, pa.ChunkedArray) else arr_e
+            assert arr_a.equals(arr_e), f"Exact Arrow mismatch on {ncol!r}"
+            continue
+        ferr_ref = (
+            flat_e["forced_fluxerr"].to_numpy(dtype=np.float64, na_value=np.nan)
+            if "forced_fluxerr" in flat_e.columns
+            else None
+        )
+        for sub_col in flat_e.columns:
+            _check_col_tol(sub_col, flat_a[sub_col], flat_e[sub_col], ferr_ref=ferr_ref)
+
+
+@pytest.fixture(scope="module")
+def _mixed_lsst_sky(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_passbands: Callable[..., Any],
+) -> tuple[SurveyInfo, NestedFrame, ComponentTable, list[tuple[int, tuple[int, ...]]]]:
+    """Build one module-scoped 205-scene mixed LSST sky reused across E2E parity and I/O tests."""
+    n_isolated = 195
+    n_blends = 10
+    rng = np.random.default_rng(2026)
+    # 12 visits: equal-MJD pair (visits 2 & 3), varying seeing & rotation, plus 400-day forced tail.
+    times = [
+        60000.0,
+        60002.0,
+        60005.0,
+        60005.0,
+        60010.0,
+        60018.0,
+        60030.0,
+        60050.0,
+        60100.0,
+        60360.0,
+        60370.0,
+        60420.0,
+    ]
+    n_vis = len(times)
+    filters = ["u", "g", "r", "i", "z", "y"] * 2
+    seeing = 0.65 + 0.03 * np.arange(n_vis, dtype=np.float64)
+    pixel_scale = 0.2
+    df_obs = pd.DataFrame(
+        {
+            "ra": 180.0 + 0.01 * np.arange(n_vis, dtype=np.float64),
+            "dec": np.zeros(n_vis, dtype=np.float64),
+            "time": np.array(times, dtype=np.float64),
+            "filter": filters,
+            "seeing": seeing,
+            "psf_footprint": GAUSS_EFF_AREA2FWHM_SQ * (seeing / pixel_scale) ** 2,
+            "rotation": (15.0 * np.arange(n_vis, dtype=np.float64)) % 360.0,
+            "exptime": np.full(n_vis, 30.0, dtype=np.float64),
+            "sky_bg_e": np.full(n_vis, 450.0, dtype=np.float64),
+            "zp": np.full(n_vis, 0.1, dtype=np.float64),
+            "read_noise": np.full(n_vis, 5.0, dtype=np.float64),
+            "dark_current": np.full(n_vis, 0.01, dtype=np.float64),
+        }
+    )
+    info = SurveyInfo(
+        obstable=ObsTable(df_obs, pixel_scale=pixel_scale, survey_name="lsst"),
+        passbands=make_passbands(("u", "g", "r", "i", "z", "y")),
+        noise_model=PoissonFluxNoiseModel(),
+        survey_name="lsst",
+        validate=True,
+    )
+
+    rows: list[dict[str, Any]] = []
+    entries: list[tuple[int, tuple[int, ...]]] = []
+    rid = 0
+    sid = 0
+    for i in range(n_isolated):
+        ra = 179.6 + 0.8 * (i / n_isolated)
+        dec = -0.35 + 0.7 * ((i * 37) % n_isolated) / n_isolated
+        if i % 8 == 0:
+            # Undetected D=0 faint scene.
+            lc = [obs_dict(obs_idx=v, mjd=times[v], flux=0.0, band=filters[v]) for v in range(n_vis)]
+        else:
+            peak = float(rng.uniform(120.0, 900.0))
+            lc = []
+            for v in range(n_vis):
+                if v < 8:
+                    fl = peak * float(np.exp(-0.5 * ((v - 3.0) / 2.5) ** 2))
+                elif v < 10:
+                    fl = 0.0  # pure forced-photometry zero-flux tail
+                else:
+                    # Most scenes have aging forced tails (stay batched); a few have late dets (fallback).
+                    fl = 250.0 if (i % 40 == 1 and v == 11) else 0.0
+                lc.append(obs_dict(obs_idx=v, mjd=times[v], flux=fl, band=filters[v]))
+        rows.append(comp_row(row_id=rid, ra=ra, dec=dec, lc=lc))
+        entries.append((sid, (rid,)))
+        rid += 1
+        sid += 1
+
+    for j in range(n_blends):
+        base_ra = 180.5 + 0.03 * j
+        base_dec = -0.2 + 0.04 * j
+        tids: list[int] = []
+        for member, dra_arcsec in enumerate((0.0, 1.4)):
+            lc = [
+                obs_dict(
+                    obs_idx=v,
+                    mjd=times[v],
+                    flux=(220.0 + 60.0 * member) if v < 7 else 0.0,
+                    band=filters[v],
+                )
+                for v in range(n_vis)
+            ]
+            rows.append(comp_row(row_id=rid, ra=base_ra + dra_arcsec / 3600.0, dec=base_dec, lc=lc))
+            tids.append(rid)
+            rid += 1
+        entries.append((sid, tuple(tids)))
+        sid += 1
+
+    nf = make_nested_frame(rows)
+    ct = build_component_table({"SNIa": nf}, survey_idx=0)
+    return info, nf, ct, entries
+
+
+def test_lsst_full_e2e_mixed_sky_parity_and_execution_counts(
+    _mixed_lsst_sky: tuple[SurveyInfo, NestedFrame, ComponentTable, list[tuple[int, tuple[int, ...]]]],
+    spy_stage_counts: Callable[..., tuple[dict[str, int], dict[str, int]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """205 mixed-scene LSSTAlertEmulator runs all 9 batched stages and matches loop across versions."""
+    info, _, ct, entries = _mixed_lsst_sky
+    sampler = KeyedSampler(seed=101, survey_name="lsst", obstable=info.obstable)
+    diff_kappa = {"u": 1.2, "g": 1.1, "r": 1.0, "i": 1.05, "z": 1.15, "y": 1.3}
+
+    # 1. Full 205-scene mixed sky on version="latest" with explicit execution counters on ALL 9 stages.
+    emu = LSSTAlertEmulator(version="latest", deblend=False, diff_noise_factor=diff_kappa)
+    batch_calls, loop_calls = spy_stage_counts(monkeypatch, emu)
+
+    res_b = emu.run_scenes(ct, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=True)
+    snap_batch, snap_loop = dict(batch_calls), dict(loop_calls)
+    res_l = emu.run_scenes(ct, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=False)
+
+    expected_9 = [
+        "GaussianCandidates",
+        "GaussianDetection",
+        "GaussianMeasurement",
+        "Extendedness",
+        "VettingStage",
+        "BipartiteAssociation",
+        "ObjectUpdate",
+        "ForcedSelection",
+        "GaussianForced",
+    ]
+    assert {n: snap_batch.get(n, 0) for n in expected_9} == dict.fromkeys(expected_9, 1)
+    # Stateless stages looped ONLY on the 10 blended pairs (120 visit calls), NEVER on 1-comp fallbacks!
+    for s_name in expected_9[:5]:
+        assert snap_loop.get(s_name, 0) == 10 * 12
+    # Stateful stages looped on blends + the ~5 late-detection aging scenes (< 30% of all 205 scenes).
+    assert 10 * 12 < snap_loop["ObjectUpdate"] < 25 * 12
+
+    cat_b = _assemble_catalog(res_b, emu, info)
+    cat_l = _assemble_catalog(res_l, emu, info)
+    assert len(cat_b) > 150
+    _assert_lsst_nested_catalog_parity(cat_b, cat_l)
+
+    # 2. Historical versions & deblend=True parity on a 14-scene mixed subset (10 isolated + 4 blends).
+    sub_entries = entries[:10] + entries[-4:]
+    for cfg in (
+        {"version": "latest", "deblend": True},
+        {"version": "2026-06-24", "deblend": False},
+        {"version": "2026-02-24", "deblend": False},
+    ):
+        emu_v = LSSTAlertEmulator(diff_noise_factor=diff_kappa, **cfg)  # type: ignore[arg-type]
+        v_batch_calls, _ = spy_stage_counts(monkeypatch, emu_v)
+
+        rb = emu_v.run_scenes(ct, sub_entries, region=(0, 0), survey_info=info, sampler=sampler, batched=True)
+        rl = emu_v.run_scenes(
+            ct, sub_entries, region=(0, 0), survey_info=info, sampler=sampler, batched=False
+        )
+        assert len(v_batch_calls) == 9 and all(v >= 1 for v in v_batch_calls.values())
+        cb = _assemble_catalog(rb, emu_v, info)
+        cl = _assemble_catalog(rl, emu_v, info)
+        _assert_lsst_nested_catalog_parity(cb, cl)
+
+
+def test_lsst_hand_assembled_bernoulli_and_score_gating_parity(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+    spy_stage_counts: Callable[..., tuple[dict[str, int], dict[str, int]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hand-assembled LSST pipeline with Bernoulli + numeric score steps matches batched=False across cuts."""
+    n_vis = 8
+    filters = ["g", "r", "i", "z", "g", "r", "i", "z"]
+    times = [60000.0 + 3.0 * k for k in range(n_vis)]
+    info = make_survey_info(name="lsst", n_visits=n_vis, filters=filters, times=times, noise_err=10.0)
+    sampler = KeyedSampler(seed=102, survey_name="lsst", obstable=info.obstable)
+
+    rows = [
+        comp_row(
+            row_id=s,
+            ra=180.0 + 0.01 * s,
+            dec=-0.05 + 0.005 * s,
+            lc=[obs_dict(obs_idx=v, mjd=times[v], flux=350.0, band=filters[v]) for v in range(n_vis)],
+        )
+        for s in range(30)
+    ]
+    ct = build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+    entries = [(s, (s,)) for s in range(30)]
+
+    # Scores exercise: <0.1 (vetted out), [0.1, 0.3) (fails new_object_min_score),
+    # [0.3, 0.5) (spawns/matches object, fails forced_min_score), >=0.5 (counts for forced).
+    score_model = _ObsIdxScoreModel({0: 0.05, 1: 0.2, 2: 0.4, 3: 0.45, 4: 0.7, 5: 0.25, 6: 0.85, 7: 0.9})
+    emu = PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(10.0),
+            GaussianCandidates(),
+            GaussianDetection(),
+            GaussianMeasurement(),
+            Extendedness(),
+            VettingStage(
+                [
+                    VettingStep("bern_gate", ConstantVettingModel(pass_rate=0.6)),
+                    ReliabilityStep(score_model, min_score=0.1),
+                ]
+            ),
+            BipartiteAssociation(radius=1.0, new_object_min_score=0.3),
+            ObjectUpdate(),
+            ForcedSelection(history_threshold=2, min_score=0.5),
+            GaussianForced(),
+        ],
+        stamp_size=51,
+    )
+    batch_calls, _ = spy_stage_counts(monkeypatch, emu)
+
+    res_b = emu.run_scenes(ct, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=True)
+    res_l = emu.run_scenes(ct, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=False)
+    assert len(batch_calls) == 9 and all(v == 1 for v in batch_calls.values())
+
+    cat_b = _assemble_catalog(res_b, emu, info)
+    cat_l = _assemble_catalog(res_l, emu, info)
+    assert len(cat_b) > 0
+    _assert_lsst_nested_catalog_parity(cat_b, cat_l)
+
+
+def test_lsst_bit_identical_batch_composition_and_chunk_invariance(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+    spy_stage_counts: Callable[..., tuple[dict[str, int], dict[str, int]]],
+    assert_emulated_catalogs_equal: Callable[..., None],
+    assert_expand_object_state_equal: Callable[[NestedFrame, NestedFrame], None],
+    assert_scene_results_equal: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LSSTAlertEmulator is bit-identical across M=1 vs 200-scene shuffled batch and batch_max_obs."""
+    # Chronological visits with equal-MJD ties (visits 2 & 3) plus aging forced tail (visits 10 & 11).
+    times = [
+        60000.0,
+        60002.0,
+        60005.0,
+        60005.0,
+        60008.0,
+        60012.0,
+        60015.0,
+        60025.0,
+        60040.0,
+        60100.0,
+        60370.0,
+        60400.0,
+    ]
+    filters = ["g", "r", "i", "z", "y", "u", "g", "r", "i", "z", "r", "g"]
+    info = make_survey_info(
+        name="lsst", n_visits=len(times), filters=filters, times=times, seeing=0.8, noise_err=10.0
+    )
+    sampler = KeyedSampler(seed=103, survey_name="lsst", obstable=info.obstable)
+
+    rng = np.random.default_rng(103)
+    n_scenes = 200
+    rows = []
+    for s in range(n_scenes):
+        peak = 0.0 if s % 9 == 0 else float(rng.uniform(140.0, 700.0))
+        # Vary per-scene visit lengths (4..12) so batch_max_obs in (1, 17, 65_536) hit distinct chunk splits.
+        n_s = 4 + (s % 9)
+        lc = [
+            obs_dict(
+                obs_idx=v,
+                mjd=times[v],
+                flux=(peak if times[v] <= 60040.0 else 0.0),
+                band=filters[v],
+            )
+            for v in range(n_s)
+        ]
+        rows.append(comp_row(row_id=s, ra=179.8 + 0.002 * s, dec=-0.2 + 0.002 * (s % 50), lc=lc))
+    ct = build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+
+    perm = rng.permutation(n_scenes).tolist()
+    shuffled_entries = [(1000 + i, (i,)) for i in perm]
+    emu = LSSTAlertEmulator(diff_noise_factor={"u": 1.2, "g": 1.1, "r": 1.0, "i": 1.05, "z": 1.15, "y": 1.25})
+    batch_calls, loop_calls = spy_stage_counts(monkeypatch, emu)
+
+    res_full = emu.run_scenes(
+        ct,
+        shuffled_entries,
+        region=(0, 0),
+        survey_info=info,
+        sampler=sampler,
+        batched=True,
+        batch_max_obs=65_536,
+    )
+    # Confirm all 9 stages executed in batch and zero scenes fell back to ObjectUpdate.run.
+    assert len(batch_calls) == 9 and all(v == 1 for v in batch_calls.values())
+    assert loop_calls.get("ObjectUpdate", 0) == 0
+    cat_full = _assemble_catalog(res_full, emu, info)
+
+    # 1. Exact chunk-size invariance across batch_max_obs in (1, 17, 65_536).
+    for max_obs in (1, 17):
+        res_c = emu.run_scenes(
+            ct,
+            shuffled_entries,
+            region=(0, 0),
+            survey_info=info,
+            sampler=sampler,
+            batched=True,
+            batch_max_obs=max_obs,
+        )
+        assert_scene_results_equal(res_c, res_full, exact=True)
+        cat_c = _assemble_catalog(res_c, emu, info)
+        assert_emulated_catalogs_equal(cat_c, cat_full)
+        assert_expand_object_state_equal(cat_c, cat_full)
+
+    # 2. Exact batch-composition invariance: M=1 target scenes alone vs embedded in 200-scene batch.
+    by_sid = {r.scene_id: r for r in res_full}
+    target_entries = shuffled_entries[:8]
+    alone_results: list[SceneExecutionResult] = []
+    for entry in target_entries:
+        res_one = emu.run_scenes(ct, [entry], region=(0, 0), survey_info=info, sampler=sampler, batched=True)
+        alone_results.append(res_one[0])
+    embedded_results = [by_sid[sid] for sid, _ in target_entries]
+    assert_scene_results_equal(alone_results, embedded_results, exact=True)
+    cat_alone = _assemble_catalog(alone_results, emu, info)
+    cat_emb = _assemble_catalog(embedded_results, emu, info)
+    assert_emulated_catalogs_equal(cat_alone, cat_emb)
+    assert_expand_object_state_equal(cat_alone, cat_emb)
+
+    # 3. Non-monotonic ObsTable (times not sorted by obs_idx): build_component_table sorts by (mjd, obs_idx),
+    #    so ALL stateful stages MUST run in batch and match batched=False!
+    nc_times = [60005.0, 60000.0, 60002.0, 60002.0, 60010.0, 60008.0]
+    nc_filters = ["g", "r", "i", "z", "g", "r"]
+    nc_info = make_survey_info(
+        name="lsst", n_visits=len(nc_times), filters=nc_filters, times=nc_times, seeing=0.8, noise_err=10.0
+    )
+    nc_sampler = KeyedSampler(seed=105, survey_name="lsst", obstable=nc_info.obstable)
+    nc_rows = [
+        comp_row(
+            row_id=s,
+            ra=180.0 + 0.01 * s,
+            dec=0.0,
+            lc=[
+                obs_dict(obs_idx=v, mjd=nc_times[v], flux=320.0 + 15.0 * v, band=nc_filters[v])
+                for v in range(len(nc_times))
+            ],
+        )
+        for s in range(6)
+    ]
+    nc_ct = build_component_table({"SNIa": make_nested_frame(nc_rows)}, survey_idx=0)
+    nc_entries = [(s, (s,)) for s in range(6)]
+    for nc_emu in (
+        LSSTAlertEmulator(),
+        PipelineEmulator(
+            [
+                FriendsOfFriendsScenes(10.0),
+                GaussianCandidates(),
+                GaussianDetection(),
+                GaussianMeasurement(),
+                BipartiteAssociation(radius=1.0),
+                ObjectUpdate(),
+            ],
+            stamp_size=51,
+        ),
+    ):
+        nc_batch, nc_loop = spy_stage_counts(monkeypatch, nc_emu)
+        rb_nc = nc_emu.run_scenes(
+            nc_ct, nc_entries, region=(0, 0), survey_info=nc_info, sampler=nc_sampler, batched=True
+        )
+        expected_eager = [st.__class__.__name__ for st in nc_emu.stages[1:] if not st.on_demand]
+        assert {n: nc_batch.get(n, 0) for n in expected_eager} == dict.fromkeys(expected_eager, 1)
+        assert nc_loop.get("ObjectUpdate", 0) == 0
+        rl_nc = nc_emu.run_scenes(
+            nc_ct, nc_entries, region=(0, 0), survey_info=nc_info, sampler=nc_sampler, batched=False
+        )
+        assert_scene_results_equal(rb_nc, rl_nc, exact=False, rtol=1e-11, atol=1e-13)
+
+
+def test_lsst_borders_parquet_hats_and_spawn_pool_parity(
+    _mixed_lsst_sky: tuple[SurveyInfo, NestedFrame, ComponentTable, list[tuple[int, tuple[int, ...]]]],
+    spawn_pool: ProcessPoolExecutor,
+    tmp_path: Path,
+    assert_emulated_catalogs_equal: Callable[..., None],
+    assert_parquet_matches_frame: Callable[..., None],
+    assert_catalog_blinded: Callable[[NestedFrame], None],
+) -> None:
+    """Full LSSTAlertEmulator preserves border, spawn_pool, Parquet, HATS, and blinding invariance."""
+    info, nf_all, _, _ = _mixed_lsst_sky
+    # Reuse 50 isolated + 4 blended pairs (58 component rows) from the shared module-scoped sky.
+    nf = pd.concat([nf_all.iloc[:50], nf_all.iloc[-8:]], ignore_index=True)
+    emu_small = LSSTAlertEmulator(max_rows_per_region=15)
+    emu_large = LSSTAlertEmulator(max_rows_per_region=500)
+
+    cat_small = emulate_products(
+        {"SNIa": nf}, info, emulators={"lsst": emu_small}, rng=104, progress_bar=False
+    )["lsst"]
+    cat_large = emulate_products(
+        {"SNIa": nf}, info, emulators={"lsst": emu_large}, rng=104, progress_bar=False
+    )["lsst"]
+    assert len(cat_small) > 30
+    assert_emulated_catalogs_equal(cat_small, cat_large, ignore_object_id_and_order=True)
+    assert_catalog_blinded(cat_small)
+
+    # Serial vs spawn_pool bit-identity.
+    cat_pool = emulate_products(
+        {"SNIa": nf},
+        info,
+        emulators={"lsst": emu_small},
+        rng=104,
+        executor=spawn_pool,
+        progress_bar=False,
+    )["lsst"]
+    assert_emulated_catalogs_equal(cat_pool, cat_small)
+
+    # Parquet & HATS roundtrip bit-identity.
+    pq_dir = tmp_path / "parquet_out"
+    pq_paths = emulate_products(
+        {"SNIa": nf},
+        info,
+        emulators={"lsst": emu_small},
+        rng=104,
+        output_path=pq_dir,
+        output_format="parquet",
+        progress_bar=False,
+    )["lsst"]
+    assert_parquet_matches_frame(pq_paths, cat_small, is_hats=False)
+
+    hats_dir = tmp_path / "hats_out"
+    hats_root = emulate_products(
+        {"SNIa": nf},
+        info,
+        emulators={"lsst": emu_small},
+        rng=104,
+        output_path=hats_dir,
+        output_format="hats",
+        progress_bar=False,
+    )["lsst"]
+    hats_parquets = sorted((hats_root / "dataset").rglob("*.parquet"))
+    assert len(hats_parquets) >= 1
+    assert_parquet_matches_frame(hats_parquets, cat_small, is_hats=True)
+
+
+def test_per_scene_chronology_fallback_preserves_invariant_4(
+    make_nested_frame: Callable[..., NestedFrame],
+    obs_dict: Callable[..., dict[str, Any]],
+    comp_row: Callable[..., dict[str, Any]],
+    make_survey_info: Callable[..., SurveyInfo],
+    spy_stage_counts: Callable[..., tuple[dict[str, int], dict[str, int]]],
+    assert_scene_results_equal: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsorted ComponentTable sibling falls back per scene while chronological siblings stay exact."""
+    times = [60000.0, 60002.0, 60005.0]
+    filters = ["g", "r", "i"]
+    info = make_survey_info(name="lsst", n_visits=3, filters=filters, times=times, seeing=0.8, noise_err=10.0)
+    sampler = KeyedSampler(seed=111, survey_name="lsst", obstable=info.obstable)
+    rows = [
+        comp_row(
+            row_id=s,
+            ra=180.0 + 0.02 * s,
+            dec=0.0,
+            lc=[obs_dict(obs_idx=v, mjd=times[v], flux=320.0 + 20.0 * s, band=filters[v]) for v in range(3)],
+        )
+        for s in range(3)
+    ]
+    ct_sorted = build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+    # Reverse ONLY scene 2's observation order in a hand-built ComponentTable!
+    obs_df = ct_sorted.observations.copy(deep=True)
+    mask_s2 = obs_df["truth_id"] == 2
+    obs_mixed = pd.concat([obs_df.loc[~mask_s2], obs_df.loc[mask_s2].iloc[::-1]], ignore_index=True)
+    ct_mixed = ComponentTable(
+        survey_idx=ct_sorted.survey_idx,
+        components=ct_sorted.components,
+        observations=obs_mixed,
+        params=ct_sorted.params,
+    )
+    entries = [(0, (0,)), (1, (1,)), (2, (2,))]
+    emu = LSSTAlertEmulator()
+    batch_calls, loop_calls = spy_stage_counts(monkeypatch, emu)
+
+    res_mixed_b = emu.run_scenes(
+        ct_mixed, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=True
+    )
+    snap_b, snap_l = dict(batch_calls), dict(loop_calls)
+    res_mixed_l = emu.run_scenes(
+        ct_mixed, entries, region=(0, 0), survey_info=info, sampler=sampler, batched=False
+    )
+
+    # All 9 stages ran run_batch; ONLY unsorted scene 2 (3 visits) fell back to stateful loop!
+    assert snap_b.get("BipartiteAssociation", 0) == 1
+    assert snap_b.get("ObjectUpdate", 0) == 1
+    assert snap_b.get("ForcedSelection", 0) == 1
+    assert snap_b.get("GaussianForced", 0) == 1
+    assert snap_l.get("BipartiteAssociation", 0) == 3
+    assert snap_l.get("ObjectUpdate", 0) == 3
+    assert snap_l.get("ForcedSelection", 0) == 3
+    assert snap_l.get("GaussianForced", 0) == 3
+
+    # All 3 scenes match batched=False.
+    assert_scene_results_equal(res_mixed_b, res_mixed_l, exact=False, rtol=1e-7, atol=1e-11)
+    # Chronological siblings (scenes 0 & 1) remain BIT-IDENTICAL to M=1 isolated runs (Invariant 4)!
+    for s_idx in (0, 1):
+        res_iso = emu.run_scenes(
+            ct_sorted, [entries[s_idx]], region=(0, 0), survey_info=info, sampler=sampler, batched=True
+        )
+        assert_scene_results_equal([res_mixed_b[s_idx]], res_iso, exact=True)
 
 
 def test_post_stateful_vetting_disables_stateful_suffix_parity(
