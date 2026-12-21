@@ -27,7 +27,7 @@ _AP_INTEGRATE_FRACTION: float = 0.05
 _AP_MIN_DEPTH2_REFINED_PX: float = 16.0
 _THIN_MINOR_AXIS_PX: float = 0.5
 _RIDGE_HALF_WIDTH_PX: float = 1.5
-_POLAR_GL_ORDER: int = 16
+_POLAR_GL_ORDER: int = 24
 _AP_SERSIC_KWARGS: dict[str, Any] = {
     "psf_convolve": False,
     "sampling_mode": "simpsons",
@@ -41,11 +41,12 @@ _gl_x, _gl_w = roots_legendre(_POLAR_GL_ORDER)
 _POLAR_GL_T: NDArray[np.float64] = np.asarray(0.5 * (_gl_x + 1.0), dtype=np.float64)
 _POLAR_GL_W: NDArray[np.float64] = np.asarray(0.5 * _gl_w, dtype=np.float64)
 _fx, _fw = roots_legendre(4)
-_ftx, _fty = np.meshgrid(0.5 * (_fx + 1.0), 0.5 * (_fx + 1.0))
-_LEAF_TX: NDArray[np.float64] = np.asarray(_ftx.ravel(), dtype=np.float64)
-_LEAF_TY: NDArray[np.float64] = np.asarray(_fty.ravel(), dtype=np.float64)
-_LEAF_W2D: NDArray[np.float64] = np.asarray((0.25 * _fw[:, None] * _fw[None, :]).ravel(), dtype=np.float64)
-del _gl_x, _gl_w, _fx, _fw, _ftx, _fty
+_ETA_T, _ETA_W = 0.5 * (_fx + 1.0), 0.5 * _fw
+_LEAF_TX, _LEAF_TY = (g.ravel() for g in np.meshgrid(_ETA_T, _ETA_T))
+_LEAF_W2D: NDArray[np.float64] = (_ETA_W[:, None] * _ETA_W[None, :]).ravel()
+_cx, _cw = roots_legendre(8)
+_XI_T, _XI_W = 0.5 * (_cx + 1.0), 0.5 * _cw
+del _gl_x, _gl_w, _fx, _fw, _cx, _cw
 
 
 @dataclass(frozen=True)
@@ -194,15 +195,15 @@ def _sersic_poly_flux(
     elen_a, cross_a = elen[active], cross[active]
     d = np.abs(cross_a) / elen_a
     tx, ty = ex[active] / elen_a, ey[active] / elen_a
-    alpha_a = np.arctan2(u[active] * tx + v[active] * ty, d)
-    alpha_b = np.arctan2(bx[active] * tx + by[active] * ty, d)
-    dalpha = alpha_b - alpha_a
-    alpha = alpha_a[:, None] + dalpha[:, None] * _POLAR_GL_T[None, :]
-    r = d[:, None] / np.cos(alpha)
+    tau_a = np.arcsinh((u[active] * tx + v[active] * ty) / d)
+    tau_b = np.arcsinh((bx[active] * tx + by[active] * ty) / d)
+    dtau = tau_b - tau_a
+    tau = tau_a[:, None] + dtau[:, None] * _POLAR_GL_T[None, :]
+    r = d[:, None] * (ch := np.cosh(tau))
     bn = sersic_b_n(morph.n)
     frac = gammainc(2.0 * morph.n, bn * np.power(np.minimum(r / morph.r_eff, 1e60), 1.0 / morph.n))
     edge_vals = np.zeros_like(cross)
-    edge_vals[active] = np.sign(cross_a) * (dalpha / (2.0 * math.pi)) * (frac @ _POLAR_GL_W)
+    edge_vals[active] = np.sign(cross_a) * (dtau / (2.0 * math.pi)) * ((frac / ch) @ _POLAR_GL_W)
     return np.asarray(np.sum(edge_vals, axis=-1), dtype=np.float64)
 
 
@@ -346,27 +347,32 @@ def _build_lensed_raytracer(
     return _raytrace, tuple((lx + x0, ly + y0) for x0, y0 in centers)
 
 
-def _quad_geom(dx: NDArray[np.float64], dy: NDArray[np.float64]) -> tuple[Any, ...]:
-    """Return ``(fin, same_sign, abs_min, abs_max, signed_area)`` for ``(..., 4)`` quads."""
-    ex, ey = np.roll(dx, -1, axis=-1) - dx, np.roll(dy, -1, axis=-1) - dy
-    px, py = np.roll(dx, 1, axis=-1) - dx, np.roll(dy, 1, axis=-1) - dy
-    t = ex * py - ey * px
-    fin = np.all(np.isfinite(dx) & np.isfinite(dy), axis=-1)
-    same = fin & (np.all(t > 0.0, axis=-1) | np.all(t < 0.0, axis=-1))
+def _quad_geom(z: NDArray[np.complex128]) -> tuple[Any, ...]:
+    """Return ``(same_sign, abs_min, abs_max, uv_signed_area)`` for complex ``(..., 4)`` quads."""
+    t = ((np.roll(z, 1, axis=-1) - z) * np.conj(np.roll(z, -1, axis=-1) - z)).imag
+    same = np.all(t > 0.0, axis=-1) | np.all(t < 0.0, axis=-1)
     at = np.abs(t)
-    return fin, same, np.min(at, axis=-1), np.max(at, axis=-1), 0.5 * (t[..., 0] + t[..., 2])
+    return same, np.min(at, axis=-1), np.max(at, axis=-1), 0.5 * (t[..., 0] + t[..., 2])
 
 
-def _uv_box(
-    dx: NDArray[np.float64], dy: NDArray[np.float64], fin: NDArray[np.bool_], morph: _MorphParams
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Return ``(r_box, span)`` in circularized source ``(u, v)`` coordinates for ``(..., 4)`` quads."""
-    sp, cp = math.sin(math.radians(morph.pa_deg)), math.cos(math.radians(morph.pa_deg))
-    dfx, dfy = np.where(fin, dx, 0.0), np.where(fin, dy, 0.0)
-    u, v = (dfx * cp - dfy * sp) / morph.q, dfx * sp + dfy * cp
-    u_lo, u_hi, v_lo, v_hi = np.min(u, -1), np.max(u, -1), np.min(v, -1), np.max(v, -1)
-    rb = np.hypot(np.maximum(0.0, np.maximum(u_lo, -u_hi)), np.maximum(0.0, np.maximum(v_lo, -v_hi)))
-    return rb, np.hypot(u_hi - u_lo, v_hi - v_lo)
+def _to_uv(dx: NDArray[np.float64], dy: NDArray[np.float64], morph: _MorphParams) -> NDArray[np.complex128]:
+    """Transform source offsets ``(dx, dy)`` into circularized complex ``u + 1j*v`` coordinates."""
+    sp, cp = math.sin(pa := math.radians(morph.pa_deg)), math.cos(pa)
+    return np.asarray((dx * cp - dy * sp) / morph.q + 1j * (dx * sp + dy * cp), dtype=np.complex128)
+
+
+def _uv_box(z: NDArray[np.complex128]) -> tuple[Any, ...]:
+    """Return ``(r_box, span)`` in circularized complex ``u + 1j*v`` coordinates."""
+    u0, u1, v0, v1 = np.min(z.real, -1), np.max(z.real, -1), np.min(z.imag, -1), np.max(z.imag, -1)
+    rb = np.hypot(np.maximum(0.0, np.maximum(u0, -u1)), np.maximum(0.0, np.maximum(v0, -v1)))
+    return rb, np.hypot(u1 - u0, v1 - v0)
+
+
+def _sersic_dphi(r_lo: Any, dr: Any, morph: _MorphParams, bn: float) -> NDArray[np.float64]:
+    """Bound Sersic exponent change across ``dr`` using worst-case radius for ``n < 1`` vs ``n >= 1``."""
+    re, inv_n = morph.r_eff, 1.0 / morph.n
+    r_g = (r_lo + dr) if morph.n < 1.0 else np.maximum(r_lo, 1e-12 * re)
+    return np.asarray((bn * inv_n) * np.power(r_g / re, inv_n - 1.0) * (dr / re), dtype=np.float64)
 
 
 def _near_centers(cx: Any, cy: Any, rad: Any, centers: tuple[tuple[float, float], ...]) -> NDArray[np.bool_]:
@@ -377,58 +383,93 @@ def _near_centers(cx: Any, cy: Any, rad: Any, centers: tuple[tuple[float, float]
     return mask
 
 
-def _refine_lensed_cells(
-    model: Any,
-    rt: Callable[[Any, Any], tuple[Any, Any]],
-    payload: _LensedPayload,
-    morph: _MorphParams,
-    centers: tuple[tuple[float, float], ...],
-    stamp_flat: NDArray[np.float64],
-    cells: tuple[Any, ...],
-    r_trunc: float,
-) -> None:
-    """Adaptively refine flagged lensed pixels via quadtree Green's-theorem and 4x4 GL quadrature."""
+def _cusp_leaf_flux(
+    model: Any, rt: Any, morph: _MorphParams, src: tuple[float, float], cells: tuple[Any, ...]
+) -> NDArray[np.float64]:
+    """Integrate critical-curve/cusp leaf cells via ridge-aligned ``t**max(1, n)`` GL quadrature."""
     torch = import_torch()
+    x0, y0, h, z4 = cells
+    a = 0.5 * ((z4[:, 1] - z4[:, 0]) + (z4[:, 2] - z4[:, 3]))
+    b = 0.5 * ((z4[:, 3] - z4[:, 0]) + (z4[:, 2] - z4[:, 1]))
+    zc, swap = 0.25 * np.sum(z4, axis=-1), np.abs(b) > np.abs(a)
+    f, s = np.where(swap, b, a), np.where(swap, a, b)
+    ok = (f2 := f.real**2 + f.imag**2) > 1e-30
+    fc, f2s, eta = np.conj(f)[:, None], np.where(ok, f2, 1.0)[:, None], _ETA_T[None, :]
+    z0 = zc[:, None] + s[:, None] * (eta - 0.5)
+    xi = np.where(ok[:, None], np.clip(0.5 - (z0 * fc).real / f2s, 0.0, 1.0), 0.5)
+    x1, y1, h1 = x0[:, None], y0[:, None], h[:, None]
+    for _ in range(2):
+        lx, ly = np.where(swap[:, None], eta, xi), np.where(swap[:, None], xi, eta)
+        bx, by = rt(torch.from_numpy((x1 + h1 * lx).ravel()), torch.from_numpy((y1 + h1 * ly).ravel()))
+        zz = _to_uv(bx.numpy().reshape(xi.shape) - src[0], by.numpy().reshape(xi.shape) - src[1], morph)
+        xi = np.where(ok[:, None] & np.isfinite(st := (zz * fc).real / f2s), np.clip(xi - st, 0.0, 1.0), xi)
+    p = max(1.0, morph.n)
+    tp, dtp, xs = np.power(_XI_T, p), p * np.power(_XI_T, p - 1.0) * _XI_W, xi[:, :, None]
+    xa = np.concatenate((xs * (1.0 - tp), xs + (1.0 - xs) * tp), axis=-1)
+    wa = np.concatenate((xs * dtp, (1.0 - xs) * dtp), axis=-1) * _ETA_W[None, :, None]
+    lx = np.where(swap[:, None, None], _ETA_T[None, :, None], xa)
+    ly = np.where(swap[:, None, None], xa, _ETA_T[None, :, None])
+    px, py = (x1[:, :, None] + h1[:, :, None] * lx).ravel(), (y1[:, :, None] + h1[:, :, None] * ly).ravel()
+    sb = model.brightness(torch.from_numpy(px), torch.from_numpy(py)).numpy().reshape(xa.shape)
+    return np.asarray((h**2) * np.sum(sb * wa, axis=(1, 2)), dtype=np.float64)
+
+
+def _refine_lensed_cells(
+    ctx: tuple[Any, ...], morph: _MorphParams, stamp_flat: NDArray[np.float64], cells: tuple[Any, ...]
+) -> None:
+    """Adaptively refine flagged lensed pixels via GL, Green's theorem, and cusp-aligned quadrature."""
+    torch = import_torch()
+    model, rt, centers, src, r_trunc = ctx
     x0, y0, h, cdx, cdy, parent = cells
-    sx_src, sy_src = payload.src_rel_lens_x, payload.src_rel_lens_y
-    idx = ((0, 4, 8, 7), (4, 1, 5, 8), (8, 5, 2, 6), (7, 8, 6, 3))
+    re, bn = morph.r_eff, sersic_b_n(morph.n)
+    idx = np.array(((0, 4, 8, 7), (4, 1, 5, 8), (8, 5, 2, 6), (7, 8, 6, 3)))
 
     for depth in range(7):
-        if parent.size == 0:
-            return
-        c_fin, c_same, c_amin, c_amax, c_area = _quad_geom(cdx, cdy)
-        rb, sp_c = _uv_box(cdx, cdy, c_fin[:, None], morph)
-        c_near = _near_centers(x0 + 0.5 * h, y0 + 0.5 * h, 0.6 * h, centers)
-        in_core = rb <= 2.0 * morph.r_eff
-        empty = c_fin & (~c_near) & (rb > r_trunc + 0.1 * sp_c)
-        valid_poly = c_fin & (~c_near) & (~empty) & c_same & (c_amin > 0.0)
-        thin_d0 = (depth == 0) & in_core & (sp_c > 2.0 * morph.r_eff)
-        acc = valid_poly & (~thin_d0) & (c_amax <= (1.0 + np.where(in_core, 0.04, 0.25)) * c_amin)
-        rem = ~(acc | empty | (~np.any(np.isfinite(cdx) & np.isfinite(cdy), axis=-1)))
+        sh = 0.5 * h
+        px = np.stack((x0 + sh, x0 + h, x0 + sh, x0, x0 + sh), axis=-1)
+        py = np.stack((y0, y0 + sh, y0 + h, y0 + sh, y0 + sh), axis=-1)
+        mbx, mby = rt(torch.from_numpy(px.ravel()), torch.from_numpy(py.ravel()))
+        pts_x = np.concatenate((cdx, mbx.numpy().reshape(-1, 5) - src[0]), axis=-1)
+        pts_y = np.concatenate((cdy, mby.numpy().reshape(-1, 5) - src[1]), axis=-1)
+        fin_9 = np.isfinite(pts_x) & np.isfinite(pts_y)
+        c_fin = np.all(fin_9, axis=-1)
+        z9 = _to_uv(np.where(fin_9, pts_x, 0.0), np.where(fin_9, pts_y, 0.0), morph)
+        rb, sp_c = _uv_box(z9)
+        ed = np.abs(z9[:, 4:8] - 0.5 * (z9[:, :4] + np.roll(z9[:, :4], -1, axis=-1)))
+        sag = np.maximum(np.max(ed, axis=-1), np.abs(z9[:, 8] - 0.25 * np.sum(z9[:, :4], axis=-1)))
+        c_near = _near_centers(x0 + sh, y0 + sh, 1.2 * h, centers)
+        empty = c_fin & (~c_near) & (rb > r_trunc + 3.0 * sag + 0.05 * sp_c)
+        dphi_c = _sersic_dphi(np.maximum(0.0, rb - 2.0 * sag), sp_c + 2.0 * sag, morph, bn)
+        ok_base = c_fin & (~c_near) & (~empty)
+        acc_gl = ok_base & (rb > 0.5 * sp_c + 3.0 * sag) & (sag <= 0.1 * rb) & (dphi_c <= 1.0)
+        c_same, c_amin, c_amax, uv_area = _quad_geom(z9[:, :4])
+        ch_s, _, _, ch_a = _quad_geom(z9[:, idx])
+        child_ok = ok_base & (~acc_gl) & c_same & np.all(ch_s & ((ch_a * uv_area[:, None]) > 0.0), axis=-1)
+        r_bdy = np.maximum(0.0, np.min(np.abs(z9[:, :8]), axis=-1) - sag)
+        sag_ok = (sag <= 0.02 * np.maximum(r_bdy, re)) & (_sersic_dphi(r_bdy, sag, morph, bn) <= 0.1)
+        j_tol = np.where(rb <= 0.5 * re, 0.05, np.where(rb <= 2.0 * re, 0.12, 0.25))
+        acc_poly = child_ok & sag_ok & (c_amax <= (1.0 + j_tol) * c_amin)
+        rem = ~(acc_gl | acc_poly | empty | (~np.any(fin_9, axis=-1)))
         if depth >= 4:
-            stop = rem if depth == 6 else (rem & (~((rb <= morph.r_eff) & (sp_c > 0.5 * morph.r_eff))))
-            mp = stop & valid_poly & (c_amax <= 1.5 * c_amin)
-            acc = acc | mp
-            if np.any(mg := stop & (~mp)):
-                gx, gy = x0[mg, None] + h[mg, None] * _LEAF_TX, y0[mg, None] + h[mg, None] * _LEAF_TY
-                gsb = model.brightness(torch.from_numpy(gx.ravel()), torch.from_numpy(gy.ravel())).numpy()
-                np.add.at(stamp_flat, parent[mg], (h[mg] ** 2) * (gsb.reshape(-1, 16) @ _LEAF_W2D))
-            rem = rem & (~stop)
-        if np.any(acc):
-            pf = _sersic_poly_flux(cdx[acc], cdy[acc], morph)
-            np.add.at(stamp_flat, parent[acc], np.maximum((h[acc] ** 2 / c_area[acc]) * pf, 0.0))
+            stop = rem if depth == 6 else (rem & (~((rb <= re) & ((sp_c > 0.5 * re) | (sag > 0.002 * re)))))
+            need_cusp = (rb <= 0.5 * sp_c + 3.0 * sag) | (dphi_c > 1.0)
+            acc_gl, rem = acc_gl | (stop & (~need_cusp)), rem & (~stop)
+            if np.any(m := stop & need_cusp):
+                vals = _cusp_leaf_flux(model, rt, morph, src, (x0[m], y0[m], h[m], z9[m, :4]))
+                np.add.at(stamp_flat, parent[m], vals)
+        if np.any(m := acc_gl):
+            gx, gy = x0[m, None] + h[m, None] * _LEAF_TX, y0[m, None] + h[m, None] * _LEAF_TY
+            gsb = model.brightness(torch.from_numpy(gx.ravel()), torch.from_numpy(gy.ravel())).numpy()
+            np.add.at(stamp_flat, parent[m], (h[m] ** 2) * (gsb.reshape(-1, 16) @ _LEAF_W2D))
+        if np.any(m := acc_poly):
+            pf = _sersic_poly_flux(cdx[m], cdy[m], morph)
+            np.add.at(stamp_flat, parent[m], np.maximum((h[m] ** 2 / (morph.q * uv_area[m])) * pf, 0.0))
         if not np.any(rem):
             return
-        sx, sy, sh, sp_i = x0[rem], y0[rem], 0.5 * h[rem], parent[rem]
-        px = np.stack((sx + sh, sx + 2.0 * sh, sx + sh, sx, sx + sh), axis=-1)
-        py = np.stack((sy, sy + sh, sy + 2.0 * sh, sy + sh, sy + sh), axis=-1)
-        mbx, mby = rt(torch.from_numpy(px.ravel()), torch.from_numpy(py.ravel()))
-        pts_x = np.concatenate((cdx[rem], mbx.numpy().reshape(-1, 5) - sx_src), axis=-1)
-        pts_y = np.concatenate((cdy[rem], mby.numpy().reshape(-1, 5) - sy_src), axis=-1)
-        x0, y0 = np.concatenate((sx, sx + sh, sx + sh, sx)), np.concatenate((sy, sy, sy + sh, sy + sh))
-        h, parent = np.concatenate((sh, sh, sh, sh)), np.concatenate((sp_i, sp_i, sp_i, sp_i))
-        cdx = np.concatenate([pts_x[:, i] for i in idx], axis=0)
-        cdy = np.concatenate([pts_y[:, i] for i in idx], axis=0)
+        sx, sy, r, sp_i, px_r, py_r = x0[rem], y0[rem], sh[rem], parent[rem], pts_x[rem], pts_y[rem]
+        x0, y0 = np.concatenate((sx, sx + r, sx + r, sx)), np.concatenate((sy, sy, sy + r, sy + r))
+        h, parent = np.concatenate((r, r, r, r)), np.concatenate((sp_i, sp_i, sp_i, sp_i))
+        cdx, cdy = np.concatenate([px_r[:, i] for i in idx]), np.concatenate([py_r[:, i] for i in idx])
 
 
 def _render_lensed_component(
@@ -439,44 +480,47 @@ def _render_lensed_component(
     rt, centers = _build_lensed_raytracer(payload)
     kw = _sersic_component_kwargs(morph, grid.nx * grid.ny)
     kw.update(sampling_mode="midpoint", integrate_mode="none", softening=0.0)
-    win = ap.Window((0, grid.nx, 0, grid.ny), target)
-    center = [payload.src_rel_lens_x, payload.src_rel_lens_y]
+    win, src = ap.Window((0, grid.nx, 0, grid.ny), target), (payload.src_rel_lens_x, payload.src_rel_lens_y)
     model = _get_lensed_sersic_cls()(
-        name="lensed", target=target, window=win, raytrace_fn=rt, center=center, **kw
+        name="lensed", target=target, window=win, raytrace_fn=rt, center=list(src), **kw
     )
     stamp = np.asarray(model().data, dtype=np.float64).copy(order="C")
 
-    s, re, inv_n = grid.pixel_scale, morph.r_eff, 1.0 / morph.n
+    s, re, bn = grid.pixel_scale, morph.r_eff, sersic_b_n(morph.n)
     xx_e, yy_e = np.meshgrid(
         (np.arange(grid.nx + 1, dtype=np.float64) - 0.5 + grid.origin_i) * s,
         (np.arange(grid.ny + 1, dtype=np.float64) - 0.5 + grid.origin_j) * s,
     )
     bx_t, by_t = rt(torch.from_numpy(xx_e.ravel()), torch.from_numpy(yy_e.ravel()))
-    dx_e = bx_t.numpy().reshape(grid.ny + 1, grid.nx + 1) - payload.src_rel_lens_x
-    dy_e = by_t.numpy().reshape(grid.ny + 1, grid.nx + 1) - payload.src_rel_lens_y
-    dx_q = np.stack((dx_e[:-1, :-1], dx_e[:-1, 1:], dx_e[1:, 1:], dx_e[1:, :-1]), axis=-1)
-    dy_q = np.stack((dy_e[:-1, :-1], dy_e[:-1, 1:], dy_e[1:, 1:], dy_e[1:, :-1]), axis=-1)
-    fin_4 = np.isfinite(dx_q) & np.isfinite(dy_q)
-    r_box, span = _uv_box(dx_q, dy_q, fin_4, morph)
-    r_min, r_trunc = np.maximum(0.0, r_box - 0.1 * span), sersic_truncation_radius(morph.n, re)
-    dphi = (
-        (sersic_b_n(morph.n) * inv_n)
-        * np.power(np.maximum(r_min, 1e-12 * re) / re, inv_n - 1.0)
-        * (span / re)
-    )
+    dx_e = bx_t.numpy().reshape(grid.ny + 1, grid.nx + 1) - src[0]
+    dy_e = by_t.numpy().reshape(grid.ny + 1, grid.nx + 1) - src[1]
+    fin_e = np.isfinite(dx_e) & np.isfinite(dy_e)
+    z_e = _to_uv(np.where(fin_e, dx_e, 0.0), np.where(fin_e, dy_e, 0.0), morph)
+    d2x = np.where(fin_e[:, 2:] & fin_e[:, 1:-1] & fin_e[:, :-2], np.abs(np.diff(z_e, 2, axis=1)), np.inf)
+    d2y = np.where(fin_e[2:, :] & fin_e[1:-1, :] & fin_e[:-2, :], np.abs(np.diff(z_e, 2, axis=0)), np.inf)
+    d2c = np.pad(d2x, ((0, 0), (1, 1)), mode="edge") + np.pad(d2y, ((1, 1), (0, 0)), mode="edge")
+
+    def _corners(a: NDArray[Any]) -> NDArray[Any]:
+        return np.stack((a[:-1, :-1], a[:-1, 1:], a[1:, 1:], a[1:, :-1]), axis=-1)
+
+    dx_q, dy_q, fin_4 = _corners(dx_e), _corners(dy_e), _corners(fin_e)
+    r_box, span = _uv_box(_corners(z_e))
+    r_min = np.maximum(0.0, r_box - 0.25 * np.max(_corners(d2c), axis=-1) - 0.1 * span)
+    r_trunc, dphi = sersic_truncation_radius(morph.n, re), _sersic_dphi(r_min, span, morph, bn)
+    i_rmin = kw["Ie"] * np.exp(-bn * (np.power(np.minimum(r_min / re, 1e60), 1.0 / morph.n) - 1.0))
     near = _near_centers(xx_e[:-1, :-1] + 0.5 * s, yy_e[:-1, :-1] + 0.5 * s, 1.2 * s, centers)
+    in_ok = np.all(fin_4, axis=-1) & (~near) & (stamp <= 1.25 * s * s * i_rmin)
     smooth = (~np.any(fin_4, axis=-1)) | (
-        np.all(fin_4, axis=-1) & (~near) & ((r_min > r_trunc) | ((r_min > 0.5 * span) & (dphi <= 0.25)))
+        in_ok & ((r_min > r_trunc) | ((r_min > 0.5 * span) & (dphi <= 0.25)))
     )
     rj, ri = np.nonzero(~smooth)
     if rj.size == 0:
         return stamp
 
-    flat_idx = rj * grid.nx + ri
-    stamp_flat = stamp.reshape(-1)
+    flat_idx, stamp_flat = rj * grid.nx + ri, stamp.reshape(-1)
     stamp_flat[flat_idx] = 0.0
     cells = (xx_e[rj, ri], yy_e[rj, ri], np.full(rj.size, s), dx_q[rj, ri], dy_q[rj, ri], flat_idx)
-    _refine_lensed_cells(model, rt, payload, morph, centers, stamp_flat, cells, r_trunc)
+    _refine_lensed_cells((model, rt, centers, src, r_trunc), morph, stamp_flat, cells)
     return stamp
 
 

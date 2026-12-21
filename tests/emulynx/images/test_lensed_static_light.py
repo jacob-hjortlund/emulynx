@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 from lightcurvelynx.base_models import ParameterizedNode
-from scipy.special import gammaincinv, roots_legendre
+from scipy.special import gammainc, gammaincinv, roots_legendre
 
 import emulynx.images as images
 import emulynx.images._lens_prep as lens_prep_mod
@@ -69,12 +69,7 @@ def _snapshot_params(mod: Any, caskade: Any) -> dict[str, tuple[bool, Any, Any, 
 
 @pytest.mark.parametrize(
     "lens_parameters",
-    [
-        {"sie.q": ParameterizedNode()},
-        {"sie.q": lambda: 0.7},
-        "sie.q",
-        [ParameterizedNode()],
-    ],
+    [{"sie.q": ParameterizedNode()}, {"sie.q": lambda: 0.7}, "sie.q", [ParameterizedNode()]],
 )
 def test_lens_spec_rejects_non_string_and_dag_nodes(
     monkeypatch: pytest.MonkeyPatch, lens_parameters: Any
@@ -247,11 +242,8 @@ def test_extract_lens_centers_multi_component_single_plane(caustics_torch: tuple
         extract_lens_centers(dataclasses.replace(prep, has_component_centers=False), pvals, x_1d) == centers
     )
 
-    prep_static = prepare_lens(
-        LensSpec(
-            lens=_make_sie(caustics, cosmo, "solo", z_l=0.5, z_s=1.5, x0=0.4, y0=-0.2), lens_parameters=()
-        )
-    )
+    solo = _make_sie(caustics, cosmo, "solo", z_l=0.5, z_s=1.5, x0=0.4, y0=-0.2)
+    prep_static = prepare_lens(LensSpec(lens=solo, lens_parameters=()))
     for cand in (prep_static, dataclasses.replace(prep_static, has_component_centers=False)):
         assert extract_lens_centers(cand, (), None) == [pytest.approx((0.4, -0.2), abs=1e-6)]
 
@@ -260,12 +252,8 @@ def test_extract_lens_centers_multi_component_single_plane(caustics_torch: tuple
     s_b = _make_sie(caustics, cosmo, "sb", x0=s_a.x0, y0=-0.5)
     s_c = _make_sie(caustics, cosmo, "sc", x0=lambda p: p["x0"].value + 0.5, y0=0.1)
     s_c.x0.link(s_a.x0)
-    prep_linked = prepare_lens(
-        LensSpec(
-            lens=_make_sp(caustics, cosmo, [s_a, s_b, s_c], name="linked"),
-            lens_parameters={"sa.x0": "sys.x0"},
-        )
-    )
+    sp_linked = _make_sp(caustics, cosmo, [s_a, s_b, s_c], name="linked")
+    prep_linked = prepare_lens(LensSpec(lens=sp_linked, lens_parameters={"sa.x0": "sys.x0"}))
     assert len(prep_linked.center_refs) == 3
     val, x_p = 0.25, torch.tensor([0.25], dtype=torch.float64, device="cpu")
     fb = extract_lens_centers(dataclasses.replace(prep_linked, has_component_centers=False), [val], x_p)
@@ -310,12 +298,11 @@ def _local_peak_centroid(img: np.ndarray, i_slice: slice, half_box: int = 3) -> 
 
 
 def test_lensed_sersic_singularity_avoidance_and_no_caskade_adoption(
-    make_scene_grid: Callable[..., SceneGrid],
+    make_scene_grid: Callable[..., SceneGrid], caustics_torch: tuple[Any, Any]
 ) -> None:
     """Singularity avoidance preserves radial push without NaN, caskade adoption, or model_type collision."""
     pytest.importorskip("astrophot")
-    torch = pytest.importorskip("torch")
-    caustics = pytest.importorskip("caustics")
+    caustics, torch = caustics_torch
 
     grid = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
     cosmo = caustics.FlatLambdaCDM(name="cosmo")
@@ -383,27 +370,23 @@ def test_lensed_sersic_singularity_avoidance_and_no_caskade_adoption(
         assert prep_sp.stored_lens not in model.children.values()
         assert prep_sp.stored_lens not in model.topological_ordering()
 
+        def _nan_rt(x: Any, y: Any) -> tuple[Any, Any]:
+            return torch_mod.full_like(x, float("nan")), torch_mod.full_like(y, float("inf"))
+
         nan_model = cls_a(
-            name="nan_mask",
-            target=target,
-            window=win,
-            raytrace_fn=lambda x, y: (
-                torch_mod.full_like(x, float("nan")),
-                torch_mod.full_like(y, float("inf")),
-            ),
-            center=[0.0, 0.0],
-            **kw,
+            name="nan_mask", target=target, window=win, raytrace_fn=_nan_rt, center=[0.0, 0.0], **kw
         )
         assert float(nan_model.brightness(0.0, 0.0)) == 0.0
 
 
 def test_lensed_sersic_liouville_brightness_and_point_limit_magnification(
-    make_scene_grid: Callable[..., SceneGrid], monkeypatch: pytest.MonkeyPatch
+    make_scene_grid: Callable[..., SceneGrid],
+    caustics_torch: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Circular SIS preserves Liouville surface brightness, aligns peaks, and conserves magnified flux."""
     pytest.importorskip("astrophot")
-    pytest.importorskip("torch")
-    caustics = pytest.importorskip("caustics")
+    caustics, _ = caustics_torch
 
     grid = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
     cosmo = caustics.FlatLambdaCDM(name="cosmo")
@@ -496,36 +479,40 @@ def test_lensed_sersic_liouville_brightness_and_point_limit_magnification(
     assert render_calls == 2
 
 
-def _sis_finite_source_oracle(b_ein: float, beta_x: float, morph: _MorphParams) -> float:
-    """Independent high-order 2D source-plane quantile quadrature for compact SIS lensed flux."""
+def _sis_finite_source_oracle(b_ein: float, beta_x: float, morph: _MorphParams) -> tuple[float, float]:
+    """Independent 2D source-plane quantile quadrature returning ``(total, counter)`` SIS fluxes."""
     tx, tw = roots_legendre(128)
-    t, wt = 0.5 * (tx + 1.0), 0.5 * tw
+    s_n = 0.5 * (tx + 1.0)
+    t, w = s_n * s_n, (s_n * tw)[:, None] / 128
     r = morph.r_eff * np.power(
         gammaincinv(2.0 * morph.n, np.minimum(t, 1.0 - 1e-15)) / sersic_b_n(morph.n), morph.n
     )
     phi = (np.arange(128, dtype=np.float64) + 0.5) * (2.0 * math.pi / 128)
-    pa = math.radians(morph.pa_deg)
-    cp, sp = math.cos(pa), math.sin(pa)
+    cp, sp = math.cos(math.radians(morph.pa_deg)), math.sin(math.radians(morph.pa_deg))
     u, v = r[:, None] * np.cos(phi)[None, :], r[:, None] * np.sin(phi)[None, :]
     rb = np.hypot(beta_x + morph.q * u * cp + v * sp, -morph.q * u * sp + v * cp)
-    mu = (1.0 + b_ein / rb) + np.where(rb < b_ein, b_ein / rb - 1.0, 0.0)
-    return float(np.sum(wt[:, None] * mu) / 128)
+    mu_m = np.where(rb < b_ein, b_ein / rb - 1.0, 0.0)
+    return float(np.sum(w * (1.0 + b_ein / rb + mu_m))), float(np.sum(w * mu_m))
 
 
-@pytest.mark.parametrize("q", [0.05, 0.01])
+@pytest.mark.parametrize(
+    "case",
+    [(0.45, 0.05, 0.05), (0.45, 0.05, 0.01), (0.45, 0.02, 0.01), (-1.0, 0.05, 0.01), (-1.1, 0.04, 0.2)],
+)
 def test_lensed_compact_elongated_flux_and_grid_invariance(
-    make_scene_grid: Callable[..., SceneGrid], q: float
+    make_scene_grid: Callable[..., SceneGrid],
+    caustics_torch: tuple[Any, Any],
+    case: tuple[float, float, float],
 ) -> None:
-    """Compact elongated lensed Gaussian matches 2D finite-source quadrature (<1%) on 64x64 and 128x128."""
+    """Compact elongated and near-center counter-image SIS renders match 2D quadrature (<1%) on 64^2/128^2."""
     pytest.importorskip("astrophot")
-    pytest.importorskip("torch")
-    caustics = pytest.importorskip("caustics")
-
+    caustics, _ = caustics_torch
+    beta_x, r_eff, q = case
     cosmo = caustics.FlatLambdaCDM(name="cosmo")
     sis = _make_sie(caustics, cosmo, "sis", z_l=0.5, z_s=1.5, x0=0.0, y0=0.0, q=1.0, phi=0.0, Rein=1.2)
-    payload = _LensedPayload(prepare_lens(LensSpec(lens=sis, lens_parameters=())), (), 0.0, 0.0, 0.45, 0.0)
-    morph = _MorphParams(n=0.5, r_eff=0.05, q=q, pa_deg=0.0)
-    expected = _sis_finite_source_oracle(1.2, 0.45, morph)
+    payload = _LensedPayload(prepare_lens(LensSpec(lens=sis, lens_parameters=())), (), 0.0, 0.0, beta_x, 0.0)
+    morph = _MorphParams(n=0.5, r_eff=r_eff, q=q, pa_deg=0.0)
+    expected, exp_counter = _sis_finite_source_oracle(1.2, beta_x, morph)
 
     g64 = make_scene_grid(64, 64, oversampling=2, native_pixel_scale=0.2)
     g128 = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
@@ -535,4 +522,40 @@ def test_lensed_compact_elongated_flux_and_grid_invariance(
 
     assert float(img64.sum()) == pytest.approx(expected, rel=1e-2)
     assert float(img128.sum()) == pytest.approx(expected, rel=1e-2)
+    if beta_x < 0.0:
+        assert float(img128[:, 64:].sum()) == pytest.approx(exp_counter, rel=1e-2)
     np.testing.assert_allclose(img128[32:96, 32:96], img64, rtol=1e-12, atol=1e-12)
+
+
+def test_lensed_high_n_einstein_rings_and_sie_fold_caustic(
+    make_scene_grid: Callable[..., SceneGrid], caustics_torch: tuple[Any, Any]
+) -> None:
+    """High-n SIS Einstein rings match analytical flux (<1%) and SIE fold caustics converge across grids."""
+    pytest.importorskip("astrophot")
+    caustics, _ = caustics_torch
+    cosmo = caustics.FlatLambdaCDM(name="cosmo")
+    g128 = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
+
+    sis = caustics.SIS(cosmology=cosmo, name="sis", z_l=0.5, z_s=1.5, x0=0.0, y0=0.0, Rein=1.2)
+    pl_sis = _LensedPayload(prepare_lens(LensSpec(lens=sis, lens_parameters=())), (), 0.0, 0.0, 0.0, 0.0)
+    phi = (np.arange(1024, dtype=np.float64) + 0.5) * (2.0 * math.pi / 1024)
+    for n, q in ((4.0, 1.0), (8.0, 1.0), (8.0, 0.01)):
+        morph = _MorphParams(n=n, r_eff=0.05, q=q, pa_deg=0.0)
+        bn, ie = sersic_b_n(n), sersic_unit_flux_ie(n, 0.05, q)
+        f_phi = np.hypot(np.cos(phi) / q, np.sin(phi))
+        c_int = 1.2 * ie * math.exp(bn) * n * 0.05 / (bn**n) * math.gamma(n)
+        x_in, x_out = bn * np.power(f_phi * 24.0, 1.0 / n), bn * np.power(f_phi * 104.0, 1.0 / n)
+        inv_r = c_int * float(np.mean((gammainc(n, x_in) + gammainc(n, x_out)) / f_phi)) * 2.0 * math.pi
+        exact = inv_r + float(np.mean(gammainc(2.0 * n, x_out) - gammainc(2.0 * n, x_in)))
+        plane = StaticLightPlane(g128, [_lensed_job("r", {"r": 1.0}, morph, pl_sis)], survey_name="lsst")
+        assert float(plane.image("r").data.sum()) == pytest.approx(exact, rel=1e-2)
+
+    sie = _make_sie(caustics, cosmo, "sie", z_l=0.5, z_s=1.5, x0=0.0, y0=0.0, q=0.6, phi=0.0, Rein=1.2)
+    prep_sie = prepare_lens(LensSpec(lens=sie, lens_parameters=()))
+    pl_fold = _LensedPayload(prep_sie, (), 0.0, 0.0, 0.09874, -0.17905)
+    g512 = make_scene_grid(512, 512, oversampling=8, native_pixel_scale=0.2)
+    for morph in (_MorphParams(0.5, 0.05, 0.01, 0.0), _MorphParams(8.0, 0.05, 0.01, 45.0)):
+        job = _lensed_job("f", {"r": 1.0}, morph, pl_fold)
+        f128 = float(StaticLightPlane(g128, [job], survey_name="lsst").image("r").data.sum())
+        f512 = float(StaticLightPlane(g512, [job], survey_name="lsst").image("r").data.sum())
+        assert f128 == pytest.approx(f512, rel=1e-2)
