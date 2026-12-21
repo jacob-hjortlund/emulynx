@@ -4,6 +4,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from ._lens_prep import LensSpec as LensSpec
     from ._render import StaticLightPlane as StaticLightPlane
     from .galaxy_light import GalaxyLight as GalaxyLight
     from .grid import ImagePlane as ImagePlane
@@ -25,6 +26,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Gaussian": (".psf", "Gaussian"),
     "ImagePlane": (".grid", "ImagePlane"),
     "Kolmogorov": (".psf", "Kolmogorov"),
+    "LensSpec": ("._lens_prep", "LensSpec"),
     "Moffat": (".psf", "Moffat"),
     "PSFProfile": (".psf", "PSFProfile"),
     "RadialPSF": (".psf", "RadialPSF"),
