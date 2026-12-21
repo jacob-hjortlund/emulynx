@@ -109,4 +109,5 @@ __all__ = [
     "register_default_emulator",
 ]
 
+from . import images as images  # noqa: E402, F401
 from . import surveys as surveys  # noqa: E402, F401

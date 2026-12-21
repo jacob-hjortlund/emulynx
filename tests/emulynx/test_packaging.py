@@ -1,10 +1,14 @@
 import ast
+import builtins
 import importlib
 import importlib.util
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 import emulynx
 from emulynx.batch import BatchContext, BatchWorkspace
@@ -103,15 +107,68 @@ def test_top_level_exports() -> None:
     assert emulynx.VettingStage is VettingStage
     assert emulynx.VettingStep is VettingStep
     assert set(emulynx.__all__) == expected
+    assert hasattr(emulynx, "images")
     for name in expected:
         assert hasattr(emulynx, name), f"Missing top-level export: {name}"
+
+
+# pyarrow opportunistically imports cloudpickle (pyarrow/compat.pxi:37) whenever installed,
+# including in dev and [images] CI environments via pandas -> pyarrow. AST isolation is
+# enforced in test_no_direct_cloudpickle_imports_and_core_deps_declared().
+_OPTIONAL_PACKAGES = ("galsim", "pzflow", "torch", "astrophot", "caustics", "caskade")
+_IMAGES_OPTIONAL_PACKAGES = ("astrophot", "torch", "caustics", "caskade", "cloudpickle")
+_EXPECTED_IMAGES_DEPS = {
+    "astrophot": ">=1.0.0",
+    "torch": ">=2.0.0",
+    "cloudpickle": ">=2.0.0",
+    "caustics": ">=1.6.0",
+}
+
+
+def _imported_module_names(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if isinstance(node, ast.ImportFrom) and node.module is not None:
+        return [node.module]
+    return []
+
+
+def _matches_any_package(mod_name: str, packages: tuple[str, ...]) -> str | None:
+    for pkg in packages:
+        if mod_name == pkg or mod_name.startswith(f"{pkg}."):
+            return pkg
+    return None
+
+
+def _iter_module_scope_nodes(stmts: list[ast.stmt]) -> list[ast.AST]:
+    visited: list[ast.AST] = []
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        visited.append(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return visited
 
 
 def test_no_optional_extras_imported() -> None:
     """Core emulynx import does not pull in optional flow or image dependencies."""
     code = (
         "import sys, emulynx; "
-        "bad = [p for p in ('galsim', 'pzflow', 'torch', 'astrophot', 'caustics') if p in sys.modules]; "
+        f"bad = [p for p in {_OPTIONAL_PACKAGES!r} if p in sys.modules]; "
+        "assert not bad, f'Unexpected optional imports: {bad}'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_images_lazy_import_boundary() -> None:
+    """Importing emulynx.images and its __all__ symbols never loads optional packages."""
+    code = (
+        "import sys, emulynx, emulynx.images as images; "
+        "[getattr(images, name) for name in images.__all__]; "
+        f"bad = [p for p in {_OPTIONAL_PACKAGES!r} if p in sys.modules]; "
         "assert not bad, f'Unexpected optional imports: {bad}'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
@@ -119,26 +176,68 @@ def test_no_optional_extras_imported() -> None:
 
 
 def test_no_direct_cloudpickle_imports_and_core_deps_declared() -> None:
-    """Core source modules never import cloudpickle directly, and direct HEALPix deps are declared."""
+    """Restrict cloudpickle/caskade to _optional.py, ban module-scope image deps, and check pins."""
     repo_root = Path(__file__).resolve().parents[2]
     src_root = repo_root / "src" / "emulynx"
+    optional_py = (src_root / "images" / "_optional.py").resolve()
     for py_path in sorted(src_root.rglob("*.py")):
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert alias.name != "cloudpickle" and not alias.name.startswith("cloudpickle."), (
-                        f"Direct cloudpickle import forbidden in {py_path}"
-                    )
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                assert node.module != "cloudpickle" and not node.module.startswith("cloudpickle."), (
-                    f"Direct cloudpickle import forbidden in {py_path}"
-                )
+        if py_path.resolve() != optional_py:
+            for node in ast.walk(tree):
+                for mod_name in _imported_module_names(node):
+                    matched = _matches_any_package(mod_name, ("cloudpickle", "caskade"))
+                    assert matched is None, f"Direct {matched} import forbidden in {py_path}"
+
+        for node in _iter_module_scope_nodes(tree.body):
+            for mod_name in _imported_module_names(node):
+                matched = _matches_any_package(mod_name, _IMAGES_OPTIONAL_PACKAGES)
+                assert matched is None, f"Module-scope {matched} import forbidden in {py_path}"
 
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     deps = pyproject["project"]["dependencies"]
     dep_names = {d.split(">=")[0].split(">")[0].split("<")[0].split("=")[0].strip() for d in deps}
     assert {"astropy", "cdshealpix", "hats"}.issubset(dep_names)
+
+    images_deps = pyproject["project"]["optional-dependencies"]["images"]
+    parsed_images_deps = {}
+    for entry in images_deps:
+        compact = entry.replace(" ", "")
+        name, sep, spec = compact.partition(">=")
+        assert sep == ">=", f"Expected >= minimum version pin in [images] extra: {entry!r}"
+        parsed_images_deps[name] = f">={spec}"
+    for pkg, min_spec in _EXPECTED_IMAGES_DEPS.items():
+        assert parsed_images_deps.get(pkg) == min_spec, (
+            f"Expected {pkg}{min_spec} in [project.optional-dependencies].images, got {images_deps!r}"
+        )
+
+
+@pytest.mark.parametrize(
+    ("helper_name", "pkg_name"),
+    [
+        ("import_astrophot", "astrophot"),
+        ("import_torch", "torch"),
+        ("import_caustics", "caustics"),
+        ("import_caskade", "caskade"),
+        ("import_cloudpickle", "cloudpickle"),
+    ],
+)
+def test_optional_import_error_messages(
+    monkeypatch: pytest.MonkeyPatch, helper_name: str, pkg_name: str
+) -> None:
+    """Each lazy loader in _optional wraps ModuleNotFoundError with install guidance."""
+    from emulynx.images import _optional
+
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == pkg_name or name.startswith(f"{pkg_name}."):
+            raise ModuleNotFoundError(f"No module named '{pkg_name}'", name=pkg_name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(ImportError, match=r"pip install 'emulynx\[images\]'") as exc_info:
+        getattr(_optional, helper_name)()
+    assert pkg_name in str(exc_info.value)
 
 
 def test_asv_benchmarks_smoke() -> None:

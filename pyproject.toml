@@ -45,6 +45,12 @@ dev = [
     "pytest-cov", # Used to report total code coverage
     "ruff", # Used for static linting of files
 ]
+images = [
+    "astrophot>=1.0.0",
+    "torch>=2.0.0",
+    "cloudpickle>=2.0.0",
+    "caustics>=1.6.0",
+]
 
 [build-system]
 requires = [
@@ -116,8 +122,12 @@ python_version = "3.11"
 
 [[tool.mypy.overrides]]
 module = [
+    "astrophot.*",
     "astropy.*",
+    "caskade.*",
+    "caustics.*",
     "cdshealpix.*",
+    "cloudpickle.*",
     "hats.*",
     "joblib.*",
     "lightcurvelynx.*",
@@ -125,6 +135,7 @@ module = [
     "pandas.*",
     "pyarrow.*",
     "scipy.*",
+    "torch.*",
     "tqdm.*",
 ]
 ignore_missing_imports = true
