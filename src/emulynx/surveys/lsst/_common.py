@@ -8,7 +8,12 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
-from ..._validation import coerce_float64_array, coerce_int64_array, require_float, series_to_int64
+from ..._validation import (
+    coerce_float64_array,
+    coerce_int64_array,
+    require_float,
+    series_to_int64,
+)
 from ...batch import BatchWorkspace
 from ...exceptions import CompatibilityError
 from ...workspace import Workspace
@@ -129,3 +134,33 @@ def _score_pass_mask(df: pd.DataFrame, *, min_score: float, context: str) -> NDA
         return _score_pass_mask_array(None, None, min_score=min_score, context=context, n_rows=n_rows)
     arr = coerce_float64_array(df["score"], name=f"{context}.score")
     return _score_pass_mask_array(arr, None, min_score=min_score, context=context, n_rows=n_rows)
+
+
+def _fallback_non_chronological_scenes(batch: BatchWorkspace) -> None:
+    """Mark any non-chronological chunk scenes fallback in O(1) when all chunk scenes are sorted."""
+    ctx = batch.context
+    if not ctx._obs_is_chronological:
+        batch.mark_fallback(ctx.scene_ids[~ctx._scene_is_chronological])
+
+
+def _has_fresh_obj_coords(detections: pd.DataFrame, batch: BatchWorkspace) -> bool:
+    """Return True if ``detections`` carries ``obj_ra``/``obj_dec`` at least as recent as ``objects``."""
+    return (
+        "obj_ra" in detections.columns
+        and "obj_dec" in detections.columns
+        and batch.last_modified_stage("detections") >= batch.last_modified_stage("objects")
+    )
+
+
+def _non_increasing_obs_scenes(
+    det_sid: NDArray[np.int64],
+    det_obs_pos: NDArray[np.int64],
+) -> NDArray[np.int64] | None:
+    """Return scene IDs with duplicate or out-of-order ``obs_pos`` rows, or ``None`` if increasing."""
+    if det_obs_pos.size <= 1 or bool(np.all(det_obs_pos[1:] > det_obs_pos[:-1])):
+        return None
+    ord_s = np.argsort(det_sid, kind="mergesort")
+    s_sid = det_sid[ord_s]
+    s_pos = det_obs_pos[ord_s]
+    non_inc = (s_sid[1:] == s_sid[:-1]) & (s_pos[1:] <= s_pos[:-1])
+    return s_sid[1:][non_inc] if bool(np.any(non_inc)) else None

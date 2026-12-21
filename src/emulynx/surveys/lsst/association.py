@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import ClassVar
 
 import numpy as np
 import pandas as pd
@@ -13,11 +14,13 @@ from scipy.sparse.csgraph import maximum_bipartite_matching, min_weight_full_bip
 from scipy.spatial import cKDTree
 
 from ..._validation import (
+    _sorted_run_spans,
     coerce_float64_array,
     has_default_range_index,
     require_float,
     series_to_int64,
 )
+from ...batch import BatchContext, BatchWorkspace, _method_owner
 from ...hats_io import (
     _canonicalize_1d_sky_coords,
     _chord_upper_bound,
@@ -31,10 +34,14 @@ from ...workspace import (
     ProductSpec,
     Workspace,
     _build_new_objects_frame,
+    _replace_frame_columns,
     _safe_concat_frames,
     empty_objects_frame,
 )
 from ._common import (
+    _fallback_non_chronological_scenes,
+    _has_fresh_obj_coords,
+    _non_increasing_obs_scenes,
     _require_optional_frame,
     _require_visit_mjd,
     _score_pass_mask,
@@ -279,6 +286,93 @@ def _solve_exact_max_cardinality_bipartite(
     return np.asarray(row_ind[keep], dtype=np.int64), np.asarray(col_ind[keep], dtype=np.int64)
 
 
+def _check_and_order_batch_detections(
+    batch: BatchWorkspace,
+    detections: pd.DataFrame,
+    *,
+    stage_name: str,
+) -> tuple[pd.DataFrame, NDArray[np.int64], NDArray[np.int64]] | None:
+    """Enforce Condition 2 (strictly increasing per-scene ``obs_pos``) and return ordered detections."""
+    for req_col in ("scene_id", "obs_idx", "ra", "dec"):
+        if req_col not in detections.columns:
+            raise ValueError(f"{stage_name} requires column {req_col!r} on detections.")
+    ctx = batch.context
+    det_sid = series_to_int64(detections["scene_id"], name=f"{stage_name}.detections.scene_id")
+    det_obs_idx = series_to_int64(detections["obs_idx"], name=f"{stage_name}.detections.obs_idx")
+    det_obs_pos = ctx._require_present_obs_positions(det_sid, det_obs_idx)
+
+    if det_obs_pos.size <= 1 or bool(np.all(det_obs_pos[1:] > det_obs_pos[:-1])):
+        return detections, det_sid, det_obs_pos
+
+    bad_obs = _non_increasing_obs_scenes(det_sid, det_obs_pos)
+    if bad_obs is not None:
+        batch.mark_fallback(bad_obs)
+        detections = _require_optional_frame(batch, "detections")  # type: ignore[assignment]
+        if detections is None or len(detections) == 0:
+            return None
+        det_sid = series_to_int64(detections["scene_id"], name=f"{stage_name}.detections.scene_id")
+        det_obs_idx = series_to_int64(detections["obs_idx"], name=f"{stage_name}.detections.obs_idx")
+        det_obs_pos = ctx._require_present_obs_positions(det_sid, det_obs_idx)
+
+    if det_obs_pos.size > 1 and not bool(np.all(det_obs_pos[1:] > det_obs_pos[:-1])):
+        order = np.argsort(det_obs_pos, kind="mergesort")
+        detections = detections.iloc[order].reset_index(drop=True)
+        det_sid = det_sid[order]
+        det_obs_pos = det_obs_pos[order]
+    return detections, det_sid, det_obs_pos
+
+
+def _build_associated_detections_frame(sub_det: pd.DataFrame) -> pd.DataFrame:
+    """Build a fresh isolated detections DataFrame with ``local_object_id = 0`` (nullable Int64)."""
+    n_keep = len(sub_det)
+    oids_arr = pd.arrays.IntegerArray(
+        np.zeros(n_keep, dtype=np.int64), np.zeros(n_keep, dtype=np.bool_), copy=False
+    )
+    return _replace_frame_columns(sub_det, {"local_object_id": oids_arr}, target_index=pd.RangeIndex(n_keep))
+
+
+def _resolve_validate_prev_coords(
+    batch: BatchWorkspace,
+    det: pd.DataFrame,
+    objs: pd.DataFrame | None,
+    det_obs_pos: NDArray[np.int64],
+    sub_pos: NDArray[np.int64],
+    sub_sids: NDArray[np.int64],
+    *,
+    stage_name: str,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]] | None:
+    """Resolve stationary or running prior object coords for ``k >= 1`` detections, or mark fallback."""
+    if not batch.was_modified_after_self("objects"):
+        if objs is None or len(objs) == 0 or not {"scene_id", "ra", "dec"}.issubset(objs.columns):
+            batch.mark_fallback(np.unique(sub_sids))
+            return None
+        ctx = batch.context
+        obj_slots = ctx._scene_slots(objs["scene_id"])
+        obj_ra = coerce_float64_array(objs["ra"], name=f"{stage_name}.objects.ra")
+        obj_dec = coerce_float64_array(objs["dec"], name=f"{stage_name}.objects.dec")
+        slot_ra = np.full(ctx.n_scenes, np.nan, dtype=np.float64)
+        slot_dec = np.full(ctx.n_scenes, np.nan, dtype=np.float64)
+        slot_cnt = np.bincount(obj_slots, minlength=ctx.n_scenes)
+        slot_ra[obj_slots] = obj_ra
+        slot_dec[obj_slots] = obj_dec
+        sub_slots = ctx._obs_scene_slots[det_obs_pos[sub_pos]]
+        ok = slot_cnt[sub_slots] == 1
+        if not bool(ok.all()):
+            batch.mark_fallback(np.unique(sub_sids[~ok]))
+            if not bool(ok.any()):
+                return None
+            sub_pos, sub_sids, sub_slots = sub_pos[ok], sub_sids[ok], sub_slots[ok]
+        return sub_pos, sub_sids, slot_ra[sub_slots], slot_dec[sub_slots]
+
+    if _has_fresh_obj_coords(det, batch):
+        obj_ra_all = coerce_float64_array(det["obj_ra"], name=f"{stage_name}.detections.obj_ra")
+        obj_dec_all = coerce_float64_array(det["obj_dec"], name=f"{stage_name}.detections.obj_dec")
+        return sub_pos, sub_sids, obj_ra_all[sub_pos - 1], obj_dec_all[sub_pos - 1]
+
+    batch.mark_fallback(np.unique(sub_sids))
+    return None
+
+
 class _BaseLSSTAssociation(AssociationStage):
     """Shared execution pipeline for LSST spherical detection-to-object association stages."""
 
@@ -286,6 +380,12 @@ class _BaseLSSTAssociation(AssociationStage):
     writes: tuple[str | ProductSpec, ...] = ("detections", "objects")
     reads_columns: Mapping[str, tuple[str, ...]] = {"detections": ("ra", "dec")}
     _uses_position_errors: bool = False
+    _batch_guarded_methods: ClassVar[tuple[str, ...]] = (
+        "run",
+        "_match_pairs",
+        "_match_against_objects",
+        "_assign_and_filter_outputs",
+    )
 
     def __init__(
         self,
@@ -566,6 +666,183 @@ class _BaseLSSTAssociation(AssociationStage):
         )
         work["detections"] = out_det
         work["objects"] = out_objects
+
+    def can_run_batch(self, ctx: BatchContext) -> bool:
+        """Return True for shipped NN/Bipartite associators without unguarded method overrides.
+
+        Parameters
+        ----------
+        ctx : BatchContext
+            Read-only batch execution context describing the active chunk and survey.
+
+        Returns
+        -------
+        bool
+            True if this stage is ``NearestNeighbourAssociation``, ``BipartiteAssociation``,
+            or a subclass whose ``run_batch`` covers all overrides in ``_batch_guarded_methods``.
+        """
+        cls = type(self)
+        batch_owner = _method_owner(cls, "run_batch")
+        if batch_owner is _BaseLSSTAssociation:
+            if _method_owner(cls, "_match_pairs") not in (NearestNeighbourAssociation, BipartiteAssociation):
+                return False
+            return all(
+                (owner := _method_owner(cls, name)) is None or issubclass(batch_owner, owner)
+                for name in cls._batch_guarded_methods
+                if name != "_match_pairs"
+            )
+        return super().can_run_batch(ctx)
+
+    def run_batch(self, batch: BatchWorkspace) -> None:
+        """Speculatively associate 1-component chunk detections to ``local_object_id = 0``.
+
+        Trims leading detections failing ``new_object_min_score`` per scene, emits fresh
+        ``detections`` with ``local_object_id = 0`` and 1-row-per-scene initial ``objects``,
+        and routes non-chronological scenes or scenes with pre-existing ``objects`` (Condition 1)
+        or duplicate/out-of-order visits (Condition 2) to canonical loop fallback.
+
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded multi-scene batch workspace for the active chunk.
+
+        Raises
+        ------
+        TypeError
+            If ``batch["objects"]`` or ``batch["detections"]`` is neither a DataFrame nor ``None``.
+        ValueError
+            If required columns are missing, any ``(scene_id, obs_idx)`` is absent from chunk
+            observations, or coordinates, errors, or ``score`` are invalid.
+        """
+        stage_name = type(self).__name__
+        _fallback_non_chronological_scenes(batch)
+        if batch.active_scene_ids.size == 0:
+            return
+        objects = _require_optional_frame(batch, "objects")
+        if objects is not None and len(objects) > 0:
+            batch.mark_fallback(series_to_int64(objects["scene_id"], name=f"{stage_name}.objects.scene_id"))
+            if batch.active_scene_ids.size == 0:
+                return
+
+        detections = _require_optional_frame(batch, "detections")
+        if detections is None or len(detections) == 0:
+            batch["objects"] = empty_objects_frame()
+            return
+
+        checked = _check_and_order_batch_detections(batch, detections, stage_name=stage_name)
+        if checked is None:
+            batch["objects"] = empty_objects_frame()
+            return
+        det_df, det_sid, det_obs_pos = checked
+
+        det_ra, det_dec = _canonicalize_1d_sky_coords(det_df["ra"], det_df["dec"], caller=stage_name)
+        det_ra_err = _optional_float_col(det_df, "ra_err", context=f"{stage_name}.detections")
+        det_dec_err = _optional_float_col(det_df, "dec_err", context=f"{stage_name}.detections")
+        score_pass = _score_pass_mask(det_df, min_score=self._new_object_min_score, context=stage_name)
+
+        ctx = batch.context
+        det_slots = ctx._obs_scene_slots[det_obs_pos]
+        starts, stops = _sorted_run_spans(det_slots)
+        pass_idx = np.flatnonzero(score_pass)
+        if pass_idx.size == 0:
+            out_det = det_df.take([]).reset_index(drop=True)
+            out_det["local_object_id"] = pd.Series(pd.array([], dtype=pd.Int64Dtype()), index=out_det.index)
+            batch["detections"] = out_det
+            batch["objects"] = empty_objects_frame()
+            return
+
+        if bool(score_pass[starts].all()):
+            first_qual_pos = starts
+            sub_det = det_df
+        else:
+            p = np.searchsorted(pass_idx, starts, side="left")
+            first_cand = pass_idx[np.minimum(p, pass_idx.size - 1)]
+            has_qual = (p < pass_idx.size) & (first_cand < stops)
+            first_qual_pos = first_cand[has_qual]
+            row_grp = np.repeat(np.arange(starts.size, dtype=np.int64), stops - starts)
+            grp_cutoff = np.where(has_qual, first_cand, stops)
+            keep_mask = np.arange(len(det_df), dtype=np.int64) >= grp_cutoff[row_grp]
+            sub_det = det_df.iloc[np.flatnonzero(keep_mask)]
+
+        out_det = _build_associated_detections_frame(sub_det)
+        out_objs = _build_new_objects_frame(
+            scene_id=det_sid[first_qual_pos],
+            new_oids=np.zeros(first_qual_pos.size, dtype=np.int64),
+            ra=det_ra[first_qual_pos],
+            dec=det_dec[first_qual_pos],
+            ra_err=det_ra_err[first_qual_pos] if det_ra_err is not None else None,
+            dec_err=det_dec_err[first_qual_pos] if det_dec_err is not None else None,
+            visit_mjd=ctx._obs_mjd_col[det_obs_pos[first_qual_pos]],
+        )
+        batch["detections"] = out_det
+        batch["objects"] = out_objs
+
+    def validate_batch(self, batch: BatchWorkspace) -> None:
+        """Verify speculative 1-object association against exact prior object positions.
+
+        Marks any multi-detection scene as fallback if ``"objects"`` was modified after
+        this stage without up-to-date running ``obj_ra``/``obj_dec`` (Condition 8), if prior
+        coordinates are non-finite or out of range, or if any detection separation exceeds
+        ``radius - max(1e-5, 1e-6 * radius)`` arcsec (Condition 4).
+
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded batch workspace in read-only validation scope.
+        """
+        stage_name = type(self).__name__
+        det = _require_optional_frame(batch, "detections")
+        objs = _require_optional_frame(batch, "objects")
+        if det is None or len(det) == 0:
+            return
+
+        ctx = batch.context
+        det_sid = series_to_int64(det["scene_id"], name=f"{stage_name}.detections.scene_id")
+        det_obs_idx = series_to_int64(det["obs_idx"], name=f"{stage_name}.detections.obs_idx")
+        det_obs_pos = ctx._require_present_obs_positions(det_sid, det_obs_idx)
+
+        if det_obs_pos.size > 1 and not bool(np.all(det_obs_pos[1:] >= det_obs_pos[:-1])):
+            order = np.argsort(det_obs_pos, kind="mergesort")
+            det = det.iloc[order].reset_index(drop=True)
+            det_sid = det_sid[order]
+            det_obs_pos = det_obs_pos[order]
+
+        det_slots = ctx._obs_scene_slots[det_obs_pos]
+        starts, stops = _sorted_run_spans(det_slots)
+        if not bool(np.any((stops - starts) >= 2)):
+            return
+
+        is_subseq = np.ones(len(det), dtype=np.bool_)
+        is_subseq[starts] = False
+        sub_pos = np.flatnonzero(is_subseq)
+        sub_sids = det_sid[sub_pos]
+
+        resolved = _resolve_validate_prev_coords(
+            batch, det, objs, det_obs_pos, sub_pos, sub_sids, stage_name=stage_name
+        )
+        if resolved is None:
+            return
+        sub_pos, sub_sids, prev_ra, prev_dec = resolved
+
+        sub_det_ra = coerce_float64_array(det["ra"], name=f"{stage_name}.detections.ra")[sub_pos]
+        sub_det_dec = coerce_float64_array(det["dec"], name=f"{stage_name}.detections.dec")[sub_pos]
+        finite_prev = np.isfinite(prev_ra) & np.isfinite(prev_dec) & (np.abs(prev_dec) <= 90.0)
+        bad_parts: list[NDArray[np.int64]] = []
+        if not bool(finite_prev.all()):
+            bad_parts.append(sub_sids[~finite_prev])
+        if bool(finite_prev.any()):
+            tol = max(1e-5, 1e-6 * self._radius)
+            seps = angular_separation_arcsec(
+                sub_det_ra[finite_prev],
+                sub_det_dec[finite_prev],
+                prev_ra[finite_prev],
+                prev_dec[finite_prev],
+            )
+            too_far = seps > self._radius - tol
+            if bool(too_far.any()):
+                bad_parts.append(sub_sids[finite_prev][too_far])
+        if bad_parts:
+            batch.mark_fallback(np.unique(np.concatenate(bad_parts)))
 
 
 class NearestNeighbourAssociation(_BaseLSSTAssociation):
