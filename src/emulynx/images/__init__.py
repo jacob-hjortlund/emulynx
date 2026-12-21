@@ -4,6 +4,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from ._render import StaticLightPlane as StaticLightPlane
     from .galaxy_light import GalaxyLight as GalaxyLight
     from .grid import ImagePlane as ImagePlane
     from .grid import SceneGrid as SceneGrid
@@ -28,6 +29,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "RadialPSF": (".psf", "RadialPSF"),
     "RadialPSFModel": (".psf", "RadialPSFModel"),
     "SceneGrid": (".grid", "SceneGrid"),
+    "StaticLightPlane": ("._render", "StaticLightPlane"),
     "UsePSF": (".psf", "UsePSF"),
     "build_scene_grid": (".grid", "build_scene_grid"),
     "compute_scene_reference": (".grid", "compute_scene_reference"),
