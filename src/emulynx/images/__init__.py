@@ -1,7 +1,13 @@
 """Survey-neutral image-domain foundations with lazy optional ``[images]`` imports."""
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .grid import ImagePlane as ImagePlane
+    from .grid import SceneGrid as SceneGrid
+    from .grid import build_scene_grid as build_scene_grid
+    from .grid import compute_scene_reference as compute_scene_reference
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ImagePlane": (".grid", "ImagePlane"),

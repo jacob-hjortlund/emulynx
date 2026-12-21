@@ -1,12 +1,10 @@
 import ast
-import builtins
 import importlib
 import importlib.util
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -114,7 +112,7 @@ def test_top_level_exports() -> None:
 
 # pyarrow opportunistically imports cloudpickle (pyarrow/compat.pxi:37) whenever installed,
 # including in dev and [images] CI environments via pandas -> pyarrow. AST isolation is
-# enforced in test_no_direct_cloudpickle_imports_and_core_deps_declared().
+# enforced in test_images_optional_imports_isolated_and_deps_declared().
 _OPTIONAL_PACKAGES = ("galsim", "pzflow", "torch", "astrophot", "caustics", "caskade")
 _IMAGES_OPTIONAL_PACKAGES = ("astrophot", "torch", "caustics", "caskade", "cloudpickle")
 _EXPECTED_IMAGES_DEPS = {
@@ -170,9 +168,10 @@ def test_images_lazy_import_boundary() -> None:
         "sys.modules['cloudpickle'] = None\n"
         "import emulynx\n"
         "import emulynx.images as images\n"
+        "assert 'emulynx.images.grid' not in sys.modules\n"
+        "assert set(images.__all__).issubset(dir(images))\n"
         "for name in images.__all__:\n"
         "    getattr(images, name)\n"
-        "assert set(images.__all__).issubset(dir(images))\n"
         "try:\n"
         "    getattr(images, '_nonexistent_emulynx_attr')\n"
         "except AttributeError:\n"
@@ -187,23 +186,23 @@ def test_images_lazy_import_boundary() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def test_no_direct_cloudpickle_imports_and_core_deps_declared() -> None:
+def test_images_optional_imports_isolated_and_deps_declared() -> None:
     """Isolate optional image deps to _optional.py function bodies and verify dependency pins."""
     repo_root = Path(__file__).resolve().parents[2]
     src_root = repo_root / "src" / "emulynx"
     optional_py = (src_root / "images" / "_optional.py").resolve()
     for py_path in sorted(src_root.rglob("*.py")):
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        if py_path.resolve() != optional_py:
-            for node in ast.walk(tree):
-                for mod_name in _imported_module_names(node):
-                    matched = _matches_any_package(mod_name, _IMAGES_OPTIONAL_PACKAGES)
-                    assert matched is None, f"Direct {matched} import forbidden in {py_path}"
-
-        for node in _iter_module_scope_nodes(tree.body):
+        if py_path.resolve() == optional_py:
+            nodes = _iter_module_scope_nodes(tree.body)
+            scope = "Module-scope"
+        else:
+            nodes = list(ast.walk(tree))
+            scope = "Direct"
+        for node in nodes:
             for mod_name in _imported_module_names(node):
                 matched = _matches_any_package(mod_name, _IMAGES_OPTIONAL_PACKAGES)
-                assert matched is None, f"Module-scope {matched} import forbidden in {py_path}"
+                assert matched is None, f"{scope} {matched} import forbidden in {py_path}"
 
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     deps = pyproject["project"]["dependencies"]
@@ -236,20 +235,27 @@ def test_no_direct_cloudpickle_imports_and_core_deps_declared() -> None:
 def test_optional_import_error_messages(
     monkeypatch: pytest.MonkeyPatch, helper_name: str, pkg_name: str
 ) -> None:
-    """Each lazy loader in _optional wraps ModuleNotFoundError with install guidance."""
+    """Each lazy loader wraps missing top-level imports without masking transitive errors."""
     from emulynx.images import _optional
 
-    real_import = builtins.__import__
-
-    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == pkg_name or name.startswith(f"{pkg_name}."):
-            raise ModuleNotFoundError(f"No module named '{pkg_name}'", name=pkg_name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setitem(sys.modules, pkg_name, None)
     with pytest.raises(ImportError, match=r"pip install 'emulynx\[images\]'") as exc_info:
         getattr(_optional, helper_name)()
     assert pkg_name in str(exc_info.value)
+
+
+def test_optional_import_preserves_transitive_module_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not rewrite ModuleNotFoundError raised by a missing transitive dependency."""
+    from emulynx.images import _optional
+
+    def fake_import_module(name: str) -> object:
+        raise ModuleNotFoundError("No module named '_missing_transitive'", name="_missing_transitive")
+
+    monkeypatch.setattr(importlib, "import_module", fake_import_module)
+    with pytest.raises(ModuleNotFoundError, match="_missing_transitive") as exc_info:
+        _optional.import_torch()
+    assert exc_info.value.name == "_missing_transitive"
+    assert "emulynx[images]" not in str(exc_info.value)
 
 
 def test_asv_benchmarks_smoke() -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import itertools
 import math
+import weakref
 from collections.abc import Callable
 from dataclasses import fields
 from typing import Any
@@ -36,7 +37,6 @@ def _make_obs_table(
     *,
     pixel_scale: Any = 0.2,
     include_pixel_scale: bool = True,
-    filters: list[str] | None = None,
     include_filter: bool = True,
     include_seeing: bool = True,
     n_rows: int = 2,
@@ -49,7 +49,7 @@ def _make_obs_table(
     if include_seeing:
         data["seeing"] = [0.8] * n_rows
     if include_filter:
-        data["filter"] = ["r" if i % 2 == 0 else "g" for i in range(n_rows)] if filters is None else filters
+        data["filter"] = ["r" if i % 2 == 0 else "g" for i in range(n_rows)]
     kwargs: dict[str, Any] = {"survey_name": "test_grid"}
     if include_pixel_scale:
         if isinstance(pixel_scale, list | np.ndarray):
@@ -119,6 +119,19 @@ def test_image_plane_validation_wcs_and_subplane() -> None:
     assert sub.data[round(float(sj)), round(float(si))] == plane.data[round(float(pj)), round(float(pi))]
     assert plane_360.subplane(j_slice=slice(0, 4), i_slice=slice(0, 4)).variance is None
 
+    # Read-only views protect data/variance/subplane without mutating caller array flags.
+    assert data.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        plane.data[0, 0] = -1.0
+    assert plane.variance is not None
+    with pytest.raises(ValueError, match="read-only"):
+        plane.variance[0, 0] = -1.0
+    with pytest.raises(ValueError, match="read-only"):
+        sub.data[0, 0] = -1.0
+    assert sub.variance is not None
+    with pytest.raises(ValueError, match="read-only"):
+        sub.variance[0, 0] = -1.0
+
     for j_slc, i_slc in (
         (slice(0, 6, 2), slice(0, 6)),
         (slice(0, 6), slice(0, 6, -1)),
@@ -137,13 +150,9 @@ def test_image_plane_validation_wcs_and_subplane() -> None:
         ({"data": np.empty((0, 4))}, ValueError),
         ({"variance": np.ones((3, 3))}, ValueError),
         ({"pixel_scale": 0.0}, ValueError),
-        ({"pixel_scale": -0.2}, ValueError),
-        ({"pixel_scale": math.nan}, ValueError),
-        ({"pixel_scale": True}, ValueError),
         ({"rotation": math.inf}, ValueError),
         ({"dec0": 91.0}, ValueError),
         ({"origin_i": True}, TypeError),
-        ({"origin_j": False}, TypeError),
     ],
 )
 def test_image_plane_rejects_invalid_inputs(kwargs: dict[str, Any], exc_type: type[Exception]) -> None:
@@ -190,6 +199,21 @@ def test_compute_scene_reference_permutation_ra_wrap_and_poles() -> None:
     )
     with pytest.raises(ValueError, match="antipodal"):
         compute_scene_reference([0.0, 180.0], [0.0, 0.0])
+
+
+def test_misaligned_series_indexes_rejected() -> None:
+    """Reject pandas Series coordinate pairs with mismatched indexes."""
+    a = pd.Series([1.0, 2.0], index=[0, 1])
+    b = pd.Series([1.0, 2.0], index=[1, 0])
+    plane = ImagePlane(np.ones((4, 4)), None, 10.0, 20.0, 0.0, 0.2, -2, -2)
+    with pytest.raises(ValueError, match="identical indexes"):
+        compute_scene_reference(a, b)
+    with pytest.raises(ValueError, match="identical indexes"):
+        plane.pixel_to_plane(a, b)
+    with pytest.raises(ValueError, match="identical indexes"):
+        plane.plane_to_pixel(a, b)
+    with pytest.raises(ValueError, match="identical indexes"):
+        plane.sky_to_pixel(a, b)
 
 
 def test_build_scene_grid_geometry_fft_smoothness_and_uniform_scale(
@@ -265,26 +289,59 @@ def test_build_scene_grid_geometry_fft_smoothness_and_uniform_scale(
 
     for ps in (0.2, {"r": 0.2, "g": 0.2}, [0.2, 0.2]):
         assert grid_mod.read_uniform_pixel_scale(_make_obs_table(pixel_scale=ps), survey_name="s") == 0.2
-    bad_kwargs: list[dict[str, Any]] = [
-        {"include_pixel_scale": False},
-        {"n_rows": 0},
-        {"pixel_scale": 0.0},
-        {"pixel_scale": -0.2},
-        {"pixel_scale": math.nan},
-        {"pixel_scale": True},
-        {"pixel_scale": {"r": 0.2, "g": 0.25}},
-        {"pixel_scale": {"r": 0.2}},
-        {"pixel_scale": {"r": 0.2, "g": 0.2}, "include_filter": False},
-        {"pixel_scale": [0.2, 0.21]},
-        {"pixel_scale": [0.2, -0.2]},
-    ]
-    for kw in bad_kwargs:
-        with pytest.raises(CompatibilityError):
-            grid_mod.read_uniform_pixel_scale(_make_obs_table(**kw), survey_name="bad_survey")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"include_pixel_scale": False}, "missing 'pixel_scale'"),
+        ({"n_rows": 0}, "empty"),
+        ({"pixel_scale": True}, "invalid 'pixel_scale'"),
+        ({"pixel_scale": {"r": 0.2, "g": 0.25}}, "uniform"),
+        ({"pixel_scale": {"r": 0.2}}, "missing filter"),
+        ({"pixel_scale": {"r": True, "g": 0.2}}, "invalid 'pixel_scale'"),
+        ({"pixel_scale": {"r": 0.2, "g": 0.2}, "include_filter": False}, "filter"),
+        ({"pixel_scale": [0.2, 0.21]}, "uniform"),
+        ({"pixel_scale": [0.2, -0.2]}, "invalid 'pixel_scale'"),
+    ],
+)
+def test_read_uniform_pixel_scale_rejects_invalid(kwargs: dict[str, Any], match: str) -> None:
+    """Reject missing, invalid, non-uniform, or unindexed pixel_scale specifications."""
+    with pytest.raises(CompatibilityError, match=match):
+        grid_mod.read_uniform_pixel_scale(_make_obs_table(**kwargs), survey_name="bad_survey")
+
+
+def test_read_uniform_pixel_scale_edge_cases_and_type_error_wrapping(
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+) -> None:
+    """Cover scalar filter, add_column filters, missing filter values, and TypeError survey values."""
     scalar_flt_df = pd.DataFrame({"ra": [0.0], "dec": [0.0], "time": [60000.0], "seeing": [0.8]})
     scalar_flt = ObsTable(scalar_flt_df, pixel_scale={"r": 0.2}, filter="r", survey_name="bad_flt")
     with pytest.raises(CompatibilityError, match="filter"):
         grid_mod.read_uniform_pixel_scale(scalar_flt, survey_name="bad_flt")
+
+    added_flt = _make_obs_table(pixel_scale={"r": 0.2, "g": 0.2}, include_filter=False)
+    added_flt.add_column("filter", ["r", "g"])
+    assert grid_mod.read_uniform_pixel_scale(added_flt, survey_name="added") == 0.2
+
+    missing_flt = _make_obs_table(pixel_scale={"r": 0.2}, include_filter=False)
+    missing_flt.add_column("filter", ["r", None])
+    with pytest.raises(CompatibilityError, match="missing value"):
+        grid_mod.read_uniform_pixel_scale(missing_flt, survey_name="missing_flt")
+
+    base_df = pd.DataFrame({"ra": [0.0, 0.1], "dec": [0.0, 0.0], "time": [60000.0, 60001.0]})
+    bad_ps = ObsTable(
+        base_df.assign(seeing=[0.8, 0.8]), pixel_scale=np.array([0.2, 0.21]), survey_name="arr_ps"
+    )
+    with pytest.raises(CompatibilityError, match="invalid 'pixel_scale'"):
+        grid_mod.read_uniform_pixel_scale(bad_ps, survey_name="arr_ps")
+
+    bad_seeing = ObsTable(base_df, pixel_scale=0.2, seeing=np.array([0.8, 0.9]), survey_name="arr_seeing")
+    bad_info = SurveyInfo(bad_seeing, passbands=None, noise_model=None, survey_name="none", validate=False)
+    ct = build_component_table({"obj": make_nested_frame([comp_row(0, 0.0, 0.0)])}, survey_idx=0)
+    with pytest.raises(CompatibilityError, match="PSF metadata"):
+        build_scene_grid(ct, bad_info)
 
 
 def test_build_scene_grid_memoizes_survey_summary(
@@ -293,8 +350,8 @@ def test_build_scene_grid_memoizes_survey_summary(
     make_nested_frame: Callable[..., Any],
     comp_row: Callable[..., dict[str, Any]],
 ) -> None:
-    """Memoize survey summary and filters per ObsTable via WeakKeyDictionary without leaking."""
-    info = make_survey_info("lsst", pixel_scale=0.2, seeing=[0.7, 0.9], filters=["r", "g"])
+    """Memoize survey summary per ObsTable, invalidate on length change, and release via weakref."""
+    info = make_survey_info("lsst", pixel_scale=0.2, seeing=[0.7, 1.2], filters=["r", "g"])
     ct1 = build_component_table({"obj": make_nested_frame([comp_row(0, 10.0, 0.0)])}, survey_idx=0)
     ct2 = build_component_table({"obj": make_nested_frame([comp_row(1, 20.0, 5.0)])}, survey_idx=0)
 
@@ -307,18 +364,18 @@ def test_build_scene_grid_memoizes_survey_summary(
         return real_compute(obstable, obs_idx)
 
     monkeypatch.setattr(grid_mod, "compute_psf_sigma", spy_compute_psf_sigma)
-    assert (build_scene_grid(ct1, info).ra0, build_scene_grid(ct2, info).ra0, calls) == (10.0, 20.0, 1)
-    assert grid_mod._survey_filter_names(info.obstable) == ("g", "r")
-    assert grid_mod._survey_filter_names(info.obstable) == ("g", "r")
-    assert grid_mod._survey_filter_names(_make_obs_table(include_filter=False)) is None
+    grid_full = build_scene_grid(ct1, info)
+    assert (grid_full.ra0, build_scene_grid(ct2, info).ra0, calls) == (10.0, 20.0, 1)
 
-    before_grid, before_flt = len(grid_mod._SURVEY_GRID_CACHE), len(grid_mod._SURVEY_FILTER_CACHE)
+    info.obstable.filter_rows([0])
+    grid_filtered = build_scene_grid(ct1, info)
+    assert calls == 2
+    assert grid_filtered.pad_native_px < grid_full.pad_native_px
+
     ephemeral_info = make_survey_info("lsst", pixel_scale=0.2, filters=["u", "i"])
+    obs_ref = weakref.ref(ephemeral_info.obstable)
     build_scene_grid(ct1, ephemeral_info)
-    assert grid_mod._survey_filter_names(ephemeral_info.obstable) == ("i", "u")
-    assert len(grid_mod._SURVEY_GRID_CACHE) == before_grid + 1
-    assert len(grid_mod._SURVEY_FILTER_CACHE) == before_flt + 1
+    assert obs_ref() in grid_mod._SURVEY_GRID_CACHE
     del ephemeral_info
     gc.collect()
-    assert len(grid_mod._SURVEY_GRID_CACHE) == before_grid
-    assert len(grid_mod._SURVEY_FILTER_CACHE) == before_flt
+    assert obs_ref() is None

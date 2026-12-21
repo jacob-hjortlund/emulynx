@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -15,10 +15,14 @@ from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import ArrayLike, NDArray
 from scipy import fft
 
-from .._validation import coerce_float64_array, is_missing_scalar, require_float, require_int
+from .._validation import coerce_float64_array, require_float, require_int
 from ..components import ComponentTable
 from ..exceptions import CompatibilityError
-from ..hats_io import canonicalize_sky_coords, sky_to_unit_vectors
+from ..hats_io import (
+    _canonicalize_1d_sky_coords,
+    _sky_to_unit_vectors_canon,
+    canonicalize_sky_coords,
+)
 from ..sampler import _read_obstable_positive_floats, compute_psf_sigma, sky_to_tangent, tangent_to_sky
 
 __all__ = [
@@ -43,16 +47,21 @@ PSF_SUPPORT_SIGMA_MULTIPLIER: float = 6.0
 _ANTIPODAL_NORM_MIN: float = 1e-12
 _UNIFORM_SCALE_RTOL: float = 1e-12
 
-_SURVEY_GRID_CACHE: weakref.WeakKeyDictionary[ObsTable, tuple[float, float]] = weakref.WeakKeyDictionary()
-_SURVEY_FILTER_CACHE: weakref.WeakKeyDictionary[ObsTable, tuple[str, ...] | None] = (
+_SURVEY_GRID_CACHE: weakref.WeakKeyDictionary[ObsTable, tuple[int, float, float]] = (
     weakref.WeakKeyDictionary()
 )
+
+
+def _check_series_index_match(a: ArrayLike, b: ArrayLike) -> None:
+    """Reject two pandas Series inputs whose indexes do not match."""
+    if isinstance(a, pd.Series) and isinstance(b, pd.Series) and not a.index.equals(b.index):
+        raise ValueError("Input coordinate Series must share identical indexes.")
 
 
 def _canonicalize_scalar_sky_ref(ra0: float, dec0: float) -> tuple[float, float]:
     """Validate and canonicalize scalar tangent-point ``(ra0, dec0)`` coordinates [deg]."""
     ra_raw = require_float(ra0, name="ra0")
-    dec_raw = require_float(dec0, name="dec0", min_val=-90.0, max_val=90.0)
+    dec_raw = require_float(dec0, name="dec0")
     ra_c, dec_c = canonicalize_sky_coords(ra_raw, dec_raw)
     return float(ra_c), float(dec_c)
 
@@ -61,6 +70,7 @@ def _coerce_finite_pair(
     a: ArrayLike, b: ArrayLike, *, name_a: str, name_b: str, label: str
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Coerce, broadcast, and validate finite ``float64`` coordinate pair arrays."""
+    _check_series_index_match(a, b)
     a_arr, b_arr = np.broadcast_arrays(
         coerce_float64_array(a, name=name_a),
         coerce_float64_array(b, name=name_b),
@@ -173,7 +183,7 @@ class _NorthUpWCSMixin:
         NotImplementedError, ValueError
             If ``rotation != 0.0`` or sky coordinates are invalid / beyond 90 deg from ``(ra0, dec0)``.
         """
-        self._check_north_up()
+        _check_series_index_match(ra, dec)
         x, y = sky_to_tangent(ra, dec, self.ra0, self.dec0)
         return self.plane_to_pixel(x, y)
 
@@ -233,12 +243,16 @@ class ImagePlane(_NorthUpWCSMixin):
         data_arr = coerce_float64_array(self.data, name="data")
         if data_arr.ndim != 2 or data_arr.shape[0] == 0 or data_arr.shape[1] == 0:
             raise ValueError(f"ImagePlane data must be non-empty 2D, got {data_arr.shape}.")
-        _set(self, "data", data_arr)
+        data_view = data_arr.view()
+        data_view.flags.writeable = False
+        _set(self, "data", data_view)
         if self.variance is not None:
             var_arr = coerce_float64_array(self.variance, name="variance")
             if var_arr.shape != data_arr.shape:
                 raise ValueError(f"variance shape {var_arr.shape} != data shape {data_arr.shape}.")
-            _set(self, "variance", var_arr)
+            var_view = var_arr.view()
+            var_view.flags.writeable = False
+            _set(self, "variance", var_view)
         ra0_c, dec0_c = _canonicalize_scalar_sky_ref(self.ra0, self.dec0)
         _set(self, "ra0", ra0_c)
         _set(self, "dec0", dec0_c)
@@ -277,15 +291,12 @@ class ImagePlane(_NorthUpWCSMixin):
         ny, nx = self.shape
         j0, j1 = _validate_unit_slice(j_slice, ny, name="j_slice")
         i0, i1 = _validate_unit_slice(i_slice, nx, name="i_slice")
-        return ImagePlane(
-            self.data[j0:j1, i0:i1],
-            None if self.variance is None else self.variance[j0:j1, i0:i1],
-            self.ra0,
-            self.dec0,
-            self.rotation,
-            self.pixel_scale,
-            self.origin_i + i0,
-            self.origin_j + j0,
+        return replace(
+            self,
+            data=self.data[j0:j1, i0:i1],
+            variance=None if self.variance is None else self.variance[j0:j1, i0:i1],
+            origin_i=self.origin_i + i0,
+            origin_j=self.origin_j + j0,
         )
 
 
@@ -373,21 +384,15 @@ def compute_scene_reference(ra_deg: ArrayLike, dec_deg: ArrayLike) -> tuple[floa
         If inputs are empty, non-1D, mismatched in length, non-finite, out of range, or
         form an antipodal configuration (resultant norm ``<= 1e-12``).
     """
-    ra_arr = coerce_float64_array(ra_deg, name="ra_deg")
-    dec_arr = coerce_float64_array(dec_deg, name="dec_deg")
-    if ra_arr.ndim != 1 or dec_arr.ndim != 1:
-        raise ValueError("compute_scene_reference expects 1D ra_deg and dec_deg arrays.")
-    if ra_arr.shape[0] != dec_arr.shape[0]:
-        raise ValueError(f"ra_deg and dec_deg lengths must match ({ra_arr.shape[0]} vs {dec_arr.shape[0]}).")
-    if ra_arr.size == 0:
+    _check_series_index_match(ra_deg, dec_deg)
+    ra_c, dec_c = _canonicalize_1d_sky_coords(ra_deg, dec_deg, caller="compute_scene_reference")
+    if ra_c.size == 0:
         raise ValueError("compute_scene_reference requires at least one coordinate.")
-
-    ra_c, dec_c = canonicalize_sky_coords(ra_arr, dec_arr)
     if ra_c.size == 1:
         return float(ra_c[0]), float(dec_c[0])
 
     order = np.lexsort((dec_c, ra_c))
-    vec_sum = np.sum(sky_to_unit_vectors(ra_c[order], dec_c[order]), axis=0)
+    vec_sum = np.sum(_sky_to_unit_vectors_canon(ra_c[order], dec_c[order]), axis=0)
     norm = float(np.linalg.norm(vec_sum))
     if norm <= _ANTIPODAL_NORM_MIN:
         raise ValueError("Scene coordinates have near-zero resultant vector (antipodal configuration).")
@@ -396,22 +401,6 @@ def compute_scene_reference(ra_deg: ArrayLike, dec_deg: ArrayLike) -> tuple[floa
     dec0_raw = math.degrees(math.atan2(float(vz), math.hypot(float(vx), float(vy))))
     ra0_c, dec0_c = canonicalize_sky_coords(ra0_raw, dec0_raw)
     return float(ra0_c), float(dec0_c)
-
-
-def _survey_filter_names(obstable: ObsTable) -> tuple[str, ...] | None:
-    """Return memoized sorted unique filter names for ``obstable``, or ``None`` if absent."""
-    if obstable in _SURVEY_FILTER_CACHE:
-        return _SURVEY_FILTER_CACHE[obstable]
-    if "filter" not in obstable:
-        _SURVEY_FILTER_CACHE[obstable] = None
-        return None
-    raw_filters = obstable.filters
-    for flt in raw_filters:
-        if is_missing_scalar(flt):
-            raise ValueError("ObsTable 'filter' contains missing value.")
-    names = tuple(sorted({str(flt) for flt in raw_filters}))
-    _SURVEY_FILTER_CACHE[obstable] = names
-    return names
 
 
 def read_uniform_pixel_scale(obstable: ObsTable, *, survey_name: str) -> float:
@@ -441,24 +430,44 @@ def read_uniform_pixel_scale(obstable: ObsTable, *, survey_name: str) -> float:
         raise CompatibilityError(f"Survey {survey_name!r} ObsTable is empty; no uniform pixel_scale.")
 
     raw = obstable["pixel_scale"]
-    try:
-        if pd.api.types.is_scalar(raw):
-            idx0 = np.array([0], dtype=np.int64)
-            return float(_read_obstable_positive_floats(obstable, "pixel_scale", idx0)[0])
-        if isinstance(raw, Mapping):
-            if "filter" not in obstable or not isinstance(flt_col := obstable["filter"], pd.Series):
+    if isinstance(raw, Mapping):
+        if "filter" not in obstable or not isinstance(flt_col := obstable["filter"], pd.Series):
+            raise CompatibilityError(
+                f"Survey {survey_name!r} per-band 'pixel_scale' requires a 'filter' column."
+            )
+        bands = obstable.filters
+        if len(bands) == 0:
+            bands = pd.unique(flt_col)
+        scales: list[float] = []
+        for band in bands:
+            if pd.isna(band):
+                raise CompatibilityError(f"Survey {survey_name!r} ObsTable 'filter' contains missing value.")
+            if band not in raw:
                 raise CompatibilityError(
-                    f"Survey {survey_name!r} per-band 'pixel_scale' requires a 'filter' column."
+                    f"Survey {survey_name!r} 'pixel_scale' mapping is missing filter {band!r}."
                 )
-            rep_idx = np.flatnonzero(~flt_col.duplicated().to_numpy()).astype(np.int64, copy=False)
-            arr = _read_obstable_positive_floats(obstable, "pixel_scale", rep_idx)
-        else:
-            all_idx = np.arange(len(obstable), dtype=np.int64)
-            arr = _read_obstable_positive_floats(obstable, "pixel_scale", all_idx)
-    except ValueError as exc:
-        raise CompatibilityError(f"Survey {survey_name!r} has invalid 'pixel_scale': {exc}") from exc
+            try:
+                scales.append(
+                    require_float(raw[band], name=f"pixel_scale[{band!r}]", min_val=0.0, strict_min=True)
+                )
+            except CompatibilityError:
+                raise
+            except (ValueError, TypeError) as exc:
+                raise CompatibilityError(f"Survey {survey_name!r} has invalid 'pixel_scale': {exc}") from exc
+        lo, hi = min(scales), max(scales)
+    else:
+        is_scalar = pd.api.types.is_scalar(raw)
+        idx = np.array([0], dtype=np.int64) if is_scalar else np.arange(len(obstable), dtype=np.int64)
+        try:
+            arr = _read_obstable_positive_floats(obstable, "pixel_scale", idx)
+        except CompatibilityError:
+            raise
+        except (ValueError, TypeError) as exc:
+            raise CompatibilityError(f"Survey {survey_name!r} has invalid 'pixel_scale': {exc}") from exc
+        if is_scalar:
+            return float(arr[0])
+        lo, hi = float(arr.min()), float(arr.max())
 
-    lo, hi = float(arr.min()), float(arr.max())
     if not math.isclose(lo, hi, rel_tol=_UNIFORM_SCALE_RTOL, abs_tol=0.0):
         raise CompatibilityError(
             f"Survey {survey_name!r} requires uniform 'pixel_scale', got [{lo}, {hi}] arcsec/pixel."
@@ -468,16 +477,19 @@ def read_uniform_pixel_scale(obstable: ObsTable, *, survey_name: str) -> float:
 
 def _survey_grid_summary(obstable: ObsTable, *, survey_name: str) -> tuple[float, float]:
     """Return memoized ``(uniform_pixel_scale, max_psf_sigma_arcsec)`` for ``obstable``."""
+    n_obs = len(obstable)
     cached = _SURVEY_GRID_CACHE.get(obstable)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] == n_obs:
+        return cached[1], cached[2]
     pixel_scale = read_uniform_pixel_scale(obstable, survey_name=survey_name)
     try:
-        sigmas = compute_psf_sigma(obstable, np.arange(len(obstable), dtype=np.int64))
-    except ValueError as exc:
+        sigmas = compute_psf_sigma(obstable, np.arange(n_obs, dtype=np.int64))
+    except CompatibilityError:
+        raise
+    except (ValueError, TypeError) as exc:
         raise CompatibilityError(f"Survey {survey_name!r} ObsTable has invalid PSF metadata: {exc}") from exc
     summary = (pixel_scale, float(np.max(sigmas)))
-    _SURVEY_GRID_CACHE[obstable] = summary
+    _SURVEY_GRID_CACHE[obstable] = (n_obs, summary[0], summary[1])
     return summary
 
 
@@ -491,7 +503,7 @@ def build_scene_grid(
 
     Uses ``SCENE_OVERSAMPLING = 2``, ``MAX_ALARD_LUPTON_HALF_WIDTH_PX = 17``,
     ``PSF_SUPPORT_SIGMA_MULTIPLIER = 6.0``, and
-    ``n_native = 2 * scipy.fft.next_fast_len((2 * half_native + 2) // 2, real=True)`` so
+    ``n_native = 2 * scipy.fft.next_fast_len(half_native + 1, real=True)`` so
     the grid is even, 5-smooth, and centers ``(0, 0)`` at ``(ny // 2, nx // 2)``.
 
     Parameters
@@ -500,6 +512,8 @@ def build_scene_grid(
         Non-empty table of active components belonging to the scene.
     survey_info : SurveyInfo
         Survey metadata supplying uniform ``pixel_scale`` [arcsec / pixel] and PSF widths.
+        ``survey_info.obstable`` is assumed immutable after first use (matching ``KeyedSampler``);
+        the memoized summary is keyed weakly on ``obstable`` and invalidated only if its length changes.
     stamp_size : int or None, optional
         Output stamp width [native pixels], or ``None`` for zero stamp margin.
 
@@ -532,7 +546,7 @@ def build_scene_grid(
     stamp_half_px = (resolved_stamp_size // 2) if resolved_stamp_size is not None else 0
     pad_native_px = MAX_ALARD_LUPTON_HALF_WIDTH_PX + psf_support_px
     half_native = math.ceil(math.sqrt(2.0) * (r_comp_px + stamp_half_px + pad_native_px))
-    n_native = 2 * int(fft.next_fast_len((2 * half_native + 2) // 2, real=True))
+    n_native = 2 * int(fft.next_fast_len(half_native + 1, real=True))
     nx = ny = SCENE_OVERSAMPLING * n_native
     return SceneGrid(
         ra0, dec0, pixel_scale, SCENE_OVERSAMPLING, nx, ny, -(nx // 2), -(ny // 2), pad_native_px
