@@ -18,8 +18,12 @@ from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import ArrayLike, NDArray
 
 from .._validation import coerce_float64_array
+from ..batch import BatchWorkspace
 from ..exceptions import CompatibilityError
-from ..sampler import check_psf_sigma_compatibility
+from ..sampler import (
+    KeyedSampler,
+    check_psf_sigma_compatibility,
+)
 from ..stages import _validate_obstable_float_col
 from ..workspace import VisitContext, Workspace, empty_detections_frame
 
@@ -692,3 +696,129 @@ _EMPTY_TABULAR_DET_FRAME: pd.DataFrame = _build_empty_tabular_detections_frame()
 def _empty_tabular_detections_frame() -> pd.DataFrame:
     """Return an empty ``detections`` DataFrame including tabular ``_draw_cell_*`` key columns."""
     return _EMPTY_TABULAR_DET_FRAME.copy(deep=True)
+
+
+def _require_tabular_batch(
+    batch: BatchWorkspace,
+    *,
+    stage_name: str,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Validate survey ``noise_model`` and chunk visit metadata for a batched tabular stage."""
+    ctx = batch.context
+    if ctx.survey_info.noise_model is None:
+        raise CompatibilityError(f"{stage_name} requires a deterministic survey_info.noise_model.")
+    ps, rot, psf = ctx.visit_metadata(ctx._obs_idx_col)
+    if psf is None:
+        raise CompatibilityError(f"{stage_name} requires a finite positive psf_sigma [arcsec].")
+    return ps, rot, psf
+
+
+def _project_positive_components_batch(
+    comp_ra: NDArray[np.float64],
+    comp_dec: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    obs_idx: NDArray[np.int64],
+    sampler: KeyedSampler,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Project positive-flux component coordinates to tangent plane, leaving zero-flux rows at origin."""
+    n = comp_flux.shape[0]
+    comp_x = np.zeros(n, dtype=np.float64)
+    comp_y = np.zeros(n, dtype=np.float64)
+    pos = comp_flux > 0.0
+    if bool(np.any(pos)):
+        comp_x[pos], comp_y[pos] = sampler.sky_to_tangent(comp_ra[pos], comp_dec[pos], obs_idx[pos])
+    return comp_x, comp_y
+
+
+def _eval_k1_flux_batch(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Evaluate elementwise ``K = 1`` noise-free Gaussian PSF flux ``F_0(x, y)``."""
+    inv_4s2 = 1.0 / (4.0 * sigma * sigma)
+    dx = x - comp_x
+    dy = y - comp_y
+    pos = comp_flux > 0.0
+    vals = np.where(pos, comp_flux * np.exp(-(dx * dx + dy * dy) * inv_4s2), 0.0)
+    return np.asarray(vals, dtype=np.float64)
+
+
+def _eval_k1_flux_derivatives_batch(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]:
+    """Evaluate elementwise ``K = 1`` ``(F_0, gx, gy, hxx, hyy, hxy)`` matching the scalar kernel."""
+    inv_s2 = 1.0 / (2.0 * sigma * sigma)
+    inv_2s2 = 0.5 * inv_s2
+    dx = x - comp_x
+    dy = y - comp_y
+    pos = comp_flux > 0.0
+    w = np.where(pos, comp_flux * np.exp(-(dx * dx + dy * dy) * inv_2s2), 0.0)
+    wdx = w * dx
+    wdy = w * dy
+    gx = np.where(pos, -wdx * inv_s2, 0.0)
+    gy = np.where(pos, -wdy * inv_s2, 0.0)
+    hxx = np.where(pos, (w * (dx * dx * inv_s2 - 1.0)) * inv_s2, 0.0)
+    hyy = np.where(pos, (w * (dy * dy * inv_s2 - 1.0)) * inv_s2, 0.0)
+    hxy = np.where(pos, (wdx * dy) * (inv_s2 * inv_s2), 0.0)
+    return (
+        np.asarray(w, dtype=np.float64),
+        np.asarray(gx, dtype=np.float64),
+        np.asarray(gy, dtype=np.float64),
+        np.asarray(hxx, dtype=np.float64),
+        np.asarray(hyy, dtype=np.float64),
+        np.asarray(hxy, dtype=np.float64),
+    )
+
+
+def _sym2x2_eigh_batch(
+    a: NDArray[np.float64],
+    b: NDArray[np.float64],
+    d: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]:
+    """Compute elementwise eigenvalues ``lam1 <= lam2`` and eigenvectors of ``[[a, b], [b, d]]``."""
+    m = 0.5 * (a + d)
+    p = 0.5 * (a - d)
+    r = np.hypot(p, b)
+    lam1 = m - r
+    lam2 = m + r
+    is_zero = r == 0.0
+    pos_p = p >= 0.0
+
+    vx_pos = p + r
+    norm_pos = np.where(is_zero | ~pos_p, 1.0, np.hypot(vx_pos, b))
+    v2x_p = vx_pos / norm_pos
+    v2y_p = b / norm_pos
+
+    vx_neg = p - r
+    norm_neg = np.where(is_zero | pos_p, 1.0, np.hypot(vx_neg, b))
+    v1x_n = vx_neg / norm_neg
+    v1y_n = b / norm_neg
+
+    v1x = np.where(is_zero, 1.0, np.where(pos_p, -v2y_p, v1x_n))
+    v1y = np.where(is_zero, 0.0, np.where(pos_p, v2x_p, v1y_n))
+    v2x = np.where(is_zero, 0.0, np.where(pos_p, v2x_p, -v1y_n))
+    v2y = np.where(is_zero, 1.0, np.where(pos_p, v2y_p, v1x_n))
+    return lam1, lam2, v1x, v1y, v2x, v2y

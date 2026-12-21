@@ -14,21 +14,40 @@ from scipy.ndimage import distance_transform_edt
 from scipy.ndimage import label as ndimage_label
 from scipy.spatial import cKDTree
 
-from .._validation import coerce_float64_array, has_default_range_index, require_float
-from ..sampler import KeyedSampler, _extract_sky_coords, _resolve_tabular_draw_keys, compute_psf_sigma
+from .._validation import (
+    _sorted_run_spans,
+    coerce_float64_array,
+    has_default_range_index,
+    require_float,
+    series_to_int64,
+)
+from ..batch import BatchWorkspace
+from ..sampler import (
+    KeyedSampler,
+    _extract_sky_coords,
+    _resolve_tabular_draw_keys,
+    _resolve_tabular_draw_keys_batch,
+    compute_psf_sigma,
+)
 from ..stages import DetectionStage
 from ..workspace import VisitContext, Workspace
 from ._common import (
+    _EMPTY_COMPONENTS,
     _canonicalize_components,
     _DisjointSet,
     _empty_tabular_detections_frame,
     _eval_flux_map,
     _eval_flux_map_derivatives_scalar,
+    _eval_k1_flux_batch,
+    _eval_k1_flux_derivatives_batch,
     _extract_visit_positive_components,
+    _project_positive_components_batch,
+    _require_tabular_batch,
     _require_tabular_visit,
     _sigma_f_array,
     _sigma_f_scalar,
     _sym2x2_eigh,
+    _sym2x2_eigh_batch,
     _TabularStageMixin,
 )
 
@@ -43,6 +62,7 @@ _NEWTON_GRAD_TOL_SCALE: float = 1e-4
 _NEWTON_MAX_ITER: int = 30
 _NEWTON_MAX_BACKTRACK: int = 12
 _NEWTON_ARMIJO_C1: float = 1e-4
+_NEWTON_BATCH_BLOCK_SIZE: int = 8_192
 _PEAK_MERGE_TOL_NSIGMA: float = 1e-3
 
 _FOOTPRINT_TILE_SIZE: int = 256
@@ -216,6 +236,226 @@ def _climb_noisy_peak(
     if converged and math.hypot(x - x0, y - y0) <= max_shift_arcsec:
         return x, y, True
     return x0, y0, False
+
+
+def _eval_noisy_surface_batch(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    sigma_hat: NDArray[np.float64],
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: NDArray[np.float64],
+    sampler: KeyedSampler,
+    obs_idx: NDArray[np.int64],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]:
+    """Evaluate elementwise ``G(x) = F_0(x) + sigma_hat * n(x)`` and derivatives for ``K = 1``."""
+    f0, gx0, gy0, hxx0, hyy0, hxy0 = _eval_k1_flux_derivatives_batch(x, y, comp_x, comp_y, comp_flux, sigma)
+    ns = sampler.noise_field_tangent_derivatives(x, y, obs_idx)
+    return (
+        f0 + sigma_hat * ns.value,
+        gx0 + sigma_hat * ns.dx,
+        gy0 + sigma_hat * ns.dy,
+        hxx0 + sigma_hat * ns.dxx,
+        hyy0 + sigma_hat * ns.dyy,
+        hxy0 + sigma_hat * ns.dxy,
+    )
+
+
+def _eval_newton_step_batch(
+    gx: NDArray[np.float64],
+    gy: NDArray[np.float64],
+    hxx: NDArray[np.float64],
+    hxy: NDArray[np.float64],
+    hyy: NDArray[np.float64],
+    c_scale: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.bool_],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]:
+    """Compute batch eigendecomposition and negative-definite Newton step arrays."""
+    lam1, lam2, v1x, v1y, v2x, v2y = _sym2x2_eigh_batch(hxx, hxy, hyy)
+    is_neg_def = lam2 < -1e-12 * c_scale
+    safe_l1 = np.where(is_neg_def, lam1, -1.0)
+    safe_l2 = np.where(is_neg_def, lam2, -1.0)
+    g1 = v1x * gx + v1y * gy
+    g2 = v2x * gx + v2y * gy
+    px_nd = -(g1 / safe_l1) * v1x - (g2 / safe_l2) * v2x
+    py_nd = -(g1 / safe_l1) * v1y - (g2 / safe_l2) * v2y
+    return is_neg_def, lam1, lam2, px_nd, py_nd
+
+
+def _climb_noisy_peak_batch_block(
+    x0: NDArray[np.float64],
+    y0: NDArray[np.float64],
+    *,
+    f0_start: NDArray[np.float64],
+    sigma_hat: NDArray[np.float64],
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: NDArray[np.float64],
+    pixel_scale: NDArray[np.float64],
+    max_centroid_shift: float,
+    sampler: KeyedSampler,
+    obs_idx: NDArray[np.int64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Climb one bounded block of independent ``K = 1`` noisy peaks over shrinking active masks."""
+    max_shift_arcsec = max_centroid_shift * pixel_scale
+    n = x0.shape[0]
+    x = x0.copy()
+    y = y0.copy()
+    f_scale = np.maximum(f0_start, sigma_hat)
+    c_scale = (f0_start + sigma_hat) / (2.0 * sigma * sigma)
+    max_step = _NEWTON_STEP_CAP_NSIGMA * sigma
+    pos_tol = _NEWTON_POS_TOL_NSIGMA * sigma
+    grad_tol = _NEWTON_GRAD_TOL_SCALE * f_scale / sigma
+    excursion_limit = np.maximum(1.5 * max_shift_arcsec, max_shift_arcsec + sigma)
+    converged = np.zeros(n, dtype=np.bool_)
+    active = np.arange(n, dtype=np.int64)
+
+    val, gx, gy, hxx, hyy, hxy = _eval_noisy_surface_batch(
+        x, y, sigma_hat, comp_x, comp_y, comp_flux, sigma, sampler, obs_idx
+    )
+
+    for _ in range(_NEWTON_MAX_ITER):
+        if active.size == 0:
+            break
+        a_cs, a_fs, a_sig = c_scale[active], f_scale[active], sigma[active]
+        is_neg_def, lam1, lam2, px_nd, py_nd = _eval_newton_step_batch(gx, gy, hxx, hxy, hyy, a_cs)
+        g_norm = np.hypot(gx, gy)
+        denom = np.maximum(a_cs, np.maximum(np.abs(lam1), np.abs(lam2)))
+        px = np.where(is_neg_def, px_nd, gx / denom)
+        py = np.where(is_neg_def, py_nd, gy / denom)
+        raw_p_norm = np.hypot(px, py)
+
+        conv_now = is_neg_def & (raw_p_norm <= pos_tol[active]) & (g_norm <= grad_tol[active])
+        if bool(np.any(conv_now)):
+            converged[active[conv_now]] = True
+        stall_now = (~is_neg_def) & (g_norm <= 1e-12 * a_fs / a_sig)
+
+        a_max_step = max_step[active]
+        too_big = raw_p_norm > a_max_step
+        scale = np.where(too_big, a_max_step / np.where(too_big, raw_p_norm, 1.0), 1.0)
+        px = px * scale
+        py = py * scale
+        dir_deriv = gx * px + gy * py
+        cont = ~(conv_now | stall_now | (~np.isfinite(dir_deriv)) | (dir_deriv <= 0.0))
+        if not bool(np.any(cont)):
+            active = np.empty(0, dtype=np.int64)
+            break
+
+        active = active[cont]
+        val, gx, gy, hxx, hyy, hxy = val[cont], gx[cont], gy[cont], hxx[cont], hyy[cont], hxy[cont]
+        px, py, dir_deriv = px[cont], py[cont], dir_deriv[cont]
+        is_neg_def, raw_p_norm, g_norm = is_neg_def[cont], raw_p_norm[cont], g_norm[cont]
+        step_norm = np.hypot(px, py)
+
+        m = active.size
+        accepted = np.zeros(m, dtype=np.bool_)
+        bt_idx = np.arange(m, dtype=np.int64)
+        alpha = 1.0
+        for _ in range(_NEWTON_MAX_BACKTRACK):
+            if bt_idx.size == 0:
+                break
+            g_act = active[bt_idx]
+            cand_x = x[g_act] + alpha * px[bt_idx]
+            cand_y = y[g_act] + alpha * py[bt_idx]
+            c_val, c_gx, c_gy, c_hxx, c_hyy, c_hxy = _eval_noisy_surface_batch(
+                cand_x,
+                cand_y,
+                sigma_hat[g_act],
+                comp_x[g_act],
+                comp_y[g_act],
+                comp_flux[g_act],
+                sigma[g_act],
+                sampler,
+                obs_idx[g_act],
+            )
+            ok_bt = (c_val >= val[bt_idx] + _NEWTON_ARMIJO_C1 * alpha * dir_deriv[bt_idx]) | (
+                (alpha * step_norm[bt_idx] <= 1e-12 * sigma[g_act]) & (c_val >= val[bt_idx])
+            )
+            if bool(np.any(ok_bt)):
+                loc_ok, glob_ok = bt_idx[ok_bt], g_act[ok_bt]
+                x[glob_ok], y[glob_ok] = cand_x[ok_bt], cand_y[ok_bt]
+                val[loc_ok], gx[loc_ok], gy[loc_ok] = c_val[ok_bt], c_gx[ok_bt], c_gy[ok_bt]
+                hxx[loc_ok], hyy[loc_ok], hxy[loc_ok] = c_hxx[ok_bt], c_hyy[ok_bt], c_hxy[ok_bt]
+                accepted[loc_ok] = True
+            bt_idx = bt_idx[~ok_bt]
+            alpha *= 0.5
+
+        fb_conv = (
+            (~accepted) & is_neg_def & (raw_p_norm <= 10.0 * pos_tol[active]) & (g_norm <= grad_tol[active])
+        )
+        if bool(np.any(fb_conv)):
+            converged[active[fb_conv]] = True
+
+        excursion = np.hypot(x[active] - x0[active], y[active] - y0[active])
+        in_bounds = accepted & (excursion <= excursion_limit[active])
+        active = active[in_bounds]
+        val, gx, gy = val[in_bounds], gx[in_bounds], gy[in_bounds]
+        hxx, hyy, hxy = hxx[in_bounds], hyy[in_bounds], hxy[in_bounds]
+
+    if active.size > 0:
+        is_neg_def, _, _, px_f, py_f = _eval_newton_step_batch(gx, gy, hxx, hxy, hyy, c_scale[active])
+        fin_conv = (
+            is_neg_def & (np.hypot(px_f, py_f) <= pos_tol[active]) & (np.hypot(gx, gy) <= grad_tol[active])
+        )
+        if bool(np.any(fin_conv)):
+            converged[active[fin_conv]] = True
+
+    keep_climbed = converged & (np.hypot(x - x0, y - y0) <= max_shift_arcsec)
+    return np.where(keep_climbed, x, x0), np.where(keep_climbed, y, y0)
+
+
+def _climb_noisy_peak_batch(
+    x0: NDArray[np.float64],
+    y0: NDArray[np.float64],
+    *,
+    f0_start: NDArray[np.float64],
+    sigma_hat: NDArray[np.float64],
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: NDArray[np.float64],
+    pixel_scale: NDArray[np.float64],
+    max_centroid_shift: float,
+    sampler: KeyedSampler,
+    obs_idx: NDArray[np.int64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Climb ``K = 1`` noisy peaks in bounded memory blocks matching ``_climb_noisy_peak`` bit-for-bit."""
+    if max_centroid_shift <= 0.0:
+        return x0.copy(), y0.copy()
+    n = x0.shape[0]
+    cx_out = np.empty(n, dtype=np.float64)
+    cy_out = np.empty(n, dtype=np.float64)
+    for start in range(0, n, _NEWTON_BATCH_BLOCK_SIZE):
+        stop = min(start + _NEWTON_BATCH_BLOCK_SIZE, n)
+        cx_out[start:stop], cy_out[start:stop] = _climb_noisy_peak_batch_block(
+            x0[start:stop],
+            y0[start:stop],
+            f0_start=f0_start[start:stop],
+            sigma_hat=sigma_hat[start:stop],
+            comp_x=comp_x[start:stop],
+            comp_y=comp_y[start:stop],
+            comp_flux=comp_flux[start:stop],
+            sigma=sigma[start:stop],
+            pixel_scale=pixel_scale[start:stop],
+            max_centroid_shift=max_centroid_shift,
+            sampler=sampler,
+            obs_idx=obs_idx[start:stop],
+        )
+    return cx_out, cy_out
 
 
 def _select_group_winners(
@@ -954,44 +1194,59 @@ def _build_detections_frame(
     snr_k: NDArray[np.float64],
     draw_keys: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
     *,
-    scene_id: int,
-    obs_idx: int,
+    scene_id: int | NDArray[np.int64],
+    obs_idx: int | NDArray[np.int64],
     sampler: KeyedSampler,
+    sort_canonical: bool = False,
 ) -> pd.DataFrame:
-    """Sort surviving detections canonically, project to sky, and build the detections DataFrame."""
+    """Project surviving detections to sky and build the canonical detections DataFrame."""
     ci_k, cj_k, sl_k = draw_keys
     n_det = cx_k.size
-    if n_det > 1:
+    if sort_canonical and n_det > 1:
         order = np.lexsort((sl_k, cj_k, ci_k, cy_k, cx_k, -snr_k))
         cx_k, cy_k, snr_k = cx_k[order], cy_k[order], snr_k[order]
         ci_k, cj_k, sl_k = ci_k[order], cj_k[order], sl_k[order]
 
     det_ra, det_dec = sampler.tangent_to_sky(cx_k, cy_k, obs_idx)
+    sids_col = (
+        scene_id.astype(np.int64, copy=False)
+        if isinstance(scene_id, np.ndarray)
+        else np.full(n_det, scene_id, dtype=np.int64)
+    )
+    obs_col = (
+        obs_idx.astype(np.int64, copy=False)
+        if isinstance(obs_idx, np.ndarray)
+        else np.full(n_det, obs_idx, dtype=np.int64)
+    )
     nan_col = np.full(n_det, np.nan, dtype=np.float64)
+    all_na_oid = pd.arrays.IntegerArray(
+        np.zeros(n_det, dtype=np.int64), np.ones(n_det, dtype=np.bool_), copy=False
+    )
     return pd.DataFrame(
         {
-            "scene_id": np.full(n_det, scene_id, dtype=np.int64),
-            "obs_idx": np.full(n_det, obs_idx, dtype=np.int64),
+            "scene_id": sids_col,
+            "obs_idx": obs_col,
             "ra": det_ra.astype(np.float64, copy=False),
             "dec": det_dec.astype(np.float64, copy=False),
-            "ra_err": nan_col.copy(),
-            "dec_err": nan_col.copy(),
-            "flux": nan_col.copy(),
-            "fluxerr": nan_col.copy(),
+            "ra_err": nan_col,
+            "dec_err": nan_col,
+            "flux": nan_col,
+            "fluxerr": nan_col,
             "snr": snr_k.astype(np.float64, copy=False),
-            "ap_flux": nan_col.copy(),
-            "ap_fluxerr": nan_col.copy(),
-            "ixx": nan_col.copy(),
-            "iyy": nan_col.copy(),
-            "ixy": nan_col.copy(),
-            "ixx_psf": nan_col.copy(),
-            "iyy_psf": nan_col.copy(),
-            "ixy_psf": nan_col.copy(),
-            "local_object_id": pd.array([pd.NA] * n_det, dtype=pd.Int64Dtype()),
+            "ap_flux": nan_col,
+            "ap_fluxerr": nan_col,
+            "ixx": nan_col,
+            "iyy": nan_col,
+            "ixy": nan_col,
+            "ixx_psf": nan_col,
+            "iyy_psf": nan_col,
+            "ixy_psf": nan_col,
+            "local_object_id": all_na_oid,
             "_draw_cell_i": ci_k.astype(np.int64, copy=False),
             "_draw_cell_j": cj_k.astype(np.int64, copy=False),
             "_draw_slot": sl_k.astype(np.int64, copy=False),
-        }
+        },
+        copy=True,
     )
 
 
@@ -1136,6 +1391,66 @@ class GaussianDetection(_TabularStageMixin, DetectionStage):
         fp_idx = _select_group_winners(fp_groups, snr_k, cx_k, cy_k, ci_k, cj_k, sl_k)
         return cx_k[fp_idx], cy_k[fp_idx], snr_k[fp_idx], (ci_k[fp_idx], cj_k[fp_idx], sl_k[fp_idx])
 
+    def _detect_single_visit(
+        self,
+        x0: NDArray[np.float64],
+        y0: NDArray[np.float64],
+        snr_perf: NDArray[np.float64],
+        draw_keys: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
+        comps: tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]],
+        *,
+        sigma: float,
+        sigma_f: Callable[[ArrayLike], NDArray[np.float64]],
+        visit: VisitContext,
+        scene_id: int,
+        sampler: KeyedSampler,
+    ) -> pd.DataFrame | None:
+        """Climb, threshold, optionally merge footprints, and format detections for one visit."""
+        cx_w, cy_w, ci_w, cj_w, sl_w = _climb_and_merge_candidates(
+            x0,
+            y0,
+            snr_perf,
+            draw_keys,
+            comps,
+            sigma=sigma,
+            sigma_f=sigma_f,
+            visit=visit,
+            max_centroid_shift=self.max_centroid_shift,
+            sampler=sampler,
+        )
+        f0_peak = _eval_flux_map(cx_w, cy_w, comps[0], comps[1], comps[2], sigma)
+        ferr_peak = _sigma_f_array(sigma_f, f0_peak)
+        noisy_snr = f0_peak / ferr_peak + sampler.noise_field_tangent(cx_w, cy_w, visit.obs_idx)
+
+        keep = noisy_snr >= self.threshold
+        if not bool(np.any(keep)):
+            return None
+
+        cx_k, cy_k, snr_k = cx_w[keep], cy_w[keep], noisy_snr[keep]
+        keys_k = (ci_w[keep], cj_w[keep], sl_w[keep])
+        if not self.deblend and cx_k.size >= 2:
+            cx_k, cy_k, snr_k, keys_k = self._merge_detected_footprints(
+                cx_k,
+                cy_k,
+                snr_k,
+                keys_k,
+                comps,
+                sigma=sigma,
+                sigma_f=sigma_f,
+                visit=visit,
+                sampler=sampler,
+            )
+        return _build_detections_frame(
+            cx_k,
+            cy_k,
+            snr_k,
+            keys_k,
+            scene_id=scene_id,
+            obs_idx=visit.obs_idx,
+            sampler=sampler,
+            sort_canonical=True,
+        )
+
     def run(self, work: Workspace) -> None:
         """Climb noisy peaks from ``work["candidates"]`` and write ``work["detections"]``.
 
@@ -1175,9 +1490,8 @@ class GaussianDetection(_TabularStageMixin, DetectionStage):
             context="Candidates",
             allow_derive=False,
         )
-
         x0, y0 = work.sampler.sky_to_tangent(ra0, dec0, visit.obs_idx)
-        cx_w, cy_w, ci_w, cj_w, sl_w = _climb_and_merge_candidates(
+        det_df = self._detect_single_visit(
             x0,
             y0,
             snr_perf,
@@ -1186,43 +1500,253 @@ class GaussianDetection(_TabularStageMixin, DetectionStage):
             sigma=sigma,
             sigma_f=sigma_f,
             visit=visit,
-            max_centroid_shift=self.max_centroid_shift,
+            scene_id=work.scene.scene_id,
             sampler=work.sampler,
         )
+        work["detections"] = _empty_tabular_detections_frame() if det_df is None else det_df
 
-        # Threshold on noisy significance S(c) + n(c) >= threshold.
-        f0_peak = _eval_flux_map(cx_w, cy_w, comps[0], comps[1], comps[2], sigma)
-        ferr_peak = _sigma_f_array(sigma_f, f0_peak)
-        noisy_snr = f0_peak / ferr_peak + work.sampler.noise_field_tangent(cx_w, cy_w, visit.obs_idx)
+    def _run_batch_unique_subset(
+        self,
+        batch: BatchWorkspace,
+        sids: NDArray[np.int64],
+        obs_idx: NDArray[np.int64],
+        obs_pos: NDArray[np.int64],
+        ra0: NDArray[np.float64],
+        dec0: NDArray[np.float64],
+        keys: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
+        ps: NDArray[np.float64],
+        sigma: NDArray[np.float64],
+    ) -> pd.DataFrame | None:
+        """Vectorized ``K = 1`` climb and threshold path for unique ``(scene_id, obs_idx)`` candidates."""
+        ctx = batch.context
+        comp_ra, comp_dec, comp_flux = batch.component_for_rows(sids, obs_idx)
+        kappa = ctx._kappa_for_obs_pos(obs_pos)
+        x0, y0 = batch.sampler.sky_to_tangent(ra0, dec0, obs_idx)
+        comp_x, comp_y = _project_positive_components_batch(
+            comp_ra, comp_dec, comp_flux, obs_idx, batch.sampler
+        )
+
+        f0_start = _eval_k1_flux_batch(x0, y0, comp_x, comp_y, comp_flux, sigma)
+        sigma_hat = ctx._sigma_f_for_kappa(f0_start, obs_idx, kappa)
+        cx_w, cy_w = _climb_noisy_peak_batch(
+            x0,
+            y0,
+            f0_start=f0_start,
+            sigma_hat=sigma_hat,
+            comp_x=comp_x,
+            comp_y=comp_y,
+            comp_flux=comp_flux,
+            sigma=sigma,
+            pixel_scale=ps,
+            max_centroid_shift=self.max_centroid_shift,
+            sampler=batch.sampler,
+            obs_idx=obs_idx,
+        )
+
+        f0_peak = _eval_k1_flux_batch(cx_w, cy_w, comp_x, comp_y, comp_flux, sigma)
+        ferr_peak = ctx._sigma_f_for_kappa(f0_peak, obs_idx, kappa)
+        noisy_snr = f0_peak / ferr_peak + batch.sampler.noise_field_tangent(cx_w, cy_w, obs_idx)
 
         keep = noisy_snr >= self.threshold
         if not bool(np.any(keep)):
-            work["detections"] = _empty_tabular_detections_frame()
+            return None
+        ci, cj, sl = keys
+        return _build_detections_frame(
+            cx_w[keep],
+            cy_w[keep],
+            noisy_snr[keep],
+            (ci[keep], cj[keep], sl[keep]),
+            scene_id=sids[keep],
+            obs_idx=obs_idx[keep],
+            sampler=batch.sampler,
+        )
+
+    def _run_batch_duplicate_group(
+        self,
+        batch: BatchWorkspace,
+        sid: int,
+        oi: int,
+        obs_pos_1: NDArray[np.int64],
+        ra_g: NDArray[np.float64],
+        dec_g: NDArray[np.float64],
+        snr_g: NDArray[np.float64],
+        keys_g: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
+        *,
+        ps_v: float,
+        rot_v: float,
+        sig_v: float,
+    ) -> pd.DataFrame | None:
+        """Delegate a multi-candidate ``(scene_id, obs_idx)`` group to canonical per-visit helpers."""
+        ctx = batch.context
+        sid_1 = np.array([sid], dtype=np.int64)
+        oi_1 = np.array([oi], dtype=np.int64)
+        comp_ra, comp_dec, comp_flux = batch.component_for_rows(sid_1, oi_1)
+        flt_val = str(ctx._obs_filter_col[obs_pos_1[0]])
+        mjd_val = float(ctx._obs_mjd_col[obs_pos_1[0]])
+        kappa_raw = ctx._kappa_for_obs_pos(obs_pos_1)
+        kappa_val = float(kappa_raw) if isinstance(kappa_raw, float) else float(kappa_raw[0])
+        if comp_flux[0] > 0.0:
+            cx_c, cy_c = batch.sampler.sky_to_tangent(comp_ra, comp_dec, oi)
+            comps = _canonicalize_components(cx_c, cy_c, comp_flux)
+        else:
+            comps = _EMPTY_COMPONENTS
+
+        def _sigma_f_visit(flux_in: ArrayLike) -> NDArray[np.float64]:
+            arr = np.asarray(flux_in, dtype=np.float64)
+            flat = arr.ravel()
+            if flat.size == 0:
+                return np.empty(arr.shape, dtype=np.float64)
+            obs_vec = np.full(flat.size, oi, dtype=np.int64)
+            return ctx._sigma_f_for_kappa(flat, obs_vec, kappa_val).reshape(arr.shape)
+
+        visit_ctx = VisitContext(
+            obs_idx=oi,
+            mjd=mjd_val,
+            filter=flt_val,
+            pixel_scale=ps_v,
+            rotation=rot_v,
+            psf_sigma=sig_v,
+            sigma_f=_sigma_f_visit,
+        )
+        x0, y0 = batch.sampler.sky_to_tangent(ra_g, dec_g, oi)
+        return self._detect_single_visit(
+            x0,
+            y0,
+            snr_g,
+            keys_g,
+            comps,
+            sigma=sig_v,
+            sigma_f=_sigma_f_visit,
+            visit=visit_ctx,
+            scene_id=sid,
+            sampler=batch.sampler,
+        )
+
+    def _run_batch_with_duplicates(
+        self,
+        batch: BatchWorkspace,
+        cand_sids: NDArray[np.int64],
+        cand_obs: NDArray[np.int64],
+        cand_slots: NDArray[np.int64],
+        obs_pos: NDArray[np.int64],
+        ra0: NDArray[np.float64],
+        dec0: NDArray[np.float64],
+        snr_perf: NDArray[np.float64],
+        draw_keys: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
+        ps: NDArray[np.float64],
+        rot: NDArray[np.float64],
+        sigma: NDArray[np.float64],
+    ) -> pd.DataFrame:
+        """Process mixed unique and multi-candidate ``(scene_id, obs_idx)`` groups in one batch."""
+        ctx = batch.context
+        cell_i, cell_j, slot = draw_keys
+        keys = cand_slots * ctx._obs_stride + cand_obs
+        _, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+        is_dup = counts[inv] > 1
+        parts: list[pd.DataFrame] = []
+        if bool(np.any(~is_dup)):
+            u = ~is_dup
+            u_df = self._run_batch_unique_subset(
+                batch,
+                cand_sids[u],
+                cand_obs[u],
+                obs_pos[u],
+                ra0[u],
+                dec0[u],
+                (cell_i[u], cell_j[u], slot[u]),
+                ps[u],
+                sigma[u],
+            )
+            if u_df is not None:
+                parts.append(u_df)
+
+        dup_idx = np.flatnonzero(is_dup)
+        dup_keys = keys[dup_idx]
+        order = np.argsort(dup_keys, kind="mergesort")
+        starts, stops = _sorted_run_spans(dup_keys[order])
+        for st, en in zip(starts.tolist(), stops.tolist(), strict=True):
+            g = dup_idx[order[st:en]]
+            g0 = int(g[0])
+            g_df = self._run_batch_duplicate_group(
+                batch,
+                int(cand_sids[g0]),
+                int(cand_obs[g0]),
+                obs_pos[g0 : g0 + 1],
+                ra0[g],
+                dec0[g],
+                snr_perf[g],
+                (cell_i[g], cell_j[g], slot[g]),
+                ps_v=float(ps[g0]),
+                rot_v=float(rot[g0]),
+                sig_v=float(sigma[g0]),
+            )
+            if g_df is not None:
+                parts.append(g_df)
+
+        if not parts:
+            return _empty_tabular_detections_frame()
+        if len(parts) == 1:
+            return parts[0]
+        merged = pd.concat(parts, ignore_index=True)
+        obs_pos = ctx._obs_positions_for_rows(merged["scene_id"], merged["obs_idx"])
+        if obs_pos.size > 1 and not bool(np.all(obs_pos[1:] >= obs_pos[:-1])):
+            merged = merged.iloc[np.argsort(obs_pos, kind="mergesort")].reset_index(drop=True)
+        return merged
+
+    def run_batch(self, batch: BatchWorkspace) -> None:
+        """Climb noisy peaks from ``batch["candidates"]`` and write ``batch["detections"]``.
+
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded multi-scene, multi-visit batch workspace for one-component scenes.
+
+        Raises
+        ------
+        CompatibilityError
+            If the survey lacks a valid ``noise_model``, ``pixel_scale``, ``rotation``,
+            or ``psf_sigma`` [arcsec].
+        ValueError
+            If ``batch["candidates"]`` has invalid coordinates, non-finite ``snr_perfect``,
+            or invalid/duplicate draw-key columns within a ``(scene_id, obs_idx)`` visit.
+        """
+        ps_all, rot_all, sigma_all = _require_tabular_batch(batch, stage_name="GaussianDetection")
+        candidates = batch["candidates"]
+        if candidates is None or len(candidates) == 0:
+            batch["detections"] = _empty_tabular_detections_frame()
             return
 
-        cx_k, cy_k, snr_k = cx_w[keep], cy_w[keep], noisy_snr[keep]
-        keys_k = (ci_w[keep], cj_w[keep], sl_w[keep])
+        cand_df = (
+            candidates if has_default_range_index(candidates.index) else candidates.reset_index(drop=True)
+        )
+        ctx = batch.context
+        cand_sids = series_to_int64(cand_df["scene_id"], name="Candidates column 'scene_id'")
+        cand_obs = series_to_int64(cand_df["obs_idx"], name="Candidates column 'obs_idx'")
+        cand_slots = ctx._scene_slots(cand_sids)
+        ra0, dec0 = _extract_sky_coords(cand_df, context="Candidates")
+        snr_perf = coerce_float64_array(cand_df["snr_perfect"], name="Candidates column 'snr_perfect'")
+        if not bool(np.all(np.isfinite(snr_perf))):
+            raise ValueError("Candidates 'snr_perfect' values must be finite.")
 
-        # Footprint merging when deblend=False and >= 2 thresholded peaks exist.
-        if not self.deblend and cx_k.size >= 2:
-            cx_k, cy_k, snr_k, keys_k = self._merge_detected_footprints(
-                cx_k,
-                cy_k,
-                snr_k,
-                keys_k,
-                comps,
-                sigma=sigma,
-                sigma_f=sigma_f,
-                visit=visit,
-                sampler=work.sampler,
+        obs_pos = ctx._require_present_obs_positions_for_slots(cand_slots, cand_obs)
+        ps, rot, sigma = ps_all[obs_pos], rot_all[obs_pos], sigma_all[obs_pos]
+        cell_i, cell_j, slot, _, has_dups = _resolve_tabular_draw_keys_batch(
+            cand_df,
+            scene_slots=cand_slots,
+            obs_idx=cand_obs,
+            obs_stride=ctx._obs_stride,
+            psf_sigma=None,
+            sampler=batch.sampler,
+            context="Candidates",
+            allow_derive=False,
+        )
+        keys = (cell_i, cell_j, slot)
+        if not has_dups:
+            det_out = self._run_batch_unique_subset(
+                batch, cand_sids, cand_obs, obs_pos, ra0, dec0, keys, ps, sigma
             )
-
-        work["detections"] = _build_detections_frame(
-            cx_k,
-            cy_k,
-            snr_k,
-            keys_k,
-            scene_id=work.scene.scene_id,
-            obs_idx=visit.obs_idx,
-            sampler=work.sampler,
+            batch["detections"] = _empty_tabular_detections_frame() if det_out is None else det_out
+            return
+        batch["detections"] = self._run_batch_with_duplicates(
+            batch, cand_sids, cand_obs, cand_slots, obs_pos, ra0, dec0, snr_perf, keys, ps, rot, sigma
         )

@@ -12,20 +12,31 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.spatial import cKDTree
 from scipy.stats import ncx2
 
-from .._validation import require_float
-from ..sampler import _TABULAR_DRAW_KEY_COLUMNS, KeyedSampler, _extract_sky_coords, _resolve_tabular_draw_keys
+from .._validation import require_float, series_to_int64
+from ..batch import BatchContext, BatchWorkspace
+from ..sampler import (
+    _TABULAR_DRAW_KEY_COLUMNS,
+    KeyedSampler,
+    _extract_sky_coords,
+    _resolve_tabular_draw_keys,
+    _resolve_tabular_draw_keys_batch,
+)
 from ..stages import MeasurementStage
-from ..workspace import Workspace
+from ..workspace import Workspace, _replace_frame_columns
 from ._common import (
     APERTURE_NOISE_DRAW_NAME,
     MOMENT_NOISE_DRAW_NAME,
     _empty_tabular_detections_frame,
     _eval_flux_map_derivatives,
+    _eval_k1_flux_derivatives_batch,
     _extract_visit_positive_components,
+    _project_positive_components_batch,
+    _require_tabular_batch,
     _require_tabular_visit,
     _sigma_f_array,
     _sigma_f_scalar,
     _sym2x2_eigh,
+    _sym2x2_eigh_batch,
     _TabularStageMixin,
 )
 
@@ -69,32 +80,58 @@ def _merge_detection_columns(
     n_rows: int,
 ) -> pd.DataFrame:
     """Merge measured columns onto ``detections`` in one shot with canonical ``RangeIndex``."""
-    range_idx = pd.RangeIndex(n_rows)
-    merged: dict[str, Any] = {}
-    for col in detections.columns:
-        if col in new_cols:
-            merged[col] = new_cols[col]
-        else:
-            ser = detections[col]
-            if isinstance(ser.dtype, np.dtype):
-                arr = ser.to_numpy(copy=False)
-                merged[col] = (
-                    pd.Series(arr, dtype=object, index=range_idx, copy=False) if ser.dtype == object else arr
-                )
-            else:
-                merged[col] = ser.array
-    for col, val in new_cols.items():
-        if col not in merged:
-            merged[col] = val
-    return pd.DataFrame(merged, index=range_idx, copy=True)
+    return _replace_frame_columns(detections, new_cols, target_index=pd.RangeIndex(n_rows))
+
+
+def _build_measured_detections_frame(
+    detections: pd.DataFrame,
+    draw_keys: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
+    *,
+    ra_err: NDArray[np.float64],
+    dec_err: NDArray[np.float64],
+    flux: NDArray[np.float64],
+    fluxerr: NDArray[np.float64],
+    snr: NDArray[np.float64],
+    ap_flux: NDArray[np.float64],
+    ap_fluxerr: NDArray[np.float64],
+    ixx: NDArray[np.float64],
+    iyy: NDArray[np.float64],
+    ixy: NDArray[np.float64],
+    psf_var: NDArray[np.float64],
+    n_det: int,
+) -> pd.DataFrame:
+    """Merge all measured photometry, astrometry, moment, and draw-key columns onto ``detections``."""
+    cell_i, cell_j, slot = draw_keys
+    return _merge_detection_columns(
+        detections,
+        {
+            "_draw_cell_i": cell_i,
+            "_draw_cell_j": cell_j,
+            "_draw_slot": slot,
+            "ra_err": ra_err,
+            "dec_err": dec_err,
+            "flux": flux,
+            "fluxerr": fluxerr,
+            "snr": snr,
+            "ap_flux": ap_flux,
+            "ap_fluxerr": ap_fluxerr,
+            "ixx": ixx,
+            "iyy": iyy,
+            "ixy": ixy,
+            "ixx_psf": psf_var,
+            "iyy_psf": psf_var,
+            "ixy_psf": np.zeros(n_det, dtype=np.float64),
+        },
+        n_det,
+    )
 
 
 def _enclosed_fraction(
     d_vals: NDArray[np.float64],
     *,
-    r_norm: float,
-    r2: float,
-    a_corr: float,
+    r_norm: float | NDArray[np.float64],
+    r2: float | NDArray[np.float64],
+    a_corr: float | NDArray[np.float64],
 ) -> NDArray[np.float64]:
     """Compute circular-aperture enclosed PSF fraction for normalized offsets ``d / sigma``."""
     enclosed = np.empty(d_vals.shape, dtype=np.float64)
@@ -102,13 +139,36 @@ def _enclosed_fraction(
     is_outer = (~is_zero) & ((d_vals - r_norm) > _APERTURE_TAIL_NSIGMA)
     is_inner = (~is_zero) & (~is_outer) & ((r_norm - d_vals) > _APERTURE_TAIL_NSIGMA)
     is_mid = ~(is_zero | is_outer | is_inner)
-    enclosed[is_zero] = a_corr
+    enclosed[is_zero] = a_corr[is_zero] if isinstance(a_corr, np.ndarray) else a_corr
     enclosed[is_outer] = 0.0
     enclosed[is_inner] = 1.0
     if bool(np.any(is_mid)):
         d_mid = d_vals[is_mid]
-        enclosed[is_mid] = np.clip(ncx2.cdf(r2, 2.0, d_mid * d_mid), 0.0, 1.0)
+        r2_mid = r2[is_mid] if isinstance(r2, np.ndarray) else r2
+        enclosed[is_mid] = np.clip(ncx2.cdf(r2_mid, 2.0, d_mid * d_mid), 0.0, 1.0)
     return enclosed
+
+
+def _finalize_aperture_flux(
+    f_ap0: NDArray[np.float64],
+    *,
+    sigma: float | NDArray[np.float64],
+    aperture_radius_arcsec: float | NDArray[np.float64],
+    sigma_0: float | NDArray[np.float64],
+    sigma_f_ap: NDArray[np.float64],
+    a_corr: float | NDArray[np.float64],
+    fluxerr: NDArray[np.float64],
+    n_val: NDArray[np.float64],
+    xi: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Combine noise-free aperture flux with correlated background and independent Poisson noise."""
+    bg_scale = aperture_radius_arcsec / (2.0 * sigma)
+    var_ap = (bg_scale * bg_scale) * (sigma_0 * sigma_0) + (sigma_f_ap * sigma_f_ap - sigma_0 * sigma_0)
+    ap_fluxerr = np.sqrt(np.maximum(0.0, var_ap))
+    shared_std = np.minimum(a_corr * fluxerr, ap_fluxerr)
+    indep_std = np.sqrt(np.maximum(0.0, ap_fluxerr * ap_fluxerr - shared_std * shared_std))
+    ap_flux = f_ap0 + shared_std * n_val + indep_std * xi
+    return ap_flux, ap_fluxerr
 
 
 def _compute_position_errors(
@@ -191,16 +251,17 @@ def _compute_aperture_flux(
                 enclosed = _enclosed_fraction(d_vals, r_norm=r_norm, r2=r2, a_corr=a_corr)
                 f_ap0[m] = math.fsum((comp_flux[idx] * enclosed).tolist())
 
-    sigma_0 = _sigma_f_scalar(sigma_f, 0.0)
-    sigma_f_ap = _sigma_f_array(sigma_f, f_ap0)
-    bg_scale = aperture_radius_arcsec / (2.0 * sigma)
-    var_ap = (bg_scale * bg_scale) * (sigma_0 * sigma_0) + (sigma_f_ap * sigma_f_ap - sigma_0 * sigma_0)
-    ap_fluxerr = np.sqrt(np.maximum(0.0, var_ap))
-
-    shared_std = np.minimum(a_corr * fluxerr, ap_fluxerr)
-    indep_std = np.sqrt(np.maximum(0.0, ap_fluxerr * ap_fluxerr - shared_std * shared_std))
-    ap_flux = f_ap0 + shared_std * n_val + indep_std * xi
-    return ap_flux, ap_fluxerr
+    return _finalize_aperture_flux(
+        f_ap0,
+        sigma=sigma,
+        aperture_radius_arcsec=aperture_radius_arcsec,
+        sigma_0=_sigma_f_scalar(sigma_f, 0.0),
+        sigma_f_ap=_sigma_f_array(sigma_f, f_ap0),
+        a_corr=a_corr,
+        fluxerr=fluxerr,
+        n_val=n_val,
+        xi=xi,
+    )
 
 
 def _eval_moment_weights(
@@ -332,52 +393,46 @@ def _compute_adaptive_moments(
     return mxx, myy, mxy, f_m
 
 
-def _compute_noisy_moments(
-    cx: NDArray[np.float64],
-    cy: NDArray[np.float64],
-    comps: tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]],
-    draw_keys: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
+def _apply_wishart_moment_noise(
+    mxx_arr: NDArray[np.float64],
+    myy_arr: NDArray[np.float64],
+    mxy_arr: NDArray[np.float64],
+    fm_arr: NDArray[np.float64],
+    valid: NDArray[np.bool_],
     *,
-    sigma: float,
-    sigma_f: Callable[[ArrayLike], NDArray[np.float64]],
+    sigma: float | NDArray[np.float64],
+    sigma_fm_fn: Callable[[NDArray[np.intp], NDArray[np.float64]], NDArray[np.float64]],
+    draw_keys: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
+    obs_idx: int | NDArray[np.int64],
     sampler: KeyedSampler,
-    obs_idx: int,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    """Compute adaptive second moments ``(ixx, iyy, ixy)`` [arcsec^2] with Wishart-limit noise."""
-    comp_x, comp_y, comp_flux = comps
-    cell_i, cell_j, slot = draw_keys
-    n_det = cx.size
+    """Apply correlated Wishart-limit noise to valid adaptive moments and drop non-PD draws."""
+    n_det = valid.shape[0]
     nan_arr = np.full(n_det, np.nan, dtype=np.float64)
     ixx, iyy, ixy = nan_arr, nan_arr.copy(), nan_arr.copy()
-    if comp_flux.size == 0:
-        return ixx, iyy, ixy
-
-    mxx_arr, myy_arr, mxy_arr, fm_arr = (np.empty(n_det, dtype=np.float64) for _ in range(4))
-    valid = np.zeros(n_det, dtype=np.bool_)
-
-    for m in range(n_det):
-        res = _compute_adaptive_moments(float(cx[m]), float(cy[m]), comp_x, comp_y, comp_flux, sigma)
-        if res is not None:
-            mxx_arr[m], myy_arr[m], mxy_arr[m], fm_arr[m] = res
-            valid[m] = True
-
     if not bool(np.any(valid)):
         return ixx, iyy, ixy
 
+    cell_i, cell_j, slot = draw_keys
     valid_idx = np.flatnonzero(valid)
+    obs_key: int | NDArray[np.int64] = (
+        obs_idx[valid_idx, None] if isinstance(obs_idx, np.ndarray) else obs_idx
+    )
     z_mom = sampler._normal(
         MOMENT_NOISE_DRAW_NAME,
-        obs_idx,
+        obs_key,
         cell_i[valid_idx, None],
         cell_j[valid_idx, None],
         slot[valid_idx, None],
         np.array([0, 1, 2], dtype=np.int64)[None, :],
     )
-    sigma_fm = _sigma_f_array(sigma_f, fm_arr[valid_idx])
+    fm_v = fm_arr[valid_idx]
+    sigma_fm = sigma_fm_fn(valid_idx, fm_v)
     mxx_v, myy_v, mxy_v = mxx_arr[valid_idx], myy_arr[valid_idx], mxy_arr[valid_idx]
+    sig_v = sigma[valid_idx] if isinstance(sigma, np.ndarray) else sigma
     det_m = mxx_v * myy_v - mxy_v * mxy_v
     sqrt_det = np.sqrt(det_m)
-    nu = (fm_arr[valid_idx] / sigma_fm) * (sigma / np.sqrt(sqrt_det))
+    nu = (fm_v / sigma_fm) * (sig_v / np.sqrt(sqrt_det))
     ok_nu = np.isfinite(nu) & (nu > 0.0)
 
     l00 = np.sqrt(mxx_v)
@@ -402,6 +457,242 @@ def _compute_noisy_moments(
     keep_m = valid_idx[pd_ok]
     ixx[keep_m], iyy[keep_m], ixy[keep_m] = ixx_v[pd_ok], iyy_v[pd_ok], ixy_v[pd_ok]
     return ixx, iyy, ixy
+
+
+def _compute_noisy_moments(
+    cx: NDArray[np.float64],
+    cy: NDArray[np.float64],
+    comps: tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]],
+    draw_keys: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
+    *,
+    sigma: float,
+    sigma_f: Callable[[ArrayLike], NDArray[np.float64]],
+    sampler: KeyedSampler,
+    obs_idx: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Compute adaptive second moments ``(ixx, iyy, ixy)`` [arcsec^2] with Wishart-limit noise."""
+    comp_x, comp_y, comp_flux = comps
+    n_det = cx.size
+    if comp_flux.size == 0:
+        nan_arr = np.full(n_det, np.nan, dtype=np.float64)
+        return nan_arr, nan_arr.copy(), nan_arr.copy()
+
+    mxx_arr, myy_arr, mxy_arr, fm_arr = (np.empty(n_det, dtype=np.float64) for _ in range(4))
+    valid = np.zeros(n_det, dtype=np.bool_)
+    for m in range(n_det):
+        res = _compute_adaptive_moments(float(cx[m]), float(cy[m]), comp_x, comp_y, comp_flux, sigma)
+        if res is not None:
+            mxx_arr[m], myy_arr[m], mxy_arr[m], fm_arr[m] = res
+            valid[m] = True
+
+    return _apply_wishart_moment_noise(
+        mxx_arr,
+        myy_arr,
+        mxy_arr,
+        fm_arr,
+        valid,
+        sigma=sigma,
+        sigma_fm_fn=lambda _idx, fm_v: _sigma_f_array(sigma_f, fm_v),
+        draw_keys=draw_keys,
+        obs_idx=obs_idx,
+        sampler=sampler,
+    )
+
+
+def _axis_err_batch(
+    scale: NDArray[np.float64],
+    abs_l1: NDArray[np.float64],
+    abs_l2: NDArray[np.float64],
+    v1a: NDArray[np.float64],
+    v2a: NDArray[np.float64],
+    max_shift: NDArray[np.float64],
+    finite_all: NDArray[np.bool_],
+) -> NDArray[np.float64]:
+    """Compute vectorized per-axis Cramér-Rao position error [arcsec] with saturation."""
+    av1, av2 = np.abs(v1a), np.abs(v2a)
+    sat = (
+        ~finite_all
+        | ((v1a != 0.0) & (scale * av1 >= max_shift * abs_l1))
+        | ((v2a != 0.0) & (scale * av2 >= max_shift * abs_l2))
+    )
+    skip1 = sat | (v1a == 0.0)
+    skip2 = sat | (v2a == 0.0)
+    t1 = np.where(skip1, 0.0, scale * av1 / np.where(skip1, 1.0, abs_l1))
+    t2 = np.where(skip2, 0.0, scale * av2 / np.where(skip2, 1.0, abs_l2))
+    return np.asarray(np.where(sat, max_shift, np.minimum(np.hypot(t1, t2), max_shift)), dtype=np.float64)
+
+
+def _compute_position_errors_batch(
+    hxx: NDArray[np.float64],
+    hyy: NDArray[np.float64],
+    hxy: NDArray[np.float64],
+    fluxerr: NDArray[np.float64],
+    *,
+    sigma: NDArray[np.float64],
+    max_shift_arcsec: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Compute vectorized Hessian Cramér-Rao ``(ra_err, dec_err)`` [arcsec]."""
+    scale = fluxerr / (_SQRT2 * sigma)
+    lam1, lam2, v1x, v1y, v2x, v2y = _sym2x2_eigh_batch(hxx, hxy, hyy)
+    finite_all = (
+        np.isfinite(scale)
+        & np.isfinite(lam1)
+        & np.isfinite(lam2)
+        & np.isfinite(v1x)
+        & np.isfinite(v1y)
+        & np.isfinite(v2x)
+        & np.isfinite(v2y)
+    )
+    abs_l1, abs_l2 = np.abs(lam1), np.abs(lam2)
+    ra_err = _axis_err_batch(scale, abs_l1, abs_l2, v1x, v2x, max_shift_arcsec, finite_all)
+    dec_err = _axis_err_batch(scale, abs_l1, abs_l2, v1y, v2y, max_shift_arcsec, finite_all)
+    return ra_err, dec_err
+
+
+def _compute_aperture_flux_batch(
+    cx: NDArray[np.float64],
+    cy: NDArray[np.float64],
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    *,
+    sigma: NDArray[np.float64],
+    aperture_radius_arcsec: NDArray[np.float64],
+    ctx: BatchContext,
+    obs_idx: NDArray[np.int64],
+    kappa: float | NDArray[np.float64],
+    fluxerr: NDArray[np.float64],
+    n_val: NDArray[np.float64],
+    xi: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Compute vectorized ``K = 1`` correlated circular-aperture ``(ap_flux, ap_fluxerr)`` [nJy]."""
+    n_det = cx.size
+    r_norm = aperture_radius_arcsec / sigma
+    r2 = r_norm * r_norm
+    a_corr = -np.expm1(-0.5 * r2)
+    f_ap0 = np.zeros(n_det, dtype=np.float64)
+
+    pos = comp_flux > 0.0
+    if bool(np.any(pos)):
+        d_vals = np.hypot(cx[pos] - comp_x[pos], cy[pos] - comp_y[pos]) / sigma[pos]
+        enclosed = _enclosed_fraction(d_vals, r_norm=r_norm[pos], r2=r2[pos], a_corr=a_corr[pos])
+        f_ap0[pos] = enclosed * comp_flux[pos]
+
+    return _finalize_aperture_flux(
+        f_ap0,
+        sigma=sigma,
+        aperture_radius_arcsec=aperture_radius_arcsec,
+        sigma_0=ctx._sigma_0_for_kappa(obs_idx, kappa),
+        sigma_f_ap=ctx._sigma_f_for_kappa(f_ap0, obs_idx, kappa),
+        a_corr=a_corr,
+        fluxerr=fluxerr,
+        n_val=n_val,
+        xi=xi,
+    )
+
+
+def _solve_k1_adaptive_moments_batch(
+    cx: NDArray[np.float64],
+    cy: NDArray[np.float64],
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    sigma: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.bool_],
+]:
+    """Solve noise-free ``K = 1`` adaptive moments and weight-centroid fluxes."""
+    n_det = cx.size
+    mxx_arr = np.empty(n_det, dtype=np.float64)
+    myy_arr = np.empty(n_det, dtype=np.float64)
+    mxy_arr = np.empty(n_det, dtype=np.float64)
+    fm_arr = np.empty(n_det, dtype=np.float64)
+    valid = np.zeros(n_det, dtype=np.bool_)
+
+    pos = comp_flux > 0.0
+    if not bool(np.any(pos)):
+        return mxx_arr, myy_arr, mxy_arr, fm_arr, valid
+
+    dist = np.zeros(n_det, dtype=np.float64)
+    dist[pos] = np.hypot(cx[pos] - comp_x[pos], cy[pos] - comp_y[pos])
+    fast_mask = pos & (dist <= 4.99 * sigma)
+    if bool(np.any(fast_mask)):
+        f_idx = np.flatnonzero(fast_mask)
+        d_f = dist[f_idx]
+        sig_f = sigma[f_idx]
+        cf_f = comp_flux[f_idx]
+        nz = d_f > 0.0
+        k = np.zeros(f_idx.size, dtype=np.int64)
+        if bool(np.any(nz)):
+            k[nz] = np.maximum(1, np.ceil(np.log2(d_f[nz] / (_ADAPTIVE_MOMENT_TOL * sig_f[nz])))).astype(
+                np.int64
+            )
+        rem = d_f * np.ldexp(1.0, -k)
+        a0 = cf_f * np.exp(-0.25 * (d_f / sig_f) ** 2)
+        fm = cf_f * np.exp(-0.25 * (rem / sig_f) ** 2)
+        ok_f = np.isfinite(a0) & (a0 > 0.0) & np.isfinite(fm) & (fm > 0.0)
+        if bool(np.any(ok_f)):
+            good_idx = f_idx[ok_f]
+            sig2 = sig_f[ok_f] * sig_f[ok_f]
+            mxx_arr[good_idx] = sig2
+            myy_arr[good_idx] = sig2
+            mxy_arr[good_idx] = 0.0
+            fm_arr[good_idx] = fm[ok_f]
+            valid[good_idx] = True
+
+    slow_mask = pos & ~fast_mask
+    if bool(np.any(slow_mask)):
+        for m in np.flatnonzero(slow_mask).tolist():
+            res = _compute_adaptive_moments(
+                float(cx[m]),
+                float(cy[m]),
+                np.array([comp_x[m]], dtype=np.float64),
+                np.array([comp_y[m]], dtype=np.float64),
+                np.array([comp_flux[m]], dtype=np.float64),
+                float(sigma[m]),
+            )
+            if res is not None:
+                mxx_arr[m], myy_arr[m], mxy_arr[m], fm_arr[m] = res
+                valid[m] = True
+    return mxx_arr, myy_arr, mxy_arr, fm_arr, valid
+
+
+def _compute_noisy_moments_batch(
+    cx: NDArray[np.float64],
+    cy: NDArray[np.float64],
+    comp_x: NDArray[np.float64],
+    comp_y: NDArray[np.float64],
+    comp_flux: NDArray[np.float64],
+    draw_keys: tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]],
+    *,
+    sigma: NDArray[np.float64],
+    ctx: BatchContext,
+    obs_idx: NDArray[np.int64],
+    kappa: float | NDArray[np.float64],
+    sampler: KeyedSampler,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Compute vectorized ``K = 1`` adaptive second moments ``(ixx, iyy, ixy)`` [arcsec^2]."""
+    mxx_arr, myy_arr, mxy_arr, fm_arr, valid = _solve_k1_adaptive_moments_batch(
+        cx, cy, comp_x, comp_y, comp_flux, sigma
+    )
+    return _apply_wishart_moment_noise(
+        mxx_arr,
+        myy_arr,
+        mxy_arr,
+        fm_arr,
+        valid,
+        sigma=sigma,
+        sigma_fm_fn=lambda v_idx, fm_v: ctx._sigma_f_for_kappa(
+            fm_v, obs_idx[v_idx], kappa[v_idx] if isinstance(kappa, np.ndarray) else kappa
+        ),
+        draw_keys=draw_keys,
+        obs_idx=obs_idx,
+        sampler=sampler,
+    )
 
 
 class GaussianMeasurement(_TabularStageMixin, MeasurementStage):
@@ -529,25 +820,130 @@ class GaussianMeasurement(_TabularStageMixin, MeasurementStage):
             cx, cy, comps, keys, sigma=sigma, sigma_f=sigma_f, sampler=work.sampler, obs_idx=visit.obs_idx
         )
         psf_var = np.full(n_det, sigma * sigma, dtype=np.float64)
-        work["detections"] = _merge_detection_columns(
+        work["detections"] = _build_measured_detections_frame(
             detections,
-            {
-                "_draw_cell_i": cell_i,
-                "_draw_cell_j": cell_j,
-                "_draw_slot": slot,
-                "ra_err": ra_err,
-                "dec_err": dec_err,
-                "flux": flux,
-                "fluxerr": fluxerr,
-                "snr": snr,
-                "ap_flux": ap_flux,
-                "ap_fluxerr": ap_fluxerr,
-                "ixx": ixx,
-                "iyy": iyy,
-                "ixy": ixy,
-                "ixx_psf": psf_var,
-                "iyy_psf": psf_var.copy(),
-                "ixy_psf": np.zeros(n_det, dtype=np.float64),
-            },
-            n_det,
+            keys,
+            ra_err=ra_err,
+            dec_err=dec_err,
+            flux=flux,
+            fluxerr=fluxerr,
+            snr=snr,
+            ap_flux=ap_flux,
+            ap_fluxerr=ap_fluxerr,
+            ixx=ixx,
+            iyy=iyy,
+            ixy=ixy,
+            psf_var=psf_var,
+            n_det=n_det,
+        )
+
+    def run_batch(self, batch: BatchWorkspace) -> None:
+        """Measure PSF flux, astrometric errors, aperture flux, and moments on ``batch["detections"]``.
+
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded multi-scene, multi-visit batch workspace for one-component scenes.
+
+        Raises
+        ------
+        CompatibilityError
+            If the survey lacks a valid ``noise_model``, ``pixel_scale``, ``rotation``,
+            or ``psf_sigma`` [arcsec].
+        ValueError
+            If ``batch["detections"]`` supplies partial/null/non-integer/duplicate draw keys
+            within a ``(scene_id, obs_idx)`` visit or duplicate coordinates in a keyless table.
+        """
+        ps_all, _, sigma_all = _require_tabular_batch(batch, stage_name="GaussianMeasurement")
+        detections = batch["detections"]
+        if detections is None:
+            batch["detections"] = _empty_tabular_detections_frame()
+            return
+        n_det = len(detections)
+        if n_det == 0:
+            batch["detections"] = _merge_detection_columns(detections, _EMPTY_MEASUREMENT_COLS, 0)
+            return
+
+        ctx = batch.context
+        det_sids = series_to_int64(detections["scene_id"], name="Detections column 'scene_id'")
+        det_obs = series_to_int64(detections["obs_idx"], name="Detections column 'obs_idx'")
+        det_slots = ctx._scene_slots(det_sids)
+        obs_pos = ctx._require_present_obs_positions_for_slots(det_slots, det_obs)
+        ps, sigma = ps_all[obs_pos], sigma_all[obs_pos]
+
+        det_ra, det_dec = _extract_sky_coords(detections, context="Detections")
+        cx, cy = batch.sampler.sky_to_tangent(det_ra, det_dec, det_obs)
+        cell_i, cell_j, slot, _, _ = _resolve_tabular_draw_keys_batch(
+            detections,
+            scene_slots=det_slots,
+            obs_idx=det_obs,
+            obs_stride=ctx._obs_stride,
+            psf_sigma=sigma,
+            sampler=batch.sampler,
+            cx=cx,
+            cy=cy,
+            context="Detections",
+        )
+
+        comp_ra, comp_dec, comp_flux = batch.component_for_rows(det_sids, det_obs)
+        kappa = ctx._kappa_for_obs_pos(obs_pos)
+        comp_x, comp_y = _project_positive_components_batch(
+            comp_ra, comp_dec, comp_flux, det_obs, batch.sampler
+        )
+
+        f0, _, _, hxx, hyy, hxy = _eval_k1_flux_derivatives_batch(cx, cy, comp_x, comp_y, comp_flux, sigma)
+        fluxerr = ctx._sigma_f_for_kappa(f0, det_obs, kappa)
+        n_val = batch.sampler.noise_field_tangent(cx, cy, det_obs)
+        flux = f0 + fluxerr * n_val
+        snr = np.abs(flux / fluxerr)
+
+        ra_err, dec_err = _compute_position_errors_batch(
+            hxx, hyy, hxy, fluxerr, sigma=sigma, max_shift_arcsec=self.max_centroid_shift * ps
+        )
+
+        xi = batch.sampler._normal(APERTURE_NOISE_DRAW_NAME, det_obs, cell_i, cell_j, slot)
+        ap_flux, ap_fluxerr = _compute_aperture_flux_batch(
+            cx,
+            cy,
+            comp_x,
+            comp_y,
+            comp_flux,
+            sigma=sigma,
+            aperture_radius_arcsec=self.aperture_radius * ps,
+            ctx=ctx,
+            obs_idx=det_obs,
+            kappa=kappa,
+            fluxerr=fluxerr,
+            n_val=n_val,
+            xi=xi,
+        )
+
+        ixx, iyy, ixy = _compute_noisy_moments_batch(
+            cx,
+            cy,
+            comp_x,
+            comp_y,
+            comp_flux,
+            (cell_i, cell_j, slot),
+            sigma=sigma,
+            ctx=ctx,
+            obs_idx=det_obs,
+            kappa=kappa,
+            sampler=batch.sampler,
+        )
+        batch["detections"] = _build_measured_detections_frame(
+            detections,
+            (cell_i, cell_j, slot),
+            ra_err=ra_err,
+            dec_err=dec_err,
+            flux=flux,
+            fluxerr=fluxerr,
+            snr=snr,
+            ap_flux=ap_flux,
+            ap_fluxerr=ap_fluxerr,
+            ixx=ixx,
+            iyy=iyy,
+            ixy=ixy,
+            psf_var=sigma * sigma,
+            n_det=n_det,
         )

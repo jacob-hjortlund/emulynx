@@ -11,6 +11,7 @@ from scipy.optimize import brentq
 from scipy.spatial import cKDTree
 
 from .._validation import require_float
+from ..batch import BatchWorkspace
 from ..sampler import LATTICE_SPACING_SIGMA, KeyedSampler, assign_draw_slots
 from ..stages import CandidatesStage
 from ..workspace import Workspace, empty_candidates_frame
@@ -21,6 +22,7 @@ from ._common import (
     _eval_flux_map_derivatives_scalar,
     _eval_flux_map_scalar,
     _extract_visit_positive_components,
+    _require_tabular_batch,
     _require_tabular_visit,
     _sigma_f_array,
     _sym2x2_eigh,
@@ -753,6 +755,78 @@ class GaussianCandidates(_TabularStageMixin, CandidatesStage):
             {
                 "scene_id": np.full(n, work.scene.scene_id, dtype=np.int64),
                 "obs_idx": np.full(n, visit.obs_idx, dtype=np.int64),
+                "ra": cand_ra.astype(np.float64, copy=False),
+                "dec": cand_dec.astype(np.float64, copy=False),
+                "snr_perfect": snr_perfect.astype(np.float64, copy=False),
+                "_draw_cell_i": cell_i.astype(np.int64, copy=False),
+                "_draw_cell_j": cell_j.astype(np.int64, copy=False),
+                "_draw_slot": slot.astype(np.int64, copy=False),
+            }
+        )
+
+    def run_batch(self, batch: BatchWorkspace) -> None:
+        """Populate ``batch["candidates"]`` across all one-component chunk observations.
+
+        Parameters
+        ----------
+        batch : BatchWorkspace
+            Guarded multi-scene, multi-visit batch workspace for one-component scenes.
+
+        Raises
+        ------
+        CompatibilityError
+            If the survey lacks a valid ``noise_model``, ``pixel_scale``, ``rotation``,
+            or ``psf_sigma`` [arcsec].
+        """
+        _, _, psf_sigma_all = _require_tabular_batch(batch, stage_name="GaussianCandidates")
+        obs = batch["components"].observations
+        if len(obs) == 0:
+            batch["candidates"] = empty_candidates_frame()
+            return
+
+        ctx = batch.context
+        flux = ctx._obs_flux_col
+        pos = flux > 0.0
+        if not bool(np.any(pos)):
+            batch["candidates"] = empty_candidates_frame()
+            return
+
+        sids = ctx.obs_scene_ids[pos]
+        obs_idx = ctx._obs_idx_col[pos]
+        ra = obs["ra"].to_numpy(dtype=np.float64)[pos]
+        dec = obs["dec"].to_numpy(dtype=np.float64)[pos]
+        cand_flux = flux[pos]
+        sigma = psf_sigma_all[pos]
+
+        cand_x, cand_y = batch.sampler.sky_to_tangent(ra, dec, obs_idx)
+
+        delta = LATTICE_SPACING_SIGMA * sigma
+        cell_i, cell_j = KeyedSampler._checked_lattice_indices(cand_x / delta, cand_y / delta, offset=0.0)
+        slot = np.zeros(cand_x.shape[0], dtype=np.int64)
+
+        cand_ra, cand_dec = batch.sampler.tangent_to_sky(cand_x, cand_y, obs_idx)
+        fluxerr = ctx._sigma_f_for_kappa(cand_flux, obs_idx, ctx._kappa_for_obs_pos(pos))
+        snr_perfect = cand_flux / fluxerr
+
+        if self.min_snr is not None:
+            keep = snr_perfect >= self.min_snr
+            if not bool(np.any(keep)):
+                batch["candidates"] = empty_candidates_frame()
+                return
+            if not bool(np.all(keep)):
+                sids = sids[keep]
+                obs_idx = obs_idx[keep]
+                cand_ra = cand_ra[keep]
+                cand_dec = cand_dec[keep]
+                snr_perfect = snr_perfect[keep]
+                cell_i = cell_i[keep]
+                cell_j = cell_j[keep]
+                slot = slot[keep]
+
+        batch["candidates"] = pd.DataFrame(
+            {
+                "scene_id": sids.astype(np.int64, copy=False),
+                "obs_idx": obs_idx.astype(np.int64, copy=False),
                 "ra": cand_ra.astype(np.float64, copy=False),
                 "dec": cand_dec.astype(np.float64, copy=False),
                 "snr_perfect": snr_perfect.astype(np.float64, copy=False),
