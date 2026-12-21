@@ -43,6 +43,12 @@ _B_N_C3: float = 131.0 / 1148175.0
 _B_N_C4: float = -2194697.0 / 30690717750.0
 
 
+def _horner_b_n(n: Any) -> Any:
+    """Evaluate the Ciotti & Bertin (1999) eq. (18) Horner polynomial for scalar or array n."""
+    x = 1.0 / n
+    return 2.0 * n - 1.0 / 3.0 + x * (_B_N_C1 + x * (_B_N_C2 + x * (_B_N_C3 + _B_N_C4 * x)))
+
+
 @overload
 def sersic_b_n(n: float) -> float: ...
 
@@ -67,19 +73,8 @@ def sersic_b_n(n: float | NDArray[np.float64]) -> float | NDArray[np.float64]:
         Dimensionless Sersic scale constant ``b_n`` matching the input scalar/array kind.
     """
     if isinstance(n, np.ndarray):
-        n_arr = np.asarray(n, dtype=np.float64)
-        x_arr = 1.0 / n_arr
-        return np.asarray(
-            2.0 * n_arr
-            - 1.0 / 3.0
-            + x_arr * (_B_N_C1 + x_arr * (_B_N_C2 + x_arr * (_B_N_C3 + _B_N_C4 * x_arr))),
-            dtype=np.float64,
-        )
-    n_val = float(n)
-    x_val = 1.0 / n_val
-    return (
-        2.0 * n_val - 1.0 / 3.0 + x_val * (_B_N_C1 + x_val * (_B_N_C2 + x_val * (_B_N_C3 + _B_N_C4 * x_val)))
-    )
+        return np.asarray(_horner_b_n(np.asarray(n, dtype=np.float64)), dtype=np.float64)
+    return float(_horner_b_n(float(n)))
 
 
 def sersic_unit_flux_ie(n: float, r_eff: float, q: float) -> float:
@@ -164,15 +159,18 @@ def validate_galaxy_identifier(val: Any, *, name: str, is_component: bool = Fals
     ------
     ValueError
         If ``val`` is not a non-empty string, contains whitespace, ``"."``, or ``"_flux_"``,
-        or (when ``is_component=True``) collides with reserved fields or morphology suffixes.
+        starts with ``"flux_"`` or ends with ``"_flux"``, or (when ``is_component=True``)
+        collides with reserved fields or morphology suffixes.
     """
     ident = require_nonempty_str(val, name=name)
     if any(ch.isspace() for ch in ident):
         raise ValueError(f"{name} must not contain whitespace, got {ident!r}.")
     if "." in ident:
         raise ValueError(f"{name} must not contain '.', got {ident!r}.")
-    if "_flux_" in ident:
-        raise ValueError(f"{name} must not contain '_flux_', got {ident!r}.")
+    if "_flux_" in ident or ident.startswith("flux_") or ident.endswith("_flux"):
+        raise ValueError(
+            f"{name} must not contain '_flux_', start with 'flux_', or end with '_flux', got {ident!r}."
+        )
     if is_component:
         if ident in RESERVED_GALAXY_FIELDS:
             raise ValueError(f"{name} must not match reserved galaxy field {ident!r}.")
@@ -240,12 +238,19 @@ def parse_galaxy_columns(columns: Sequence[str], node_label: str) -> ParsedGalax
     ------
     ValueError
         If ``node_label`` or any discovered component/band token is invalid, no flux columns
-        exist for ``node_label``, or any component has missing, incomplete, or conflicting
-        morphology columns.
+        exist for ``node_label``, any column matches multiple galaxy fields, or any component
+        has missing, incomplete, or conflicting morphology columns.
     """
     node = validate_galaxy_identifier(node_label, name="node_label")
     prefix = f"{node}."
     local_to_full = {col[len(prefix) :]: col for col in columns if col.startswith(prefix)}
+    claimed: set[str] = set()
+
+    def claim(col: str) -> str:
+        if col in claimed:
+            raise ValueError(f"Ambiguous column {col!r} on node {node!r} matches multiple galaxy fields.")
+        claimed.add(col)
+        return col
 
     comp_flux_cols: dict[str, dict[str, str]] = {}
     for suffix, full_col in local_to_full.items():
@@ -254,7 +259,7 @@ def parse_galaxy_columns(columns: Sequence[str], node_label: str) -> ParsedGalax
         comp_raw, _, band_raw = suffix.partition("_flux_")
         comp = validate_galaxy_identifier(comp_raw, name="component name", is_component=True)
         band = validate_galaxy_identifier(band_raw, name="band")
-        comp_flux_cols.setdefault(comp, {})[band] = full_col
+        comp_flux_cols.setdefault(comp, {})[band] = claim(full_col)
 
     if not comp_flux_cols:
         raise ValueError(f"No galaxy flux columns found for node {node!r}.")
@@ -276,9 +281,9 @@ def parse_galaxy_columns(columns: Sequence[str], node_label: str) -> ParsedGalax
                     f"{local_to_full[base_key]!r} and per-band columns for {param!r}."
                 )
             if has_shared:
-                morph_cols[param] = local_to_full[base_key]
+                morph_cols[param] = claim(local_to_full[base_key])
             elif len(per_band) == len(bands):
-                morph_cols[param] = per_band
+                morph_cols[param] = {b: claim(col) for b, col in per_band.items()}
             elif per_band:
                 missing = [b for b in bands if b not in per_band]
                 raise ValueError(
