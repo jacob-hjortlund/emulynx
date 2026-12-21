@@ -30,18 +30,16 @@ def _make_sie(caustics: Any, cosmo: Any, name: str, **overrides: Any) -> Any:
     return caustics.SIE(cosmology=cosmo, name=name, **defaults)
 
 
-def _snapshot_params(mod: Any, caskade: Any) -> dict[str, tuple[bool, Any, Any]]:
-    """Snapshot dynamic flag, dtype, and scalar value of every non-pointer Param on ``mod``."""
+def _snapshot_params(mod: Any, caskade: Any) -> dict[str, tuple[bool, Any, Any, bool]]:
+    """Snapshot dynamic flag, dtype, value, and requires_grad of non-pointer Params."""
     return {
-        f"{node.name}.{key}": (
+        key: (
             bool(ch.dynamic),
             getattr(ch.value, "dtype", None),
-            None if ch.value is None else float(ch.value),
+            None if ch.value is None else float(ch.value.detach()),
+            bool(getattr(ch.value, "requires_grad", False)),
         )
-        for node in mod.topological_ordering()
-        if isinstance(node, caskade.Module)
-        for key, ch in node.children.items()
-        if isinstance(ch, caskade.Param) and not ch.pointer
+        for key, ch in lens_prep_mod._lens_param_index(mod, caskade).items()
     }
 
 
@@ -128,27 +126,24 @@ def test_prepare_lens_sequence_mapping_zs_and_immutability(
     assert _snapshot_params(lens, caskade) == before and tuple(lens.dynamic_params) == before_dyn
 
     expected_map = {"lens.z_s": "sys.z_s", "sie.q": "sys.sie_q", "sie.Rein": "sys.sie_Rein"}
-    key_by_id = {
-        id(ch): f"{node.name}.{k}"
-        for node in prep_seq.stored_lens.topological_ordering()
-        if isinstance(node, caskade.Module)
-        for k, ch in node.children.items()
-        if isinstance(ch, caskade.Param) and not ch.pointer
-    }
+    stored_index = lens_prep_mod._lens_param_index(prep_seq.stored_lens, caskade)
+    key_by_id = {id(ch): key for key, ch in stored_index.items()}
     assert prep_seq.dynamic_param_columns == tuple(
         expected_map[key_by_id[id(p)]] for p in prep_seq.stored_lens.dynamic_params
     )
     assert set(prep_seq.dynamic_param_columns) == set(expected_map.values())
 
-    for node in prep_seq.stored_lens.topological_ordering():
-        if isinstance(node, caskade.Module):
-            for ch in node.children.values():
-                if isinstance(ch, caskade.Param) and not ch.pointer and not ch.dynamic:
-                    assert (
-                        ch.value is not None
-                        and ch.value.device.type == "cpu"
-                        and ch.value.dtype is torch.float64
-                    )
+    for ch in stored_index.values():
+        if not ch.dynamic:
+            assert ch.value is not None and ch.value.device.type == "cpu" and ch.value.dtype is torch.float64
+
+    # CPU float64 static tensor with requires_grad=True is detached on stored_lens without mutating caller.
+    rg_x0 = torch.tensor(0.4, dtype=torch.float64, requires_grad=True)
+    rg_sie = _make_sie(caustics, cosmo, "rg", z_l=0.5, z_s=1.5, x0=rg_x0)
+    prep_rg = prepare_lens(LensSpec(lens=rg_sie, lens_parameters=()))
+    assert rg_sie.x0.value.requires_grad is True
+    assert prep_rg.stored_lens.x0.value.requires_grad is False
+    assert prep_rg.stored_lens.x0.value.dtype is torch.float64
 
     with pytest.raises(ValueError, match="lens.z_s"):
         prepare_lens(LensSpec(lens=lens, lens_parameters=["sie.q", "lens.z_s"], system_node="sys"))
@@ -231,9 +226,11 @@ def test_extract_lens_centers_multi_component_single_plane(caustics_torch: tuple
 
     val_by_col = {"sys.sie2_x0": -0.35, "sys.sie2_y0": 0.65}
     param_values = [val_by_col[col] for col in prep.dynamic_param_columns]
-    x_params = [torch.tensor(v, dtype=torch.float64, device="cpu") for v in param_values]
+    x_list = [torch.tensor(v, dtype=torch.float64, device="cpu") for v in param_values]
+    x_1d = torch.tensor(param_values, dtype=torch.float64, device="cpu")
 
-    centers_primary = extract_lens_centers(prep, param_values, x_params)
+    centers_primary = extract_lens_centers(prep, param_values, x_1d)
+    assert extract_lens_centers(prep, param_values, x_list) == centers_primary
     expected = [(0.4, -0.2), (-0.35, 0.65)]
     assert len(centers_primary) == 2
     for got, exp in zip(centers_primary, expected, strict=True):
@@ -241,9 +238,7 @@ def test_extract_lens_centers_multi_component_single_plane(caustics_torch: tuple
 
     # Fallback center_refs path (simulating caustics releases without component_centers) matches exactly.
     prep_fallback = dataclasses.replace(prep, has_component_centers=False)
-    assert extract_lens_centers(prep_fallback, param_values, x_params) == centers_primary
-    with pytest.raises(ValueError, match="Expected 2"):
-        extract_lens_centers(prep_fallback, [0.0], x_params)
+    assert extract_lens_centers(prep_fallback, param_values, x_1d) == centers_primary
 
     # Static lens (empty dynamic_params) works on both component_centers and fallback paths.
     prep_static = prepare_lens(
@@ -255,12 +250,25 @@ def test_extract_lens_centers_multi_component_single_plane(caustics_torch: tuple
         centers_static = extract_lens_centers(cand, (), None)
         assert len(centers_static) == 1 and centers_static[0] == pytest.approx((0.4, -0.2), abs=1e-6)
 
-    # Linked pointer center (sb.x0 = sa.x0 where sa.x0 is dynamic) prepares cleanly.
+    # Linked direct & lambda pointer centers resolve identically on primary and fallback paths.
     s_a = _make_sie(caustics, cosmo, "sa", x0=None, y0=0.2)
     s_b = _make_sie(caustics, cosmo, "sb", x0=s_a.x0, y0=-0.5)
-    linked = caustics.SinglePlane(cosmology=cosmo, lenses=[s_a, s_b], name="linked", z_l=0.5, z_s=1.5)
+    s_c = _make_sie(caustics, cosmo, "sc", x0=lambda p: p["x0"].value + 0.5, y0=0.1)
+    s_c.x0.link(s_a.x0)
+    linked = caustics.SinglePlane(cosmology=cosmo, lenses=[s_a, s_b, s_c], name="linked", z_l=0.5, z_s=1.5)
     prep_linked = prepare_lens(LensSpec(lens=linked, lens_parameters={"sa.x0": "sys.x0"}))
-    if prep_linked.has_component_centers:
-        x_linked = [torch.tensor(0.25, dtype=torch.float64, device="cpu")]
-        centers_linked = extract_lens_centers(prep_linked, [0.25], x_linked)
-        assert centers_linked == [pytest.approx((0.25, 0.2), abs=1e-6), pytest.approx((0.25, -0.5), abs=1e-6)]
+    assert len(prep_linked.center_refs) == 3
+    prep_linked_fb = dataclasses.replace(prep_linked, has_component_centers=False)
+    for val, x_p in (
+        (0.25, torch.tensor([0.25], dtype=torch.float64, device="cpu")),
+        (-0.4, [torch.tensor(-0.4, dtype=torch.float64, device="cpu")]),
+    ):
+        exp_linked = [
+            pytest.approx((val, 0.2), abs=1e-6),
+            pytest.approx((val, -0.5), abs=1e-6),
+            pytest.approx((val + 0.5, 0.1), abs=1e-6),
+        ]
+        fb_centers = extract_lens_centers(prep_linked_fb, [val], x_p)
+        assert fb_centers == exp_linked
+        if prep_linked.has_component_centers:
+            assert extract_lens_centers(prep_linked, [val], x_p) == fb_centers

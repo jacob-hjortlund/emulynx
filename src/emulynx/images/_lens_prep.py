@@ -22,7 +22,7 @@ def _validate_token(val: Any, *, name: str, hint: str = "") -> str:
     """Validate a non-empty string with no whitespace, raising TypeError on non-str."""
     if not isinstance(val, str):
         raise TypeError(f"{name} must be a string{f' ({hint})' if hint else ''}, got {type(val).__name__}.")
-    if not val.strip() or any(ch.isspace() for ch in val):
+    if not val or any(ch.isspace() for ch in val):
         raise ValueError(f"{name} must be a non-empty string without whitespace, got {val!r}.")
     return val
 
@@ -122,12 +122,14 @@ class LensSpec:
 
 @dataclass(frozen=True)
 class _CenterRef:
-    """Dynamic index or static coordinate [arcsec] for one sub-lens ``(x0, y0)`` center."""
+    """Dynamic/pointer index or static coordinate [arcsec] for one sub-lens ``(x0, y0)``."""
 
     x0_idx: int | None
     x0_val: float
     y0_idx: int | None
     y0_val: float
+    x0_ptr_idx: int | None = None
+    y0_ptr_idx: int | None = None
 
 
 @dataclass(frozen=True)
@@ -186,37 +188,56 @@ def _scalar_float(val: Any) -> float:
 
 
 def _resolve_center_coord(
-    param: Any, dynamic_idx_by_id: Mapping[int, int]
-) -> tuple[int | None, float] | None:
-    """Resolve a sub-lens ``x0`` or ``y0`` Param to ``(dynamic_idx, static_val)`` or ``None``."""
-    if id(param) in dynamic_idx_by_id:
-        return dynamic_idx_by_id[id(param)], 0.0
+    param: Any, dynamic_idx_by_id: Mapping[int, int], topo_idx_by_id: Mapping[int, int]
+) -> tuple[int | None, float, int | None]:
+    """Resolve a sub-lens ``x0``/``y0`` Param to ``(dyn_idx, static_val, ptr_topo_idx)``."""
+    pid = id(param)
+    if pid in dynamic_idx_by_id:
+        return dynamic_idx_by_id[pid], 0.0, None
     if not param.pointer:
-        return None, _scalar_float(param.value)
+        return None, _scalar_float(param.value), None
     if any(id(node) in dynamic_idx_by_id for node in param.topological_ordering()):
-        return None
+        return None, 0.0, topo_idx_by_id[pid]
     val = param.value
-    return None if val is None else (None, _scalar_float(val))
+    if val is None:
+        return None, 0.0, topo_idx_by_id[pid]
+    return None, _scalar_float(val), None
 
 
 def _extract_center_refs(
     stored_lens: Any, caskade: Any, dynamic_idx_by_id: Mapping[int, int]
 ) -> tuple[_CenterRef, ...]:
     """Extract fallback ``(x0, y0)`` center lookups for all sub-modules owning both params."""
+    topo = stored_lens.topological_ordering()
+    topo_idx_by_id = {id(node): idx for idx, node in enumerate(topo)}
     refs: list[_CenterRef] = []
-    seen_modules: set[int] = set()
-    for node in stored_lens.topological_ordering():
-        if not isinstance(node, caskade.Module) or id(node) in seen_modules:
+    for node in topo:
+        if not isinstance(node, caskade.Module):
             continue
-        seen_modules.add(id(node))
         x0_p, y0_p = node.children.get("x0"), node.children.get("y0")
         if not (isinstance(x0_p, caskade.Param) and isinstance(y0_p, caskade.Param)):
             continue
-        x0_r = _resolve_center_coord(x0_p, dynamic_idx_by_id)
-        y0_r = _resolve_center_coord(y0_p, dynamic_idx_by_id)
-        if x0_r is not None and y0_r is not None:
-            refs.append(_CenterRef(x0_idx=x0_r[0], x0_val=x0_r[1], y0_idx=y0_r[0], y0_val=y0_r[1]))
+        x0_idx, x0_val, x0_ptr = _resolve_center_coord(x0_p, dynamic_idx_by_id, topo_idx_by_id)
+        y0_idx, y0_val, y0_ptr = _resolve_center_coord(y0_p, dynamic_idx_by_id, topo_idx_by_id)
+        refs.append(_CenterRef(x0_idx, x0_val, y0_idx, y0_val, x0_ptr, y0_ptr))
     return tuple(refs)
+
+
+def _resolve_ref_pair(
+    ref: _CenterRef, param_values: Sequence[float], topo: Sequence[Any] | None
+) -> tuple[float, float]:
+    """Resolve one ``_CenterRef`` pair to ``(x0, y0)`` [arcsec]."""
+    x0 = (
+        _scalar_float(topo[ref.x0_ptr_idx].value)
+        if ref.x0_ptr_idx is not None and topo is not None
+        else (float(param_values[ref.x0_idx]) if ref.x0_idx is not None else ref.x0_val)
+    )
+    y0 = (
+        _scalar_float(topo[ref.y0_ptr_idx].value)
+        if ref.y0_ptr_idx is not None and topo is not None
+        else (float(param_values[ref.y0_idx]) if ref.y0_idx is not None else ref.y0_val)
+    )
+    return x0, y0
 
 
 def prepare_lens(spec: LensSpec) -> _PreparedLens:
@@ -281,11 +302,16 @@ def prepare_lens(spec: LensSpec) -> _PreparedLens:
     stored_lens = copy.deepcopy(spec.lens)
     stored_index = _lens_param_index(stored_lens, caskade)
     col_by_id = {id(stored_index[key]): col for key, col in resolved_map.items()}
-    for pid, param in {id(p): p for p in stored_index.values()}.items():
+    unique_params = {id(p): p for p in stored_index.values()}
+    for pid, param in unique_params.items():
         param.to_dynamic() if pid in col_by_id else param.to_static()
 
     with torch.no_grad():
         stored_lens.to(device="cpu", dtype=torch.float64)
+    for param in unique_params.values():
+        val = param.value
+        if isinstance(val, torch.Tensor) and val.requires_grad:
+            param.value = val.detach()
     dynamic_params = tuple(stored_lens.dynamic_params)
     dynamic_idx_by_id = {id(p): idx for idx, p in enumerate(dynamic_params)}
     return _PreparedLens(
@@ -317,11 +343,6 @@ def extract_lens_centers(
     -------
     list of tuple of (float, float)
         Sub-lens component centers ``[(x0_k, y0_k), ...]`` in lens-plane coordinates [arcsec].
-
-    Raises
-    ------
-    ValueError
-        If the fallback path receives a mismatched ``param_values`` length.
     """
     if prepared.has_component_centers:
         raw = (
@@ -333,15 +354,11 @@ def extract_lens_centers(
             -1, 2
         )
         return [(float(row[0]), float(row[1])) for row in arr]
-    if len(param_values) != len(prepared.dynamic_param_columns):
-        raise ValueError(
-            f"Expected {len(prepared.dynamic_param_columns)} dynamic lens parameter value(s), "
-            f"got {len(param_values)}."
-        )
-    return [
-        (
-            float(param_values[ref.x0_idx]) if ref.x0_idx is not None else ref.x0_val,
-            float(param_values[ref.y0_idx]) if ref.y0_idx is not None else ref.y0_val,
-        )
-        for ref in prepared.center_refs
-    ]
+    if any(ref.x0_ptr_idx is not None or ref.y0_ptr_idx is not None for ref in prepared.center_refs):
+        caskade = import_caskade()
+        topo = prepared.stored_lens.topological_ordering()
+        with caskade.ActiveContext(prepared.stored_lens):
+            if prepared.dynamic_param_columns:
+                prepared.stored_lens.fill_params(x_params if x_params is not None else param_values)
+            return [_resolve_ref_pair(ref, param_values, topo) for ref in prepared.center_refs]
+    return [_resolve_ref_pair(ref, param_values, None) for ref in prepared.center_refs]
