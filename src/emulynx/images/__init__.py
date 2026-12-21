@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .psf import Kolmogorov as Kolmogorov
     from .psf import Moffat as Moffat
     from .psf import PSFProfile as PSFProfile
+    from .psf import RadialPSF as RadialPSF
     from .psf import RadialPSFModel as RadialPSFModel
     from .psf import UsePSF as UsePSF
     from .psf import psf_to_fourier as psf_to_fourier
@@ -22,6 +23,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Kolmogorov": (".psf", "Kolmogorov"),
     "Moffat": (".psf", "Moffat"),
     "PSFProfile": (".psf", "PSFProfile"),
+    "RadialPSF": (".psf", "RadialPSF"),
     "RadialPSFModel": (".psf", "RadialPSFModel"),
     "SceneGrid": (".grid", "SceneGrid"),
     "UsePSF": (".psf", "UsePSF"),

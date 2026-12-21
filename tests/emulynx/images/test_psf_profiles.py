@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import pickle
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -12,27 +13,19 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from scipy import integrate, special
 
-from emulynx.images import Kolmogorov, PSFProfile, RadialPSFModel, SceneGrid, UsePSF, psf_to_fourier
+from emulynx.images import (
+    Gaussian,
+    Kolmogorov,
+    Moffat,
+    PSFProfile,
+    RadialPSF,
+    RadialPSFModel,
+    UsePSF,
+    psf_to_fourier,
+)
 from emulynx.images._kolmogorov import KOLMOGOROV_C_A, _build_table, eval_kolmogorov, kolmogorov_u_hm
 from emulynx.sampler import FWHM_TO_SIGMA, compute_psf_sigma
 from emulynx.workspace import PSFGridSpec
-
-
-def _make_scene_grid(
-    ny: int, nx: int, *, oversampling: int = 2, native_pixel_scale: float = 0.2
-) -> SceneGrid:
-    """Build a centered even-sized SceneGrid for FFT PSF tests."""
-    return SceneGrid(
-        ra0=180.0,
-        dec0=0.0,
-        native_pixel_scale=native_pixel_scale,
-        oversampling=oversampling,
-        nx=nx,
-        ny=ny,
-        origin_i=-(nx // 2),
-        origin_j=-(ny // 2),
-        pad_native_px=0,
-    )
 
 
 def _kolmogorov_quad_oracle(u: float) -> float:
@@ -52,29 +45,6 @@ def _kolmogorov_quad_oracle(u: float) -> float:
         )
         total += val
     return total / i0_exact
-
-
-def _assert_zero_shift_fft(
-    psf_fft: np.ndarray,
-    grid: SceneGrid,
-    impulses: tuple[tuple[int, int], ...],
-) -> None:
-    """Assert read-only complex128 unit-DC zero-shift FFT across impulse positions."""
-    assert psf_fft.dtype == np.complex128
-    assert psf_fft.shape == (grid.ny, grid.nx // 2 + 1)
-    assert not psf_fft.flags.writeable
-    assert psf_fft[0, 0] == pytest.approx(1.0 + 0j, abs=1e-12)
-    assert float(np.max(np.abs(psf_fft.imag))) < 1e-12
-    for j0, i0 in impulses:
-        delta = np.zeros(grid.shape, dtype=np.float64)
-        delta[j0, i0] = 1.0
-        conv = np.fft.irfft2(np.fft.rfft2(delta) * psf_fft, s=grid.shape)
-        assert np.unravel_index(int(np.argmax(conv)), conv.shape) == (j0, i0)
-        assert float(conv.sum()) == pytest.approx(1.0, abs=1e-12)
-        dj = (np.arange(grid.ny, dtype=np.float64) - j0 + grid.ny // 2) % grid.ny - grid.ny // 2
-        di = (np.arange(grid.nx, dtype=np.float64) - i0 + grid.nx // 2) % grid.nx - grid.nx // 2
-        assert abs(float(np.sum(conv * dj[:, None]))) < 1e-12
-        assert abs(float(np.sum(conv * di[None, :]))) < 1e-12
 
 
 def test_kolmogorov_table_accuracy_positivity_monotonicity_and_splice() -> None:
@@ -135,7 +105,7 @@ def test_kolmogorov_table_accuracy_positivity_monotonicity_and_splice() -> None:
     assert f_200 / f_100 == pytest.approx(2.0 ** (-11.0 / 3.0), rel=1e-14, abs=0.0)
 
     # Analytical Kolmogorov asymptotic expansion: f(u) ~ C_asymp * u^(-11/3) + C_2 * u^(-16/3).
-    # At u = 75, the exact second term adds +5.26e-3 relative to leading-order C_asymp.
+    # At u = 75, the exact second term adds +5.27e-3 relative to leading-order C_asymp.
     i0_exact = 0.6 * math.gamma(6.0 / 5.0)
     c_asymp = (-(2.0 ** (8.0 / 3.0)) * math.gamma(11.0 / 6.0) / math.gamma(-5.0 / 6.0)) / i0_exact
     c_2 = (0.5 * (2.0 ** (13.0 / 3.0)) * math.gamma(8.0 / 3.0) / math.gamma(-5.0 / 3.0)) / i0_exact
@@ -152,6 +122,8 @@ def test_kolmogorov_profile_area_fwhm_moments_and_fft(
     simple_survey_info: SurveyInfo,
     make_workspace: Any,
     run_stage_in_workspace: Any,
+    make_scene_grid: Callable[..., Any],
+    assert_zero_shift_fft: Callable[..., None],
     convolve_pixel: bool,
 ) -> None:
     """Kolmogorov matches equal-area, FWHM, adaptive-moment, render, FFT, and pickle contracts."""
@@ -191,9 +163,9 @@ def test_kolmogorov_profile_area_fwhm_moments_and_fft(
         (128, 128, ((64, 64), (41, 83))),
         (32, 32, ((16, 16), (11, 21))),
     ]:
-        grid = _make_scene_grid(ny, nx)
+        grid = make_scene_grid(ny, nx)
         psf_fft = psf_to_fourier(model_fp, 0, grid, convolve_pixel=convolve_pixel)
-        _assert_zero_shift_fft(psf_fft, grid, impulses)
+        assert_zero_shift_fft(psf_fft, grid, impulses)
 
     # Stdlib pickle round-trip of UsePSF(Kolmogorov()) and bound RadialPSFModel
     stage = UsePSF(profile)
@@ -205,3 +177,147 @@ def test_kolmogorov_profile_area_fwhm_moments_and_fft(
     restored_direct = pickle.loads(pickle.dumps(model_fp))
     np.testing.assert_array_equal(restored_from_stage.render(0, grid_spec), img)
     np.testing.assert_array_equal(restored_direct.render(0, grid_spec), img)
+
+
+def _custom_gaussian(u: np.ndarray) -> np.ndarray:
+    """Evaluate dimensionless unit-variance Gaussian radial profile."""
+    return np.asarray(np.exp(-0.5 * u * u), dtype=np.float64)
+
+
+def _custom_gaussian_scaled(u: np.ndarray) -> np.ndarray:
+    """Evaluate unnormalized Gaussian radial profile with f(0) = 3.5."""
+    return np.asarray(3.5 * np.exp(-0.5 * u * u), dtype=np.float64)
+
+
+def _custom_moffat_25(u: np.ndarray) -> np.ndarray:
+    """Evaluate dimensionless Moffat(beta=2.5) radial profile."""
+    return np.asarray(np.exp(-2.5 * np.log1p(u * u)), dtype=np.float64)
+
+
+def _guarded_gaussian(u: np.ndarray) -> np.ndarray:
+    """Evaluate Gaussian while asserting inputs never exceed r_max=2.0."""
+    u_arr = np.asarray(u, dtype=np.float64)
+    assert bool(np.all(u_arr <= 2.0)), f"profile_fn evaluated beyond r_max=2.0: {u_arr.max()}"
+    return np.asarray(np.exp(-0.5 * u_arr * u_arr), dtype=np.float64)
+
+
+def _nonpositive_center_profile(u: np.ndarray) -> np.ndarray:
+    """Return zero at u=0 and positive Gaussian values elsewhere."""
+    return np.asarray(np.where(u == 0.0, 0.0, np.exp(-0.5 * u * u)), dtype=np.float64)
+
+
+def _flat_profile(u: np.ndarray) -> np.ndarray:
+    """Return a constant unit profile that never drops below half maximum."""
+    return np.ones_like(u, dtype=np.float64)
+
+
+def _slow_decay_profile(u: np.ndarray) -> np.ndarray:
+    """Return a slowly decaying profile with f(25) > 0.5 * f(0)."""
+    return np.asarray(1.0 / (1.0 + 0.01 * u), dtype=np.float64)
+
+
+def _negative_tail_profile(u: np.ndarray) -> np.ndarray:
+    """Return negative values for u > 1.0."""
+    return np.asarray(np.where(u > 1.0, -1e-2, np.exp(-0.5 * u * u)), dtype=np.float64)
+
+
+def _nan_profile(u: np.ndarray) -> np.ndarray:
+    """Return NaN values for u > 1.0."""
+    return np.asarray(np.where(u > 1.0, np.nan, np.exp(-0.5 * u * u)), dtype=np.float64)
+
+
+@pytest.mark.parametrize(
+    ("profile_fn", "ref_profile", "r_max"),
+    [
+        (_custom_gaussian, Gaussian(), 25.0),
+        (_custom_gaussian_scaled, Gaussian(), 25.0),
+        (_custom_moffat_25, Moffat(beta=2.5), 40.0),
+    ],
+)
+@pytest.mark.parametrize("convolve_pixel", [False, True])
+def test_radial_psf_matches_gaussian_and_moffat_oracles(
+    simple_obstable: ObsTable,
+    profile_fn: Any,
+    ref_profile: PSFProfile,
+    r_max: float,
+    convolve_pixel: bool,
+) -> None:
+    """Custom RadialPSF matches Gaussian and Moffat(2.5) oracles within rtol=1e-4."""
+    profile = RadialPSF(profile_fn, r_max=r_max)
+    assert isinstance(profile, PSFProfile)
+    model = profile.bind(simple_obstable)
+    ref_model = ref_profile.bind(simple_obstable)
+    assert isinstance(model, RadialPSFModel)
+
+    assert model.effective_area(0) == pytest.approx(ref_model.effective_area(0), rel=1e-12, abs=0.0)
+    assert model.fwhm(0) == pytest.approx(ref_model.fwhm(0), rel=1e-4, abs=0.0)
+    got_m = model.adaptive_moments(0)
+    ref_m = ref_model.adaptive_moments(0)
+    assert got_m[0] == pytest.approx(ref_m[0], rel=1e-4, abs=0.0)
+    assert got_m[1] == pytest.approx(ref_m[1], rel=1e-4, abs=0.0)
+    assert got_m[2] == 0.0
+
+    grid_spec = PSFGridSpec(shape=(31, 31), pixel_scale=0.2, oversampling=2, convolve_pixel=convolve_pixel)
+    np.testing.assert_allclose(
+        model.render(0, grid_spec), ref_model.render(0, grid_spec), rtol=1e-4, atol=0.0
+    )
+
+
+def test_radial_psf_r_max_truncation_consistency_and_pickle(
+    simple_obstable: ObsTable,
+    simple_survey_info: SurveyInfo,
+    make_workspace: Any,
+    run_stage_in_workspace: Any,
+) -> None:
+    """RadialPSF truncates strictly at r_max without probing past it and round-trips via pickle."""
+    truncated = RadialPSF(_guarded_gaussian, r_max=2.0)
+    assert truncated.profile_fn is _guarded_gaussian
+    assert truncated.r_max == 2.0
+    model = truncated.bind(simple_obstable)
+    s = model._scale(0)
+    grid_spec = PSFGridSpec(shape=(31, 31), pixel_scale=0.2, oversampling=2, convolve_pixel=False)
+    step = grid_spec.pixel_scale / grid_spec.oversampling
+    axis = (np.arange(31, dtype=np.float64) - 15.0) * step
+    r_over_s = np.hypot(axis[:, None], axis[None, :]) / s
+    assert bool(np.any(r_over_s > 2.0)) and bool(np.any(r_over_s <= 2.0))
+
+    img = model.render(0, grid_spec)
+    assert float(img.sum()) == pytest.approx(1.0, rel=0.0, abs=1e-12)
+    assert bool(np.all(img[r_over_s > 2.0] == 0.0))
+    expected_raw = np.where(r_over_s <= 2.0, np.exp(-0.5 * r_over_s * r_over_s), 0.0)
+    np.testing.assert_allclose(img, expected_raw / float(expected_raw.sum()), rtol=0.0, atol=1e-15)
+
+    # Stdlib pickle round-trip of UsePSF(RadialPSF(...)) and bound model
+    stage = UsePSF(RadialPSF(_custom_gaussian, r_max=15.0))
+    restored_stage = pickle.loads(pickle.dumps(stage))
+    work_orig = make_workspace(survey_info=simple_survey_info)
+    work_restored = make_workspace(survey_info=simple_survey_info)
+    run_stage_in_workspace(work_orig, stage)
+    run_stage_in_workspace(work_restored, restored_stage)
+    orig_model = work_orig._get_internal("psf")
+    restored_model = work_restored._get_internal("psf")
+    direct_model = pickle.loads(pickle.dumps(orig_model))
+    conv_spec = PSFGridSpec(shape=(31, 31), pixel_scale=0.2, oversampling=2, convolve_pixel=True)
+    expected_img = orig_model.render(0, conv_spec)
+    np.testing.assert_array_equal(restored_model.render(0, conv_spec), expected_img)
+    np.testing.assert_array_equal(direct_model.render(0, conv_spec), expected_img)
+
+
+def test_radial_psf_validation_errors() -> None:
+    """RadialPSF rejects non-callable profile_fn, invalid r_max, and unnormalizable profiles."""
+    with pytest.raises(TypeError):
+        RadialPSF("not_callable")  # type: ignore[arg-type]
+
+    for bad_r_max in (0.0, -1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            RadialPSF(_custom_gaussian, r_max=bad_r_max)
+
+    for bad_fn in (
+        _nonpositive_center_profile,
+        _flat_profile,
+        _slow_decay_profile,
+        _negative_tail_profile,
+        _nan_profile,
+    ):
+        with pytest.raises(ValueError):
+            RadialPSF(bad_fn, r_max=25.0)

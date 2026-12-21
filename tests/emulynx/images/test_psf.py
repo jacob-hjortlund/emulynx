@@ -14,34 +14,9 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx.exceptions import CompatibilityError
-from emulynx.images import Gaussian, Moffat, PSFProfile, RadialPSFModel, SceneGrid, UsePSF, psf_to_fourier
+from emulynx.images import Gaussian, Moffat, PSFProfile, RadialPSFModel, UsePSF, psf_to_fourier
 from emulynx.sampler import compute_psf_sigma
 from emulynx.workspace import GaussianPSFModel, PSFGridSpec
-
-
-def _make_seeing_obstable(seeing: float, *, pixel_scale: float = 0.2) -> ObsTable:
-    """Build a single-visit ObsTable with the requested seeing and pixel scale."""
-    table = pd.DataFrame(
-        {"ra": [180.0], "dec": [0.0], "time": [60000.0], "filter": ["r"], "seeing": [seeing]}
-    )
-    return ObsTable(table, pixel_scale=pixel_scale, survey_name="psf_test_survey")
-
-
-def _make_scene_grid(
-    ny: int, nx: int, *, oversampling: int = 2, native_pixel_scale: float = 0.2
-) -> SceneGrid:
-    """Build a centered even-sized SceneGrid for FFT PSF tests."""
-    return SceneGrid(
-        ra0=180.0,
-        dec0=0.0,
-        native_pixel_scale=native_pixel_scale,
-        oversampling=oversampling,
-        nx=nx,
-        ny=ny,
-        origin_i=-(nx // 2),
-        origin_j=-(ny // 2),
-        pad_native_px=0,
-    )
 
 
 def _eval_gaussian(u: np.ndarray) -> np.ndarray:
@@ -148,10 +123,15 @@ def test_moffat_rejects_invalid_beta(bad_beta: Any) -> None:
     ],
 )
 def test_exact_gaussian_radial_model_matches_erf_oracle(
-    seeing: float, convolve_pixel: bool, oversampling: int, tol: float, expect_wings: bool
+    make_seeing_obstable: Callable[..., ObsTable],
+    seeing: float,
+    convolve_pixel: bool,
+    oversampling: int,
+    tol: float,
+    expect_wings: bool,
 ) -> None:
     """Exact Gaussian RadialPSFModel matches GaussianPSFModel erf oracle across q=5, q=9, and wings."""
-    obstable = _make_seeing_obstable(seeing, pixel_scale=0.2)
+    obstable = make_seeing_obstable(seeing, pixel_scale=0.2)
     radial = RadialPSFModel(
         obstable,
         eval_fn=_eval_gaussian,
@@ -181,9 +161,9 @@ def test_exact_gaussian_radial_model_matches_erf_oracle(
     assert float(np.max(np.abs(radial_img - gauss_img))) < tol
 
 
-def test_moffat_large_beta_approaches_gaussian() -> None:
+def test_moffat_large_beta_approaches_gaussian(make_seeing_obstable: Callable[..., ObsTable]) -> None:
     """Gaussian-limit sanity check: Moffat(beta=1e4) approaches GaussianPSFModel."""
-    obstable = _make_seeing_obstable(0.8, pixel_scale=0.2)
+    obstable = make_seeing_obstable(0.8, pixel_scale=0.2)
     grid_spec = PSFGridSpec(
         shape=(32, 32), pixel_scale=0.2, oversampling=2, convolve_pixel=True, center_offset=(0.04, -0.07)
     )
@@ -202,10 +182,13 @@ def test_moffat_large_beta_approaches_gaussian() -> None:
     ],
 )
 def test_moffat_render_matches_high_order_gl_oracle(
-    seeing: float, oversampling: int, shape: tuple[int, int]
+    make_seeing_obstable: Callable[..., ObsTable],
+    seeing: float,
+    oversampling: int,
+    shape: tuple[int, int],
 ) -> None:
     """Moffat(beta=2.5) matches an independent full-grid q=20 Gauss-Legendre oracle to <1e-8."""
-    obstable = _make_seeing_obstable(seeing, pixel_scale=0.2)
+    obstable = make_seeing_obstable(seeing, pixel_scale=0.2)
     model = Moffat(beta=2.5).bind(obstable)
     grid_spec = PSFGridSpec(shape=shape, pixel_scale=0.2, oversampling=oversampling, convolve_pixel=True)
 
@@ -281,29 +264,6 @@ def test_use_psf_stage_workspace_compatibility_and_pickle(
     np.testing.assert_array_equal(restored_direct.render(1, grid_spec), expected_render)
 
 
-def _assert_zero_shift_fft(
-    psf_fft: np.ndarray,
-    grid: SceneGrid,
-    impulses: tuple[tuple[int, int], ...],
-) -> None:
-    """Assert read-only complex128 unit-DC zero-shift FFT across impulse positions."""
-    assert psf_fft.dtype == np.complex128
-    assert psf_fft.shape == (grid.ny, grid.nx // 2 + 1)
-    assert not psf_fft.flags.writeable
-    assert psf_fft[0, 0] == pytest.approx(1.0 + 0j, abs=1e-12)
-    assert float(np.max(np.abs(psf_fft.imag))) < 1e-12
-    for j0, i0 in impulses:
-        delta = np.zeros(grid.shape, dtype=np.float64)
-        delta[j0, i0] = 1.0
-        conv = np.fft.irfft2(np.fft.rfft2(delta) * psf_fft, s=grid.shape)
-        assert np.unravel_index(int(np.argmax(conv)), conv.shape) == (j0, i0)
-        assert float(conv.sum()) == pytest.approx(1.0, abs=1e-12)
-        dj = (np.arange(grid.ny, dtype=np.float64) - j0 + grid.ny // 2) % grid.ny - grid.ny // 2
-        di = (np.arange(grid.nx, dtype=np.float64) - i0 + grid.nx // 2) % grid.nx - grid.nx // 2
-        assert abs(float(np.sum(conv * dj[:, None]))) < 1e-12
-        assert abs(float(np.sum(conv * di[None, :]))) < 1e-12
-
-
 @pytest.mark.parametrize("profile", [Gaussian(), Moffat(beta=2.5)])
 @pytest.mark.parametrize(
     ("ny", "nx", "convolve_pixel", "impulses"),
@@ -314,6 +274,9 @@ def _assert_zero_shift_fft(
     ],
 )
 def test_psf_to_fourier_zero_centroid_shift_and_dc_gain(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_scene_grid: Callable[..., Any],
+    assert_zero_shift_fft: Callable[..., None],
     profile: PSFProfile,
     ny: int,
     nx: int,
@@ -321,19 +284,24 @@ def test_psf_to_fourier_zero_centroid_shift_and_dc_gain(
     impulses: tuple[tuple[int, int], ...],
 ) -> None:
     """psf_to_fourier preserves unit DC gain and <1e-12 px shift on square and non-square grids."""
-    psf = profile.bind(_make_seeing_obstable(0.8))
-    grid = _make_scene_grid(ny, nx)
+    psf = profile.bind(make_seeing_obstable(0.8))
+    grid = make_scene_grid(ny, nx)
     psf_fft = psf_to_fourier(psf, 0, grid, convolve_pixel=convolve_pixel)
-    _assert_zero_shift_fft(psf_fft, grid, impulses)
+    assert_zero_shift_fft(psf_fft, grid, impulses)
 
 
 @pytest.mark.parametrize("profile", [Gaussian(), Moffat(beta=2.5)])
-def test_psf_to_fourier_clamps_support_on_compact_grid(profile: PSFProfile) -> None:
+def test_psf_to_fourier_clamps_support_on_compact_grid(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_scene_grid: Callable[..., Any],
+    assert_zero_shift_fft: Callable[..., None],
+    profile: PSFProfile,
+) -> None:
     """Compact even grid clamps odd PSF stamp to <= min(ny, nx) - 1 for auto and explicit sizes."""
-    psf = profile.bind(_make_seeing_obstable(1.2))
-    grid = _make_scene_grid(32, 32)
+    psf = profile.bind(make_seeing_obstable(1.2))
+    grid = make_scene_grid(32, 32)
     psf_fft = psf_to_fourier(psf, 0, grid, convolve_pixel=True)
-    _assert_zero_shift_fft(psf_fft, grid, ((16, 16), (11, 21)))
+    assert_zero_shift_fft(psf_fft, grid, ((16, 16), (11, 21)))
     np.testing.assert_array_equal(
         psf_fft, psf_to_fourier(psf, 0, grid, convolve_pixel=True, stamp_half_px=15)
     )
@@ -343,9 +311,14 @@ def test_psf_to_fourier_clamps_support_on_compact_grid(profile: PSFProfile) -> N
 
 
 @pytest.mark.parametrize(("bad_half", "exc_type"), [(0, ValueError), (True, TypeError)])
-def test_psf_to_fourier_rejects_invalid_stamp_half_px(bad_half: Any, exc_type: type[Exception]) -> None:
+def test_psf_to_fourier_rejects_invalid_stamp_half_px(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_scene_grid: Callable[..., Any],
+    bad_half: Any,
+    exc_type: type[Exception],
+) -> None:
     """psf_to_fourier rejects non-positive and boolean stamp_half_px."""
-    psf = Gaussian().bind(_make_seeing_obstable(0.8))
-    grid = _make_scene_grid(32, 32)
+    psf = Gaussian().bind(make_seeing_obstable(0.8))
+    grid = make_scene_grid(32, 32)
     with pytest.raises(exc_type):
         psf_to_fourier(psf, 0, grid, stamp_half_px=bad_half)

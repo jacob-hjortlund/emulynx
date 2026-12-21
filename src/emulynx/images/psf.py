@@ -12,8 +12,8 @@ from pathlib import Path
 import numpy as np
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
-from numpy.typing import NDArray
-from scipy import integrate
+from numpy.typing import ArrayLike, NDArray
+from scipy import integrate, optimize
 
 from .._validation import require_float, require_int
 from ..exceptions import CompatibilityError
@@ -28,6 +28,7 @@ __all__ = [
     "Kolmogorov",
     "Moffat",
     "PSFProfile",
+    "RadialPSF",
     "RadialPSFModel",
     "UsePSF",
     "psf_to_fourier",
@@ -35,6 +36,7 @@ __all__ = [
 
 _ADAPTIVE_MOMENT_RTOL: float = 1e-11
 _ADAPTIVE_MOMENT_MAX_ITER: int = 250
+_RADIAL_PROBE_POINTS: int = 65
 
 
 def _solve_radial_adaptive_moment(
@@ -129,6 +131,31 @@ def _moffat_c_m(beta: float) -> float:
 def _kolmogorov_c_m() -> float:
     """Return the cached dimensionless adaptive moment ``c_M`` for ``Kolmogorov``."""
     return _solve_radial_adaptive_moment(lambda u: float(eval_kolmogorov(u)), 75.0)
+
+
+class _TruncatedRadialEval:
+    """Picklable radial evaluator normalized by ``f0`` and truncated to zero for ``u > r_max``."""
+
+    def __init__(
+        self,
+        profile_fn: Callable[[NDArray[np.float64]], ArrayLike],
+        f0: float,
+        r_max: float,
+    ) -> None:
+        self._profile_fn = profile_fn
+        self._f0 = f0
+        self._r_max = r_max
+
+    def __call__(self, u: ArrayLike) -> NDArray[np.float64]:
+        u_arr = np.asarray(u, dtype=np.float64)
+        inside = u_arr <= self._r_max
+        if not bool(np.any(inside)):
+            return np.zeros(u_arr.shape, dtype=np.float64)
+        safe_u = np.where(inside, u_arr, 0.0)
+        raw = np.asarray(self._profile_fn(safe_u), dtype=np.float64)
+        if raw.shape != u_arr.shape:
+            raise ValueError(f"RadialPSF profile_fn must return shape {u_arr.shape}, got {raw.shape}.")
+        return np.asarray(np.where(inside, raw / self._f0, 0.0), dtype=np.float64)
 
 
 class PSFProfile(ABC):
@@ -404,6 +431,143 @@ class Kolmogorov(PSFProfile):
             c_a=KOLMOGOROV_C_A,
             u_hm=kolmogorov_u_hm(),
             c_m=_kolmogorov_c_m(),
+        )
+
+
+class RadialPSF(PSFProfile):
+    """Equal-effective-area circular PSF built from a custom radial callable.
+
+    Normalizes ``profile_fn(u)`` by ``profile_fn(0.0)`` and truncates strictly to
+    ``0.0`` for dimensionless radii ``u > r_max`` without invoking ``profile_fn``
+    outside ``[0, r_max]``. Effective-area constant ``c_A = I_1^2 / I_2``,
+    half-maximum radius ``u_hm``, and adaptive-moment constant ``c_M`` are solved
+    eagerly at construction time so :meth:`bind` is O(1).
+
+    Parameters
+    ----------
+    profile_fn : callable
+        Stdlib-picklable top-level callable mapping a ``float64`` ndarray of
+        dimensionless radii ``u >= 0`` to finite non-negative radial intensities
+        of matching shape, with ``profile_fn(0.0) > 0`` and
+        ``profile_fn(r_max) < 0.5 * profile_fn(0.0)``.
+    r_max : float, default 25.0
+        Dimensionless truncation radius ``u_max = r_max / s`` (> 0, finite).
+
+    Raises
+    ------
+    TypeError
+        If ``profile_fn`` is not callable.
+    ValueError
+        If ``r_max`` is non-positive, non-finite, or boolean; if ``profile_fn``
+        returns mismatched shapes, non-finite values, or negative values on
+        ``[0, r_max]``; if ``profile_fn(0.0) <= 0`` or
+        ``profile_fn(r_max) >= 0.5 * profile_fn(0.0)``; or if the derived
+        effective-area or adaptive-moment constants fail to converge.
+    """
+
+    def __init__(
+        self,
+        profile_fn: Callable[[NDArray[np.float64]], ArrayLike],
+        *,
+        r_max: float = 25.0,
+    ) -> None:
+        if not callable(profile_fn):
+            raise TypeError(f"RadialPSF profile_fn must be callable, got {type(profile_fn).__name__}.")
+        r_max_val = require_float(r_max, name="r_max", min_val=0.0, strict_min=True)
+
+        probe_u = np.linspace(0.0, r_max_val, _RADIAL_PROBE_POINTS, dtype=np.float64)
+        probe_vals = np.asarray(profile_fn(probe_u), dtype=np.float64)
+        if probe_vals.shape != probe_u.shape:
+            raise ValueError(
+                f"RadialPSF profile_fn must return shape {probe_u.shape}, got {probe_vals.shape}."
+            )
+        if not bool(np.all(np.isfinite(probe_vals))) or bool(np.any(probe_vals < 0.0)):
+            raise ValueError("RadialPSF profile_fn must return finite non-negative values on [0, r_max].")
+
+        f0 = float(probe_vals[0])
+        if f0 <= 0.0:
+            raise ValueError(f"RadialPSF profile_fn(0.0) must be > 0, got {f0}.")
+        f_end = float(probe_vals[-1])
+        if f_end >= 0.5 * f0:
+            raise ValueError(
+                f"RadialPSF profile_fn(r_max)={f_end} must be < 0.5 * profile_fn(0.0)={0.5 * f0}."
+            )
+
+        eval_fn = _TruncatedRadialEval(profile_fn, f0, r_max_val)
+
+        def _eval_scalar(u: float) -> float:
+            val = float(eval_fn(np.array([u], dtype=np.float64))[0])
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"RadialPSF profile_fn returned invalid value {val} at u={u}.")
+            return val
+
+        norm_vals = probe_vals / f0
+        idx = int(np.flatnonzero(norm_vals <= 0.5)[0])
+        if float(norm_vals[idx]) == 0.5:
+            u_hm = float(probe_u[idx])
+        else:
+            u_hm = float(
+                optimize.brentq(
+                    lambda u: _eval_scalar(u) - 0.5,
+                    float(probe_u[idx - 1]),
+                    float(probe_u[idx]),
+                    xtol=1e-12,
+                    rtol=1e-12,
+                )
+            )
+
+        i1, _ = integrate.quad(
+            lambda u: u * _eval_scalar(u), 0.0, r_max_val, epsabs=0.0, epsrel=1e-11, limit=200
+        )
+        i2, _ = integrate.quad(
+            lambda u: u * (_eval_scalar(u) ** 2), 0.0, r_max_val, epsabs=0.0, epsrel=1e-11, limit=200
+        )
+        i1 = 2.0 * math.pi * i1
+        i2 = 2.0 * math.pi * i2
+        c_a = (i1 * i1) / i2 if (math.isfinite(i2) and i2 > 0.0) else math.nan
+        if not (math.isfinite(i1) and i1 > 0.0 and math.isfinite(c_a) and c_a > 0.0):
+            raise ValueError("RadialPSF integrals must yield finite positive c_A.")
+
+        c_m = _solve_radial_adaptive_moment(
+            _eval_scalar, r_max_val, init_c_m=(u_hm * u_hm) / (2.0 * math.log(2.0))
+        )
+
+        self._profile_fn = profile_fn
+        self._r_max = r_max_val
+        self._eval_fn = eval_fn
+        self._c_a = c_a
+        self._u_hm = u_hm
+        self._c_m = c_m
+
+    @property
+    def profile_fn(self) -> Callable[[NDArray[np.float64]], ArrayLike]:
+        """Return the user-supplied radial profile callable."""
+        return self._profile_fn
+
+    @property
+    def r_max(self) -> float:
+        """Return the dimensionless truncation radius ``r_max``."""
+        return self._r_max
+
+    def bind(self, obstable: ObsTable) -> RadialPSFModel:
+        """Bind this custom radial PSF profile to ``obstable``.
+
+        Parameters
+        ----------
+        obstable : ObsTable
+            Survey observation table supplying visit PSF width metadata.
+
+        Returns
+        -------
+        RadialPSFModel
+            Equal-effective-area custom radial PSF model bound to ``obstable``.
+        """
+        return RadialPSFModel(
+            obstable,
+            eval_fn=self._eval_fn,
+            c_a=self._c_a,
+            u_hm=self._u_hm,
+            c_m=self._c_m,
         )
 
 
