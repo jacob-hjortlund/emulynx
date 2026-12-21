@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from .grid import build_scene_grid as build_scene_grid
     from .grid import compute_scene_reference as compute_scene_reference
     from .psf import Gaussian as Gaussian
+    from .psf import Kolmogorov as Kolmogorov
     from .psf import Moffat as Moffat
     from .psf import PSFProfile as PSFProfile
     from .psf import RadialPSFModel as RadialPSFModel
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Gaussian": (".psf", "Gaussian"),
     "ImagePlane": (".grid", "ImagePlane"),
+    "Kolmogorov": (".psf", "Kolmogorov"),
     "Moffat": (".psf", "Moffat"),
     "PSFProfile": (".psf", "PSFProfile"),
     "RadialPSFModel": (".psf", "RadialPSFModel"),

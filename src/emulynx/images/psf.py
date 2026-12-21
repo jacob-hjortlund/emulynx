@@ -20,10 +20,12 @@ from ..exceptions import CompatibilityError
 from ..sampler import check_psf_sigma_compatibility
 from ..stages import PSFStage
 from ..workspace import GaussianPSFModel, PSFGridSpec, PSFModel, Workspace
+from ._kolmogorov import KOLMOGOROV_C_A, eval_kolmogorov, kolmogorov_u_hm
 from .grid import PSF_SUPPORT_SIGMA_MULTIPLIER, SceneGrid
 
 __all__ = [
     "Gaussian",
+    "Kolmogorov",
     "Moffat",
     "PSFProfile",
     "RadialPSFModel",
@@ -121,6 +123,12 @@ def _moffat_c_m(beta: float) -> float:
         math.inf,
         init_c_m=1.0 / (2.0 * beta - 1.0),
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _kolmogorov_c_m() -> float:
+    """Return the cached dimensionless adaptive moment ``c_M`` for ``Kolmogorov``."""
+    return _solve_radial_adaptive_moment(lambda u: float(eval_kolmogorov(u)), 75.0)
 
 
 class PSFProfile(ABC):
@@ -364,6 +372,38 @@ class Moffat(PSFProfile):
             c_a=c_a,
             u_hm=u_hm,
             c_m=_moffat_c_m(beta),
+        )
+
+
+@dataclass(frozen=True)
+class Kolmogorov(PSFProfile):
+    """Equal-effective-area circular Kolmogorov atmospheric PSF profile.
+
+    Evaluates a cached Hankel transform of the Kolmogorov optical transfer
+    function ``exp(-k^(5/3))`` spliced continuously at ``u = 75`` onto the
+    asymptotic ``u^(-11/3)`` power-law tail, with Parseval-exact effective-area
+    constant ``c_A = 10 * pi * 2^(6/5) / (3 * Gamma(6/5))``.
+    """
+
+    def bind(self, obstable: ObsTable) -> RadialPSFModel:
+        """Bind this Kolmogorov profile to ``obstable``.
+
+        Parameters
+        ----------
+        obstable : ObsTable
+            Survey observation table supplying visit PSF width metadata.
+
+        Returns
+        -------
+        RadialPSFModel
+            Equal-effective-area Kolmogorov PSF model bound to ``obstable``.
+        """
+        return RadialPSFModel(
+            obstable,
+            eval_fn=eval_kolmogorov,
+            c_a=KOLMOGOROV_C_A,
+            u_hm=kolmogorov_u_hm(),
+            c_m=_kolmogorov_c_m(),
         )
 
 
