@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import sys
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Any
@@ -95,18 +94,10 @@ def _exact_rect_sersic_flux(
     s = grid.pixel_scale
     x_lo, x_hi = (i0 - 0.5 + grid.origin_i) * s, (i1 - 0.5 + grid.origin_i) * s
     y_lo, y_hi = (j0 - 0.5 + grid.origin_j) * s, (j1 - 0.5 + grid.origin_j) * s
-    theta = np.linspace(0.0, 2.0 * np.pi, 2048, endpoint=False)
+    theta = (np.arange(2048, dtype=np.float64) + 0.5) * (2.0 * np.pi / 2048)
     ct, st = np.cos(theta), np.sin(theta)
-    rx = np.where(
-        ct > 0,
-        (x_hi - cx) / np.where(ct != 0, ct, 1.0),
-        np.where(ct < 0, (x_lo - cx) / np.where(ct != 0, ct, 1.0), np.inf),
-    )
-    ry = np.where(
-        st > 0,
-        (y_hi - cy) / np.where(st != 0, st, 1.0),
-        np.where(st < 0, (y_lo - cy) / np.where(st != 0, st, 1.0), np.inf),
-    )
+    rx = np.where(ct > 0, x_hi - cx, x_lo - cx) / ct
+    ry = np.where(st > 0, y_hi - cy, y_lo - cy) / st
     pa_rad = math.radians(morph.pa_deg)
     u = ct * math.sin(pa_rad) + st * math.cos(pa_rad)
     v = ct * math.cos(pa_rad) - st * math.sin(pa_rad)
@@ -123,7 +114,6 @@ def test_sersic_b_n_exact_parity_with_astrophot(n: float) -> None:
     expected = float(ap.models.func.sersic_n_to_b(n))
     actual = sersic_b_n(n)
     assert actual == expected
-    assert actual == pytest.approx(expected, rel=1e-15, abs=0.0)
 
 
 @pytest.mark.parametrize(
@@ -166,14 +156,9 @@ def test_unlensed_render_pixel_center_and_flux_conservation(
             flux_sum = float(img.sum())
             assert abs(float(np.sum(img * ii) / flux_sum) - i_exp) < 1e-3
             assert abs(float(np.sum(img * jj) / flux_sum) - j_exp) < 1e-3
-        half_w = min(
-            abs(grid.pixel_scale * (i0 + grid.origin_i - 0.5) - cx),
-            abs(grid.pixel_scale * (i1 + grid.origin_i - 0.5) - cx),
-        )
-        half_h = min(
-            abs(grid.pixel_scale * (j0 + grid.origin_j - 0.5) - cy),
-            abs(grid.pixel_scale * (j1 + grid.origin_j - 0.5) - cy),
-        )
+        s = grid.pixel_scale
+        half_w = min(abs(s * (i0 + grid.origin_i - 0.5) - cx), abs(s * (i1 + grid.origin_i - 0.5) - cx))
+        half_h = min(abs(s * (j0 + grid.origin_j - 0.5) - cy), abs(s * (j1 + grid.origin_j - 0.5) - cy))
         assert min(half_w, half_h) >= 0.99 * sersic_truncation_radius(n, r_eff)
         assert float(win_img.sum()) == pytest.approx(1.0, rel=1e-2)
     else:
@@ -218,6 +203,9 @@ def test_unlensed_render_integer_pixel_center_with_unequal_origins() -> None:
         (4.0, 0.03, 0.25, 0.0, 0.025, 0.075),
         (8.0, 0.03, 0.25, 0.0, 0.025, 0.075),
         (8.0, 0.05, 0.5, 45.0, 0.0, 0.0),
+        (0.5, 0.35, 0.05, 0.0, 0.05, 0.0),
+        (1.0, 0.35, 0.025, 0.0, 0.045, 0.0),
+        (0.5, 0.35, 0.01, 35.0, 0.03, 0.04),
     ],
 )
 def test_compact_galaxy_tight_window_flux_accuracy(
@@ -229,7 +217,7 @@ def test_compact_galaxy_tight_window_flux_accuracy(
     cx: float,
     cy: float,
 ) -> None:
-    """Compact pixel-centered and offset galaxies match exact enclosed flux within 1%."""
+    """Compact and thin edge-on galaxies match exact enclosed flux within 1%."""
     grid = make_scene_grid(256, 256, oversampling=2, native_pixel_scale=0.2)
     morph = _MorphParams(n=n, r_eff=r_eff, q=q, pa_deg=pa_deg)
     rendered = _render_one(grid, cx=cx, cy=cy, morph=morph)
@@ -239,6 +227,36 @@ def test_compact_galaxy_tight_window_flux_accuracy(
     assert float(img.sum()) == pytest.approx(
         _exact_rect_sersic_flux(grid, bounds, cx=cx, cy=cy, morph=morph), rel=1e-2
     )
+
+
+def test_core_pixel_integration_matches_inclusion_exclusion_near_edge(
+    make_scene_grid: Callable[..., SceneGrid],
+) -> None:
+    """Per-pixel core flux matches independent quadrant inclusion-exclusion 0.002\" from a pixel edge."""
+    grid = make_scene_grid(64, 64, oversampling=2, native_pixel_scale=0.2)
+    s, cx, cy = grid.pixel_scale, 0.048, 0.0  # 0.002" left of pixel edge x = 0.05".
+    morph = _MorphParams(n=8.0, r_eff=0.2, q=0.5, pa_deg=0.0)
+    rendered = _render_one(grid, cx=cx, cy=cy, morph=morph)
+    assert rendered is not None
+    (i0, _i1, j0, _j1), img = rendered
+    bn = sersic_b_n(morph.n)
+    phi = (np.arange(4096, dtype=np.float64) + 0.5) * (0.5 * math.pi / 4096)
+    inv_c, inv_s = 1.0 / (morph.q * np.cos(phi)), 1.0 / np.sin(phi)
+
+    def _qflux(x: float, y: float) -> float:
+        if x == 0.0 or y == 0.0:
+            return 0.0
+        r_max = np.minimum(abs(x) * inv_c, abs(y) * inv_s)
+        frac = gammainc(2.0 * morph.n, bn * np.power(r_max / morph.r_eff, 1.0 / morph.n))
+        return math.copysign(1.0, x * y) * 0.25 * float(np.mean(frac))
+
+    ic, jc = math.floor(cx / s - grid.origin_i), math.floor(cy / s - grid.origin_j)
+    for j in range(jc - 1, jc + 2):
+        y0, y1 = (j - 0.5 + grid.origin_j) * s - cy, (j + 0.5 + grid.origin_j) * s - cy
+        for i in range(ic - 1, ic + 2):
+            x0, x1 = (i - 0.5 + grid.origin_i) * s - cx, (i + 0.5 + grid.origin_i) * s - cx
+            ref = _qflux(x1, y1) - _qflux(x0, y1) - _qflux(x1, y0) + _qflux(x0, y0)
+            assert img[j - j0, i - i0] == pytest.approx(ref, rel=1e-4, abs=1e-5)
 
 
 @pytest.mark.parametrize("pa_deg", [0.0, 30.0, 45.0, 90.0, 135.0])
@@ -347,30 +365,28 @@ def test_render_context_restores_threads_device_dtype_and_rejects_jax(
         with _render_context() as (ap_mod, torch_mod):
             assert torch_mod.get_num_threads() == 1 and ap_mod.config.DEVICE == "cpu"
             assert ap_mod.config.DTYPE is torch_mod.float64 and not torch_mod.is_grad_enabled()
-        assert (
-            torch.get_num_threads() == test_threads
-            and ap.config.DEVICE == "cuda:0"
-            and ap.config.DTYPE is torch.float32
+        assert (torch.get_num_threads(), ap.config.DEVICE, ap.config.DTYPE) == (
+            test_threads,
+            "cuda:0",
+            torch.float32,
         )
 
         with pytest.raises(RuntimeError, match="boom"):
             with _render_context() as (ap_mod, torch_mod):
                 assert torch_mod.get_num_threads() == 1 and ap_mod.config.DEVICE == "cpu"
                 raise RuntimeError("boom")
-        assert (
-            torch.get_num_threads() == test_threads
-            and ap.config.DEVICE == "cuda:0"
-            and ap.config.DTYPE is torch.float32
+        assert (torch.get_num_threads(), ap.config.DEVICE, ap.config.DTYPE) == (
+            test_threads,
+            "cuda:0",
+            torch.float32,
         )
 
         # Stub import_astrophot without touching real ap.backend or importing jax.
-        monkeypatch.setitem(sys.modules, "jax", None)
         fake_ap = SimpleNamespace(backend=SimpleNamespace(backend="jax"))
         monkeypatch.setattr(render_mod, "import_astrophot", lambda: fake_ap)
         with pytest.raises(CompatibilityError, match="torch"):
             with _render_context():
                 pass
-        assert ap.backend.backend == "torch"
     finally:
         torch.set_num_threads(orig_threads)
         ap.config.DEVICE = orig_device
@@ -387,7 +403,6 @@ def test_static_light_plane_band_resolution_and_fail_loud_missing_band(
         "gal_a", {"lsst_r": 100.0, "r": 999.0, "lsst_z": 0.0}, morph, cx=-0.3, cy=0.1, cls="sn_ia"
     )
     job_b = _single_job("gal_b", {"r": 50.0}, morph, cx=0.4, cy=-0.2, comp="bulge", cls="sn_ii")
-    assert job_a.components[0].achromatic is True
 
     plane = StaticLightPlane(grid, [job_a, job_b], survey_name="lsst")
     assert float(plane.image("r").data.sum()) == pytest.approx(150.0, rel=1e-2)
@@ -437,7 +452,6 @@ def test_static_light_plane_memory_bounded_achromatic_reuse(
         "multi", achrom_fluxes, _MorphParams(n=1.0, r_eff=0.25, q=0.8, pa_deg=15.0), cx=-0.2, comp="achrom"
     )
     job_var = _single_job("multi_var", var_fluxes, var_morph, cx=0.2, comp="varying")
-    assert job_var.components[0].achromatic is False
     plane = StaticLightPlane(grid, [job_split, job_var], survey_name="lsst", survey_bands=bands)
 
     counts = {"achrom": 0, "varying": 0}

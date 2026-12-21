@@ -18,19 +18,25 @@ from ._optional import import_astrophot, import_torch
 from ._sersic import sersic_b_n, sersic_truncation_radius, sersic_unit_flux_ie
 from .grid import ImagePlane, SceneGrid
 
-_AP_SAMPLING_MODE: str = "simpsons"
-_AP_INTEGRATE_MODE: str = "bright"
-_AP_INTEGRATE_MAX_DEPTH: int = 3
 _AP_INTEGRATE_FRACTION: float = 0.05
-_AP_INTEGRATE_MIN_REFINED_PX: float = 16.0
-_AP_INTEGRATE_GRIDDING: int = 5
-_AP_INTEGRATE_QUAD_ORDER: int = 3
-_AP_SOFTENING_ARCSEC: float = 1e-3
-_AP_SOFTENING_RE_FRAC: float = 1e-4
+# Floor integrate_fraction so >=16 pixels reach depth-2 5x5 refinement (n_px * f^2 >= 16).
+_AP_MIN_DEPTH2_REFINED_PX: float = 16.0
+_THIN_MINOR_AXIS_PX: float = 0.5
+_RIDGE_HALF_WIDTH_PX: float = 1.5
 _POLAR_GL_ORDER: int = 16
-_GL_NODES, _GL_WEIGHTS = roots_legendre(_POLAR_GL_ORDER)
-_POLAR_GL_T: NDArray[np.float64] = np.asarray(0.5 * (_GL_NODES + 1.0), dtype=np.float64)
-_POLAR_GL_W: NDArray[np.float64] = np.asarray(0.5 * _GL_WEIGHTS, dtype=np.float64)
+_AP_SERSIC_KWARGS: dict[str, Any] = {
+    "psf_convolve": False,
+    "sampling_mode": "simpsons",
+    "integrate_mode": "bright",
+    "integrate_max_depth": 3,
+    "integrate_gridding": 5,
+    "integrate_quad_order": 3,
+    "softening": 1e-3,
+}
+_gl_x, _gl_w = roots_legendre(_POLAR_GL_ORDER)
+_POLAR_GL_T: NDArray[np.float64] = np.asarray(0.5 * (_gl_x + 1.0), dtype=np.float64)
+_POLAR_GL_W: NDArray[np.float64] = np.asarray(0.5 * _gl_w, dtype=np.float64)
+del _gl_x, _gl_w
 
 
 @dataclass(frozen=True)
@@ -50,11 +56,6 @@ class _ComponentJob:
     name: str
     fluxes: Mapping[str, float]
     morph: _MorphParams | Mapping[str, _MorphParams]
-
-    @property
-    def achromatic(self) -> bool:
-        """Return True when morphology is band-independent across all bands."""
-        return isinstance(self.morph, _MorphParams)
 
 
 @dataclass(frozen=True)
@@ -79,9 +80,7 @@ def _render_context() -> Iterator[tuple[Any, Any]]:
         raise CompatibilityError(
             f"StaticLight requires CASKADE_BACKEND='torch' (AstroPhot backend == 'torch'), got {backend!r}."
         )
-    prev_threads = torch.get_num_threads()
-    prev_device = ap.config.DEVICE
-    prev_dtype = ap.config.DTYPE
+    prev_threads, prev_device, prev_dtype = torch.get_num_threads(), ap.config.DEVICE, ap.config.DTYPE
     try:
         torch.set_num_threads(1)
         ap.config.DEVICE = "cpu"
@@ -97,10 +96,9 @@ def _render_context() -> Iterator[tuple[Any, Any]]:
 def _make_target_image(ap: Any, grid: SceneGrid) -> Any:
     """Construct a zero-filled AstroPhot TargetImage matching ``grid``'s 0-based WCS."""
     s = grid.pixel_scale
-    cd = np.array([[s, 0.0], [0.0, s]], dtype=np.float64)
     return ap.TargetImage(
         data=np.zeros(grid.shape, dtype=np.float64),
-        CD=cd,
+        CD=np.array([[s, 0.0], [0.0, s]], dtype=np.float64),
         crpix=(-grid.origin_i, -grid.origin_j),
     )
 
@@ -115,8 +113,7 @@ def _compute_unlensed_window(
     """Return clamped half-open ``(i0, i1, j0, j1)`` bounds covering the Sersic truncation box."""
     r_trunc = sersic_truncation_radius(n, r_eff)
     s = grid.pixel_scale
-    nx_f = float(grid.nx)
-    ny_f = float(grid.ny)
+    nx_f, ny_f = float(grid.nx), float(grid.ny)
     # Pixel index i spans [i - 0.5, i + 0.5]; clamp floats before floor/ceil to avoid overflow.
     i_lo = min(max((cx - r_trunc) / s - grid.origin_i + 0.5, 0.0), nx_f)
     i_hi = min(max((cx + r_trunc) / s - grid.origin_i + 0.5, 0.0), nx_f)
@@ -135,7 +132,7 @@ def _core_pixel_bounds(
     cx: float,
     cy: float,
 ) -> tuple[int, int, int, int] | None:
-    """Return bounds of central pixels within 1 pixel of ``(cx, cy)`` clamped to ``bounds``."""
+    """Return clamped 3x3/4x4 core pixel bounds around ``(cx, cy)`` leaving at least 1.5 px margin."""
     i0, i1, j0, j1 = bounds
     s = grid.pixel_scale
     ic = cx / s - grid.origin_i
@@ -149,22 +146,13 @@ def _core_pixel_bounds(
     return (ci0, ci1, cj0, cj1)
 
 
-def _integrate_sersic_core_pixels(
-    grid: SceneGrid,
-    bounds: tuple[int, int, int, int],
-    *,
-    cx: float,
-    cy: float,
-    morph: _MorphParams,
+def _integrate_sersic_pixels(
+    grid: SceneGrid, ii: NDArray[np.intp], jj: NDArray[np.intp], cx: float, cy: float, morph: _MorphParams
 ) -> NDArray[np.float64]:
-    """Integrate a unit-flux elliptical Sersic profile over a pixel block via polar Green's theorem."""
-    i0, i1, j0, j1 = bounds
+    """Integrate a unit-flux elliptical Sersic profile over pixels ``(ii, jj)`` via polar Green's theorem."""
     s = grid.pixel_scale
-    nx_c, ny_c = i1 - i0, j1 - j0
-    x0_arr = (np.arange(i0, i1, dtype=np.float64) - 0.5 + grid.origin_i) * s
-    y0_arr = (np.arange(j0, j1, dtype=np.float64) - 0.5 + grid.origin_j) * s
-    xs0 = np.broadcast_to(x0_arr[None, :] - cx, (ny_c, nx_c))
-    ys0 = np.broadcast_to(y0_arr[:, None] - cy, (ny_c, nx_c))
+    xs0 = (ii.astype(np.float64) - 0.5 + grid.origin_i) * s - cx
+    ys0 = (jj.astype(np.float64) - 0.5 + grid.origin_j) * s - cy
     dx = np.stack((xs0, xs0 + s, xs0 + s, xs0), axis=-1)
     dy = np.stack((ys0, ys0, ys0 + s, ys0 + s), axis=-1)
 
@@ -177,18 +165,12 @@ def _integrate_sersic_core_pixels(
     elen = np.hypot(ex, ey)
     cross = u * by - v * bx
     active = np.abs(cross) > 1e-14 * elen * (np.hypot(u, v) + np.hypot(bx, by))
-    if not np.any(active):
-        return np.zeros((ny_c, nx_c), dtype=np.float64)
 
-    ax_a, ay_a = u[active], v[active]
-    bx_a, by_a = bx[active], by[active]
-    ex_a, ey_a = ex[active], ey[active]
-    elen_a = elen[active]
-    cross_a = cross[active]
+    elen_a, cross_a = elen[active], cross[active]
     d = np.abs(cross_a) / elen_a
-    tx, ty = ex_a / elen_a, ey_a / elen_a
-    alpha_a = np.arctan2(ax_a * tx + ay_a * ty, d)
-    alpha_b = np.arctan2(bx_a * tx + by_a * ty, d)
+    tx, ty = ex[active] / elen_a, ey[active] / elen_a
+    alpha_a = np.arctan2(u[active] * tx + v[active] * ty, d)
+    alpha_b = np.arctan2(bx[active] * tx + by[active] * ty, d)
     dalpha = alpha_b - alpha_a
     alpha = alpha_a[:, None] + dalpha[:, None] * _POLAR_GL_T[None, :]
     r = d[:, None] / np.cos(alpha)
@@ -197,6 +179,31 @@ def _integrate_sersic_core_pixels(
     edge_vals = np.zeros_like(cross)
     edge_vals[active] = np.sign(cross_a) * (dalpha / (2.0 * math.pi)) * (frac @ _POLAR_GL_W)
     return np.asarray(np.maximum(np.sum(edge_vals, axis=-1), 0.0), dtype=np.float64)
+
+
+def _thin_ridge_mask(
+    grid: SceneGrid,
+    bounds: tuple[int, int, int, int],
+    core_bounds: tuple[int, int, int, int] | None,
+    cx: float,
+    cy: float,
+    morph: _MorphParams,
+) -> NDArray[np.bool_] | None:
+    """Return mask of ridge and core pixels needing exact polar integration when minor axis is unresolved."""
+    s = grid.pixel_scale
+    if morph.q * morph.r_eff >= _THIN_MINOR_AXIS_PX * s:
+        return None
+    i0, i1, j0, j1 = bounds
+    pa = math.radians(morph.pa_deg)
+    sp, cp = math.sin(pa), math.cos(pa)
+    dx = (np.arange(i0, i1, dtype=np.float64) + grid.origin_i) * s - cx
+    dy = (np.arange(j0, j1, dtype=np.float64) + grid.origin_j) * s - cy
+    half_w = (_RIDGE_HALF_WIDTH_PX + 0.5 * (abs(cp) + abs(sp))) * s
+    mask: NDArray[np.bool_] = np.abs(dx[None, :] * cp - dy[:, None] * sp) <= half_w
+    if core_bounds is not None:
+        ci0, ci1, cj0, cj1 = core_bounds
+        mask[cj0 - j0 : cj1 - j0, ci0 - i0 : ci1 - i0] = True
+    return mask
 
 
 def _render_unlensed_component(
@@ -217,12 +224,14 @@ def _render_unlensed_component(
     )
     if bounds is None:
         return None
-    core_bounds = _core_pixel_bounds(grid, bounds, cx, cy)
-    if core_bounds == bounds:
-        return bounds, _integrate_sersic_core_pixels(grid, bounds, cx=cx, cy=cy, morph=morph)
     i0, i1, j0, j1 = bounds
+    core_bounds = _core_pixel_bounds(grid, bounds, cx, cy)
+    ridge_mask = _thin_ridge_mask(grid, bounds, core_bounds, cx, cy, morph)
+    if core_bounds == bounds or (ridge_mask is not None and bool(np.all(ridge_mask))):
+        ii, jj = np.meshgrid(np.arange(i0, i1, dtype=np.intp), np.arange(j0, j1, dtype=np.intp))
+        return bounds, _integrate_sersic_pixels(grid, ii, jj, cx, cy, morph)
     n_px = (i1 - i0) * (j1 - j0)
-    integrate_fraction = min(1.0, max(_AP_INTEGRATE_FRACTION, math.sqrt(_AP_INTEGRATE_MIN_REFINED_PX / n_px)))
+    integrate_fraction = min(1.0, max(_AP_INTEGRATE_FRACTION, math.sqrt(_AP_MIN_DEPTH2_REFINED_PX / n_px)))
     pa_ap = (-math.radians(morph.pa_deg)) % math.pi
     ie = sersic_unit_flux_ie(morph.n, morph.r_eff, morph.q)
     model = ap.models.SersicGalaxy(
@@ -235,21 +244,21 @@ def _render_unlensed_component(
         n=morph.n,
         Re=morph.r_eff,
         Ie=ie,
-        psf_convolve=False,
-        sampling_mode=_AP_SAMPLING_MODE,
-        integrate_mode=_AP_INTEGRATE_MODE,
-        integrate_max_depth=_AP_INTEGRATE_MAX_DEPTH,
         integrate_fraction=integrate_fraction,
-        integrate_gridding=_AP_INTEGRATE_GRIDDING,
-        integrate_quad_order=_AP_INTEGRATE_QUAD_ORDER,
-        softening=min(_AP_SOFTENING_ARCSEC, _AP_SOFTENING_RE_FRAC * morph.r_eff),
+        **_AP_SERSIC_KWARGS,
     )
     stamp = np.asarray(model().data, dtype=np.float64)
-    if core_bounds is not None:
-        ci0, ci1, cj0, cj1 = core_bounds
+    if not stamp.flags.writeable:
         stamp = stamp.copy()
-        stamp[cj0 - j0 : cj1 - j0, ci0 - i0 : ci1 - i0] = _integrate_sersic_core_pixels(
-            grid, core_bounds, cx=cx, cy=cy, morph=morph
+    if ridge_mask is not None:
+        rj, ri = np.nonzero(ridge_mask)
+        if rj.size > 0:
+            stamp[rj, ri] = _integrate_sersic_pixels(grid, ri + i0, rj + j0, cx, cy, morph)
+    elif core_bounds is not None:
+        ci0, ci1, cj0, cj1 = core_bounds
+        ii, jj = np.meshgrid(np.arange(ci0, ci1, dtype=np.intp), np.arange(cj0, cj1, dtype=np.intp))
+        stamp[cj0 - j0 : cj1 - j0, ci0 - i0 : ci1 - i0] = _integrate_sersic_pixels(
+            grid, ii, jj, cx, cy, morph
         )
     return bounds, stamp
 
@@ -330,9 +339,9 @@ class StaticLightPlane:
 
     Band lookups resolve ``<survey_name>_<band>`` before ``<band>`` per component and
     validate every job before taking a zero-flux short-circuit. Achromatic components are
-    rendered once into their tight windows, accumulated directly into active band planes,
-    discarded immediately, and stored solely as read-only ``rfft2`` arrays. Band-varying
-    components remain lazy and render only when their band is requested.
+    rendered once per uncovered batch of bands into their tight windows, accumulated directly
+    into active band planes, discarded immediately, and stored solely as read-only ``rfft2``
+    arrays. Band-varying components remain lazy and render only when their band is requested.
 
     Parameters
     ----------
@@ -426,7 +435,6 @@ class StaticLightPlane:
             tb, plane = accum.popitem()
             if np.any(plane):
                 self._achromatic_fourier[tb] = _make_readonly_rfft2(plane)
-            del plane
         self._achromatic_covered.update(target_bands)
 
     def _render_band_varying(
