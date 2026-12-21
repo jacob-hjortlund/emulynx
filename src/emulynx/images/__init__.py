@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .psf import RadialPSFModel as RadialPSFModel
     from .psf import UsePSF as UsePSF
     from .psf import psf_to_fourier as psf_to_fourier
+    from .static_light import StaticLight as StaticLight
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GalaxyLight": (".galaxy_light", "GalaxyLight"),
@@ -29,6 +30,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "RadialPSF": (".psf", "RadialPSF"),
     "RadialPSFModel": (".psf", "RadialPSFModel"),
     "SceneGrid": (".grid", "SceneGrid"),
+    "StaticLight": (".static_light", "StaticLight"),
     "StaticLightPlane": ("._render", "StaticLightPlane"),
     "UsePSF": (".psf", "UsePSF"),
     "build_scene_grid": (".grid", "build_scene_grid"),
