@@ -3,9 +3,14 @@
 import importlib
 from typing import Any
 
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {}
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ImagePlane": (".grid", "ImagePlane"),
+    "SceneGrid": (".grid", "SceneGrid"),
+    "build_scene_grid": (".grid", "build_scene_grid"),
+    "compute_scene_reference": (".grid", "compute_scene_reference"),
+}
 
-__all__: list[str] = []
+__all__: list[str] = sorted(_LAZY_EXPORTS)
 
 
 def __getattr__(name: str) -> Any:
