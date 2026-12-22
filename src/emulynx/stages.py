@@ -15,8 +15,10 @@ from numpy.typing import NDArray
 from ._validation import (
     coerce_float64_array,
     has_default_range_index,
+    is_missing_scalar,
     require_float,
     require_int,
+    require_nonempty_str,
     series_to_int64,
 )
 from .batch import _method_owner
@@ -62,6 +64,38 @@ __all__ = [
 StageScope = Literal["visit", "scene", "survey"]
 
 
+def _unique_obstable_filters(obstable: Any, *, survey_name: str) -> tuple[str, ...]:
+    """Return unique non-empty filter names from ``obstable['filter']`` in first-seen order."""
+    if "filter" not in obstable:
+        raise CompatibilityError(f"Survey '{survey_name}' ObsTable is missing 'filter' column.")
+    try:
+        raw = obstable["filter"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CompatibilityError(
+            f"Survey '{survey_name}' ObsTable failed to resolve 'filter': {exc}"
+        ) from exc
+    if isinstance(raw, str):
+        return (
+            require_nonempty_str(
+                raw, name=f"Survey '{survey_name}' ObsTable 'filter'", exc_type=CompatibilityError
+            ),
+        )
+    if not isinstance(raw, pd.Series):
+        raise CompatibilityError(
+            f"Survey '{survey_name}' ObsTable 'filter' must be a string or Series, got {type(raw).__name__}."
+        )
+    bands: list[str] = []
+    for band in pd.unique(raw):
+        if is_missing_scalar(band):
+            raise CompatibilityError(f"Survey '{survey_name}' ObsTable 'filter' contains missing value.")
+        bands.append(
+            require_nonempty_str(
+                band, name=f"Survey '{survey_name}' ObsTable 'filter'", exc_type=CompatibilityError
+            )
+        )
+    return tuple(bands)
+
+
 def _validate_obstable_band_mapping(
     obstable: Any,
     raw: Mapping[Any, Any],
@@ -75,16 +109,7 @@ def _validate_obstable_band_mapping(
     if len(obstable) == 0:
         bands = list(raw.keys())
     else:
-        if "filter" not in obstable:
-            raise CompatibilityError(
-                f"Survey '{survey_name}' ObsTable is missing 'filter' required for per-band {col_name!r}."
-            )
-        try:
-            bands = list(dict.fromkeys(obstable.get_value_per_row("filter")))
-        except (KeyError, TypeError, ValueError) as exc:
-            raise CompatibilityError(
-                f"Survey '{survey_name}' ObsTable failed to resolve 'filter': {exc}"
-            ) from exc
+        bands = list(_unique_obstable_filters(obstable, survey_name=survey_name))
         for band in bands:
             if band not in raw:
                 raise CompatibilityError(

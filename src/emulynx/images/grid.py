@@ -24,6 +24,7 @@ from ..hats_io import (
     canonicalize_sky_coords,
 )
 from ..sampler import _read_obstable_positive_floats, compute_psf_sigma, sky_to_tangent, tangent_to_sky
+from ..stages import _unique_obstable_filters
 
 __all__ = [
     "MAX_ALARD_LUPTON_HALF_WIDTH_PX",
@@ -432,15 +433,13 @@ def read_uniform_pixel_scale(obstable: ObsTable, *, survey_name: str) -> float:
 
     raw = obstable["pixel_scale"]
     if isinstance(raw, Mapping):
-        if "filter" not in obstable or not isinstance(flt_col := obstable["filter"], pd.Series):
+        if "filter" not in obstable or not isinstance(obstable["filter"], pd.Series):
             raise CompatibilityError(
                 f"Survey {survey_name!r} per-band 'pixel_scale' requires a 'filter' column."
             )
-        bands = pd.unique(flt_col)  # Read live column (obstable.filters can lag); cached per ObsTable.
+        bands = _unique_obstable_filters(obstable, survey_name=survey_name)
         scales: list[float] = []
         for band in bands:
-            if pd.isna(band):
-                raise CompatibilityError(f"Survey {survey_name!r} ObsTable 'filter' contains missing value.")
             if band not in raw:
                 raise CompatibilityError(
                     f"Survey {survey_name!r} 'pixel_scale' mapping is missing filter {band!r}."

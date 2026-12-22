@@ -27,6 +27,7 @@ from emulynx.sampler import (
     TAPER_OUTER_SIGMA,
     KeyedSampler,
     NoiseFieldSample,
+    _read_obstable_floats,
     _resolve_tabular_draw_keys,
     _taper_weights,
     _taper_weights_and_derivatives,
@@ -639,6 +640,125 @@ def test_obstable_per_band_bool_and_lazy_filter_validation() -> None:
             check_psf_sigma_compatibility(bad_empty)
     for ok_empty in (ObsTable(empty_df, seeing={"r": 0.8}), ObsTable(empty_df, seeing=0.8)):
         check_psf_sigma_compatibility(ok_empty)
+
+
+def test_read_obstable_floats_sources_bounds_defaults_and_hazards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_read_obstable_floats handles scalar/mapping/Series, bounds, defaults, empty idx, and bad values."""
+    df = pd.DataFrame(
+        {
+            "ra": [10.0, 11.0, 12.0, 13.0],
+            "dec": [0.0, 0.0, 0.0, 0.0],
+            "time": [60000.0, 60001.0, 60002.0, 60003.0],
+            "filter": ["r", "g", "r", "i"],
+            "per_row": [0.0, 1.5, 2.5, -1e-9],
+        }
+    )
+    obs = ObsTable(
+        df,
+        scalar_val=2.5,
+        band_val={"r": 0.0, "g": 1.2, "i": 3.4},
+        per_row={"r": True},  # Column must take precedence over survey_values.
+        survey_name="test",
+    )
+
+    def _forbid_scan(*args: object, **kwargs: object) -> None:
+        pytest.fail("get_value_per_row must not be called for Series or per-band Mapping columns")
+
+    monkeypatch.setattr(obs, "get_value_per_row", _forbid_scan)
+
+    # Scalar, per-band mapping (positional iloc without full scan), and per-row Series.
+    np.testing.assert_array_equal(
+        _read_obstable_floats(obs, "scalar_val", [2, 0]), np.array([2.5, 2.5], dtype=np.float64)
+    )
+    np.testing.assert_array_equal(
+        _read_obstable_floats(obs, "band_val", [3, 0, 1], min_val=0.0, strict_min=False),
+        np.array([3.4, 0.0, 1.2], dtype=np.float64),
+    )
+    np.testing.assert_array_equal(
+        _read_obstable_floats(obs, "per_row", [0, 2], min_val=0.0, strict_min=False),
+        np.array([0.0, 2.5], dtype=np.float64),
+    )
+    # Scalar string filter with per-band mapping.
+    obs_scalar_flt = ObsTable(df.iloc[:2].drop(columns=["filter"]), filter="r", band_val={"r": 4.2})
+    np.testing.assert_array_equal(
+        _read_obstable_floats(obs_scalar_flt, "band_val", [1, 0]), np.array([4.2, 4.2], dtype=np.float64)
+    )
+
+    # min_val / strict_min boundary enforcement.
+    with pytest.raises(ValueError, match=">="):
+        _read_obstable_floats(obs, "per_row", [0, 3], min_val=0.0, strict_min=False)
+    with pytest.raises(ValueError, match="positive"):
+        _read_obstable_floats(obs, "per_row", [0, 1], min_val=0.0, strict_min=True)
+    with pytest.raises(ValueError, match="> 0.0"):
+        _read_obstable_floats(obs, "band_val", [0], min_val=0.0, strict_min=True)
+
+    # Bounds enforced even for scalar survey_values and missing column with default.
+    for bad_idx in ([-1], [len(obs)], [0, len(obs)]):
+        with pytest.raises(IndexError, match=r"obs_idx values must lie in \[0, 4\)\."):
+            _read_obstable_floats(obs, "scalar_val", bad_idx)
+        with pytest.raises(IndexError, match=r"obs_idx values must lie in \[0, 4\)\."):
+            _read_obstable_floats(obs, "missing_col", bad_idx, default=0.0)
+
+    # Missing column with/without default, and empty idx behavior.
+    np.testing.assert_array_equal(
+        _read_obstable_floats(obs, "missing_col", [0, 2], default=0.0), np.array([0.0, 0.0], dtype=np.float64)
+    )
+    with pytest.raises(KeyError, match="missing_col"):
+        _read_obstable_floats(obs, "missing_col", [0])
+    empty_idx = np.empty(0, dtype=np.int64)
+    with pytest.raises(KeyError, match="missing_col"):
+        _read_obstable_floats(obs, "missing_col", empty_idx)
+    for col, kw in (("scalar_val", {}), ("band_val", {}), ("per_row", {}), ("missing_col", {"default": 1.0})):
+        out = _read_obstable_floats(obs, col, empty_idx, **kw)  # type: ignore[arg-type]
+        assert out.shape == (0,) and out.dtype == np.float64
+
+    # Reject bool, NaN, +/-inf, and pd.NA across Series, scalar, and mapping.
+    bad_df = pd.DataFrame(
+        {
+            "ra": [10.0],
+            "dec": [0.0],
+            "time": [60000.0],
+            "filter": ["r"],
+            "c_bool": pd.Series([True], dtype=bool),
+            "c_nan": pd.Series([float("nan")], dtype=np.float64),
+            "c_pinf": pd.Series([float("inf")], dtype=np.float64),
+            "c_ninf": pd.Series([float("-inf")], dtype=np.float64),
+            "c_na": pd.Series([pd.NA], dtype=pd.Float64Dtype()),
+        }
+    )
+    bad_obs = ObsTable(
+        bad_df,
+        s_bool=True,
+        s_nan=float("nan"),
+        s_inf=float("inf"),
+        s_na=pd.NA,
+        m_bool={"r": False},
+        m_inf={"r": float("-inf")},
+    )
+    for bad_col in (
+        "c_bool",
+        "c_nan",
+        "c_pinf",
+        "c_ninf",
+        "c_na",
+        "s_bool",
+        "s_nan",
+        "s_inf",
+        "s_na",
+        "m_bool",
+        "m_inf",
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            _read_obstable_floats(bad_obs, bad_col, [0])
+
+    # Non-default Series index still indexes positionally via iloc[idx].
+    reindexed_obs = ObsTable(df.set_axis([10, 20, 30, 40]), band_val={"r": 1.0, "g": 2.0, "i": 3.0})
+    np.testing.assert_array_equal(
+        _read_obstable_floats(reindexed_obs, "band_val", [3, 1]), np.array([3.0, 2.0], dtype=np.float64)
+    )
+    np.testing.assert_array_equal(
+        _read_obstable_floats(reindexed_obs, "per_row", [2, 1]), np.array([2.5, 1.5], dtype=np.float64)
+    )
 
 
 def test_hash_validated_coords_equal_shape_fast_path_parity() -> None:

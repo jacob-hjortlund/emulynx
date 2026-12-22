@@ -320,49 +320,112 @@ def _validate_draw_name(draw_name: str, *, require_reserved: bool) -> None:
         raise ValueError(f"draw_name {draw_name!r} uses a reserved prefix in {RESERVED_DRAW_NAME_PREFIXES}.")
 
 
-def _read_obstable_positive_floats(
-    obstable: ObsTable, col_name: str, idx: NDArray[np.int64]
+def _read_obstable_mapping_floats(
+    obstable: ObsTable,
+    col_name: str,
+    raw: Mapping[Any, Any],
+    idx_arr: NDArray[np.int64],
+    n_obs: int,
+    *,
+    min_val: float | None,
+    strict_min: bool,
 ) -> NDArray[np.float64]:
-    """Read and validate strictly positive finite ``float64`` visit values for ``col_name``."""
-    raw = obstable[col_name]
-    if isinstance(raw, Mapping):
-        if idx.size == 0:
-            if len(obstable) == 0:
-                for band, bval in raw.items():
-                    require_float(bval, name=f"{col_name}[{band!r}]", min_val=0.0, strict_min=True)
-            return np.empty(0, dtype=np.float64)
-        if "filter" not in obstable:
-            raise ValueError(f"Cannot resolve per-band ObsTable {col_name!r}: 'filter' column is missing.")
+    """Resolve and validate per-band ``ObsTable`` mapping values for ``idx_arr``."""
+    if idx_arr.size == 0:
+        if n_obs == 0:
+            for band, bval in raw.items():
+                require_float(bval, name=f"{col_name}[{band!r}]", min_val=min_val, strict_min=strict_min)
+        return np.empty(0, dtype=np.float64)
+    if "filter" not in obstable:
+        raise ValueError(f"Cannot resolve per-band ObsTable {col_name!r}: 'filter' column is missing.")
+    flt_raw = obstable["filter"]
+    if isinstance(flt_raw, str):
+        require_nonempty_str(flt_raw, name="ObsTable 'filter'")
+        if flt_raw not in raw:
+            raise ValueError(f"ObsTable {col_name!r} mapping is missing filter {flt_raw!r}.")
+        val = require_float(
+            raw[flt_raw], name=f"{col_name}[{flt_raw!r}]", min_val=min_val, strict_min=strict_min
+        )
+        return np.full(idx_arr.shape, val, dtype=np.float64)
+    if isinstance(flt_raw, pd.Series):
+        bands = flt_raw.iloc[idx_arr].tolist()
+    else:
         try:
-            bands = obstable.get_value_per_row("filter", indices=idx).tolist()
+            bands = obstable.get_value_per_row("filter", indices=idx_arr).tolist()
         except (KeyError, TypeError) as exc:
             raise ValueError(
                 f"Cannot resolve per-band ObsTable {col_name!r}: failed to read 'filter' column ({exc})."
             ) from exc
-        validated: dict[Any, float] = {}
-        for band in bands:
-            if is_missing_scalar(band):
-                raise ValueError(f"ObsTable 'filter' contains missing value for per-band {col_name!r}.")
-            if band not in validated:
-                if band not in raw:
-                    raise ValueError(f"ObsTable {col_name!r} mapping is missing filter {band!r}.")
-                validated[band] = require_float(
-                    raw[band], name=f"{col_name}[{band!r}]", min_val=0.0, strict_min=True
-                )
-        return np.array([validated[b] for b in bands], dtype=np.float64)
+    validated: dict[Any, float] = {}
+    for band in bands:
+        if is_missing_scalar(band):
+            raise ValueError(f"ObsTable 'filter' contains missing value for per-band {col_name!r}.")
+        if band not in validated:
+            if band not in raw:
+                raise ValueError(f"ObsTable {col_name!r} mapping is missing filter {band!r}.")
+            validated[band] = require_float(
+                raw[band], name=f"{col_name}[{band!r}]", min_val=min_val, strict_min=strict_min
+            )
+    return np.array([validated[b] for b in bands], dtype=np.float64)
+
+
+def _read_obstable_floats(
+    obstable: ObsTable,
+    col_name: str,
+    idx: ArrayLike,
+    *,
+    min_val: float | None = None,
+    strict_min: bool = False,
+    default: float | None = None,
+) -> NDArray[np.float64]:
+    """Read and validate finite ``float64`` visit values for ``col_name``."""
+    idx_arr = coerce_int64_array(idx, name="obs_idx", ndim=1)
+    n_obs = len(obstable)
+    if idx_arr.size > 0 and (int(idx_arr.min()) < 0 or int(idx_arr.max()) >= n_obs):
+        raise IndexError(f"obs_idx values must lie in [0, {n_obs}).")
+    if col_name not in obstable:
+        if default is None:
+            raise KeyError(col_name)
+        dval = require_float(default, name=f"{col_name} default", min_val=min_val, strict_min=strict_min)
+        return np.full(idx_arr.shape, dval, dtype=np.float64)
+    raw = obstable[col_name]
+    if isinstance(raw, Mapping):
+        return _read_obstable_mapping_floats(
+            obstable, col_name, raw, idx_arr, n_obs, min_val=min_val, strict_min=strict_min
+        )
     if pd.api.types.is_scalar(raw):
-        if idx.size == 0 and len(obstable) > 0:
+        if idx_arr.size == 0 and n_obs > 0:
             return np.empty(0, dtype=np.float64)
-        val = require_float(raw, name=col_name, min_val=0.0, strict_min=True)
-        return np.full(idx.size, val, dtype=np.float64)
-    if idx.size == 0:
+        val = require_float(raw, name=col_name, min_val=min_val, strict_min=strict_min)
+        return np.full(idx_arr.shape, val, dtype=np.float64)
+    if idx_arr.size == 0:
         return np.empty(0, dtype=np.float64)
-    arr = coerce_float64_array(obstable.get_value_per_row(col_name, indices=idx), name=col_name)
+    raw_vals: Any = (
+        raw.iloc[idx_arr]
+        if isinstance(raw, pd.Series)
+        else obstable.get_value_per_row(col_name, indices=idx_arr)
+    )
+    arr = coerce_float64_array(raw_vals, name=col_name)
     if not np.all(np.isfinite(arr)):
         raise ValueError(f"ObsTable '{col_name}' values must be finite.")
-    if not np.all(arr > 0.0):
-        raise ValueError(f"ObsTable '{col_name}' values must be strictly positive.")
+    if min_val is not None:
+        if strict_min and not np.all(arr > min_val):
+            msg = (
+                f"ObsTable '{col_name}' values must be strictly positive."
+                if min_val == 0.0
+                else f"ObsTable '{col_name}' values must be > {min_val}."
+            )
+            raise ValueError(msg)
+        if not strict_min and not np.all(arr >= min_val):
+            raise ValueError(f"ObsTable '{col_name}' values must be >= {min_val}.")
     return arr
+
+
+def _read_obstable_positive_floats(
+    obstable: ObsTable, col_name: str, idx: NDArray[np.int64]
+) -> NDArray[np.float64]:
+    """Read and validate strictly positive finite ``float64`` visit values for ``col_name``."""
+    return _read_obstable_floats(obstable, col_name, idx, min_val=0.0, strict_min=True)
 
 
 def _compute_psf_sigma_validated(obstable: ObsTable, idx: NDArray[np.int64]) -> NDArray[np.float64]:

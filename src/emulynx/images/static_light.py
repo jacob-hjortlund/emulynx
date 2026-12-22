@@ -15,7 +15,7 @@ from lightcurvelynx.survey_info import SurveyInfo
 from .._validation import require_float, require_nonempty_str
 from ..exceptions import CompatibilityError
 from ..sampler import sky_to_tangent
-from ..stages import StaticLightStage
+from ..stages import StaticLightStage, _unique_obstable_filters
 from ..workspace import Workspace
 from ._lens_prep import LensSpec, _PreparedLens, prepare_lens
 from ._optional import import_cloudpickle
@@ -146,14 +146,19 @@ def _survey_filter_names(obstable: ObsTable) -> tuple[str, ...]:
         return ()
     raw = obstable["filter"]
     if isinstance(raw, str):
-        return (raw,) if raw.strip() else ()
+        if not raw.strip():
+            return ()
+        return _unique_obstable_filters(
+            obstable, survey_name=str(obstable.survey_values.get("survey_name") or "")
+        )
     if not isinstance(raw, pd.Series):
         return ()
     length = len(raw)
     cached = _SURVEY_FILTER_CACHE.get(obstable)
     if cached is not None and cached[0] == length:
         return cached[1]
-    bands = tuple(sorted({str(v) for v in pd.unique(raw) if not pd.isna(v) and str(v).strip()}))
+    survey_name = str(obstable.survey_values.get("survey_name") or "")
+    bands = tuple(sorted(_unique_obstable_filters(obstable, survey_name=survey_name)))
     _SURVEY_FILTER_CACHE[obstable] = (length, bands)
     return bands
 

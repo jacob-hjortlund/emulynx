@@ -30,6 +30,7 @@ from emulynx.stages import (
     Stage,
     StaticLightStage,
     TemplatesStage,
+    _unique_obstable_filters,
     _validate_obstable_float_col,
 )
 from emulynx.workspace import ColumnSpec, GaussianPSFModel, VisitContext, Workspace
@@ -566,3 +567,49 @@ def test_stage_required_interaction_radius_and_scene_stage_check_noop(
         survey_info=simple_survey_info,
         details=(("MockStage (stage 1)", 100.0),),
     )
+
+
+def test_unique_obstable_filters_series_scalar_and_hazards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_unique_obstable_filters returns first-seen bands without full-row scans and rejects bad entries."""
+    base = pd.DataFrame(
+        {"ra": [1.0, 2.0, 3.0, 4.0], "dec": [0.0] * 4, "time": [60000.0 + i for i in range(4)]}
+    )
+
+    def _forbid_scan(*args: object, **kwargs: object) -> None:
+        pytest.fail("get_value_per_row must not be called by _unique_obstable_filters")
+
+    for flt_col in (
+        pd.Series(pd.Categorical(["r", "g", "r", "i"], categories=["u", "g", "r", "i", "z"])),
+        pd.Series(["r", "g", "r", "i"], dtype=object),
+    ):
+        obs = ObsTable(base.assign(filter=flt_col), survey_name="test")
+        monkeypatch.setattr(obs, "get_value_per_row", _forbid_scan)
+        assert _unique_obstable_filters(obs, survey_name="test") == ("r", "g", "i")
+
+    scalar_obs = ObsTable(base.iloc[:1], filter="r", survey_name="test")
+    monkeypatch.setattr(scalar_obs, "get_value_per_row", _forbid_scan)
+    assert _unique_obstable_filters(scalar_obs, survey_name="test") == ("r",)
+
+    # Missing 'filter' column, NA/None/NaN, blank strings, and non-string entries raise CompatibilityError.
+    no_flt = ObsTable(base.iloc[:1], survey_name="test")
+    with pytest.raises(CompatibilityError, match="filter"):
+        _unique_obstable_filters(no_flt, survey_name="test")
+
+    bad_series: list[pd.Series] = [
+        pd.Series(["r", pd.NA], dtype=pd.StringDtype()),
+        pd.Series(["r", None], dtype=object),
+        pd.Series(["r", np.nan], dtype=object),
+        pd.Series(["r", ""], dtype=object),
+        pd.Series(["r", "  "], dtype=object),
+        pd.Series(["r", 123], dtype=object),
+    ]
+    for bad in bad_series:
+        obs_bad = ObsTable(base.iloc[:2], survey_name="test")
+        obs_bad.add_column("filter", bad)
+        with pytest.raises(CompatibilityError, match="filter"):
+            _unique_obstable_filters(obs_bad, survey_name="test")
+
+    for bad_scalar in ("", "  ", 123):
+        obs_bad_s = ObsTable(base.iloc[:1], filter=bad_scalar, survey_name="test")
+        with pytest.raises(CompatibilityError, match="filter"):
+            _unique_obstable_filters(obs_bad_s, survey_name="test")
