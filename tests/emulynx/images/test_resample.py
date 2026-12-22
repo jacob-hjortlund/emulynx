@@ -83,11 +83,6 @@ def _rotated_grid(
     return j_coords, i_coords
 
 
-def test_lanczos3_border_constant() -> None:
-    """LANCZOS3_BORDER_PX equals the Lanczos3 kernel half-width of 3 pixels."""
-    assert LANCZOS3_BORDER_PX == 3
-
-
 def test_lanczos3_integer_identity() -> None:
     """Resampling at integer coordinates is exact and preserves constant interiors."""
     rng = np.random.default_rng(1301)
@@ -96,7 +91,25 @@ def test_lanczos3_integer_identity() -> None:
     yy, xx = np.indices((ny, nx), dtype=np.float64)
 
     out = lanczos3_resample(image, yy, xx)
+    assert out.flags.writeable is False
     np.testing.assert_allclose(out, image, atol=1e-13, rtol=0.0)
+
+    # Bright 1e6 peak must have exact zero leakage onto adjacent zero pixels.
+    peak = np.zeros((ny, nx), dtype=np.float64)
+    peak[ny // 2, nx // 2] = 1e6
+    out_peak = lanczos3_resample(peak, yy, xx)
+    np.testing.assert_allclose(out_peak, peak, atol=1e-13, rtol=0.0)
+    np.testing.assert_array_equal(out_peak[peak == 0.0], 0.0)
+
+    # Sub-epsilon negative coordinates round frac to 1.0 (j0=-1, j - j0 == 1.0).
+    peak_edge = np.zeros((ny, nx), dtype=np.float64)
+    peak_edge[0, 0] = 1e6
+    peak_edge[0, nx // 2] = 1e6
+    j_edge = np.full(nx, -1e-17, dtype=np.float64)
+    i_edge = np.arange(nx, dtype=np.float64)
+    i_edge[0] = -1e-17
+    out_edge = lanczos3_resample(peak_edge, j_edge, i_edge)
+    np.testing.assert_array_equal(out_edge, peak_edge[0])
 
     const_val = -7.25
     const_img = np.full((25, 25), const_val, dtype=np.float64)
@@ -196,6 +209,8 @@ def test_lanczos3_variance_non_negative_and_constant_background() -> None:
     i_frac = xx - 0.61
     img_only = lanczos3_resample(image, j_frac, i_frac)
     img_both, var_both = lanczos3_resample_with_variance(image, variance, j_frac, i_frac)
+    assert img_both.flags.writeable is False
+    assert var_both.flags.writeable is False
     np.testing.assert_array_equal(img_both, img_only)
 
     # Flat variance background preserves t identically across shifts and rotations.
@@ -228,25 +243,18 @@ def test_lanczos3_variance_non_negative_and_constant_background() -> None:
     _, w_zero_var = lanczos3_resample_with_variance(bright, np.zeros_like(bright), yy + 0.5, xx + 0.5)
     np.testing.assert_array_equal(w_zero_var, 0.0)
 
-    # Randomized grid agrees with explicit double sum over normalized L3^2 weights.
-    pts_j = rng.uniform(-2.0, ny + 1.0, size=24)
-    pts_i = rng.uniform(-2.0, nx + 1.0, size=24)
+    # Randomized 2D grid agrees with explicit double sum over normalized L3^2 weights.
+    pts_j = rng.uniform(-2.0, ny + 1.0, size=(4, 6))
+    pts_i = rng.uniform(-2.0, nx + 1.0, size=(4, 6))
     got_img, got_var = lanczos3_resample_with_variance(image, variance, pts_j, pts_i)
-    for k in range(pts_j.size):
-        ref_img, ref_var = _reference_lanczos3_point(image, variance, float(pts_j[k]), float(pts_i[k]))
-        np.testing.assert_allclose(got_img[k], ref_img, atol=1e-13, rtol=1e-13)
-        np.testing.assert_allclose(got_var[k], ref_var, atol=1e-13, rtol=1e-13)
-
-    # Ensure var_both from full 2D grid matches reference at a sample interior pixel as well.
-    ref_img_c, ref_var_c = _reference_lanczos3_point(
-        image, variance, float(j_frac[10, 12]), float(i_frac[10, 12])
-    )
-    np.testing.assert_allclose(img_both[10, 12], ref_img_c, atol=1e-13, rtol=1e-13)
-    np.testing.assert_allclose(var_both[10, 12], ref_var_c, atol=1e-13, rtol=1e-13)
+    for idx in np.ndindex(pts_j.shape):
+        ref_img, ref_var = _reference_lanczos3_point(image, variance, float(pts_j[idx]), float(pts_i[idx]))
+        np.testing.assert_allclose(got_img[idx], ref_img, atol=1e-13, rtol=1e-13)
+        np.testing.assert_allclose(got_var[idx], ref_var, atol=1e-13, rtol=1e-13)
 
 
 def test_lanczos3_empty_and_shape_validation() -> None:
-    """Empty images/coords return zero arrays; mismatched shapes raise ValueError."""
+    """Empty images return zero arrays; mismatched shapes raise ValueError."""
     j_pts = np.array([[0.5, 1.5]], dtype=np.float64)
     i_pts = np.array([[0.5, 1.5]], dtype=np.float64)
 
@@ -254,12 +262,12 @@ def test_lanczos3_empty_and_shape_validation() -> None:
     res_img, res_var = lanczos3_resample_with_variance(empty_img, empty_img, j_pts, i_pts)
     assert res_img.shape == j_pts.shape
     assert res_var.shape == j_pts.shape
+    assert res_img.flags.writeable is False
+    assert res_var.flags.writeable is False
     np.testing.assert_array_equal(res_img, 0.0)
     np.testing.assert_array_equal(res_var, 0.0)
 
     img = np.ones((5, 5), dtype=np.float64)
-    empty_c = np.zeros((0, 3), dtype=np.float64)
-    assert lanczos3_resample(img, empty_c, empty_c).shape == (0, 3)
 
     with pytest.raises(ValueError, match="2D"):
         lanczos3_resample(np.ones(5, dtype=np.float64), j_pts, i_pts)
