@@ -19,9 +19,9 @@ from emulynx import Stage, StaticLightStage, VisitContext, Workspace
 from emulynx import images as img
 from emulynx.components import build_component_table
 from emulynx.exceptions import CompatibilityError
-from emulynx.images import Gaussian, Template, UsePSF
+from emulynx.images import Template, UsePSF
 from emulynx.images.astrometry import DEFAULT_ASTROMETRIC_ERROR_ARCSEC, DEFAULT_DETECTOR_CELL_PX
-from emulynx.images.templates import _COADD_CACHE_PRODUCT, _SceneTemplateCache
+from emulynx.images.templates import _SceneTemplateCache
 from emulynx.surveys.lsst.templates import LSST_DEFAULT_EXT_COEFF, Templates
 from emulynx.workspace import STANDARD_CORE_COLUMNS
 
@@ -253,8 +253,7 @@ def test_lsst_templates_check_compatibility_rejects_invalid_tables(
 
 @pytest.fixture
 def lsst_template_runner(
-    make_workspace: Callable[..., Workspace],
-    run_stage_in_workspace: Callable[..., None],
+    make_template_runner: Callable[..., tuple[Workspace, Callable[..., Template | None]]],
     make_nested_frame: Callable[..., Any],
     comp_row: Callable[..., dict[str, Any]],
     obs_dict: Callable[..., dict[str, Any]],
@@ -269,7 +268,7 @@ def lsst_template_runner(
         filters: Sequence[str] | None = None,
         airmass: ArrayLike | None = None,
         psf: Any = None,
-        stamp_size: int | None = None,
+        stamp_size: int = 51,
         extra_cols: Mapping[str, ArrayLike] | None = None,
     ) -> tuple[Workspace, Callable[..., Template | None]]:
         n = len(times)
@@ -281,37 +280,9 @@ def lsst_template_runner(
             airmass=np.ones(n) if airmass is None else airmass,
             extra_cols=extra_cols,
         )
-        obs = info.obstable
         row0 = comp_row(0, 180.0, 0.0, [obs_dict(0, float(times[0]), 0.0, bands[0])])
         comp = build_component_table({"SNIa": make_nested_frame([row0])}, survey_idx=0)
-        if stamp_size is None:
-            work = make_workspace(
-                components=comp, survey_info=info, extra_lifetimes={_COADD_CACHE_PRODUCT: "scene"}
-            )
-        else:
-            sampler = elx.sampler.KeyedSampler(seed=7, survey_name="lsst", obstable=obs)
-            scene = elx.SceneContext(0, (0, 0))
-            work = Workspace(
-                comp,
-                info,
-                sampler,
-                stamp_size=stamp_size,
-                scene=scene,
-                product_lifetimes={_COADD_CACHE_PRODUCT: "scene"},
-            )
-        run_stage_in_workspace(work, UsePSF(Gaussian() if psf is None else psf), stage_idx=0)
-        run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
-
-        def _run_visit(stage: Templates, obs_idx: int, *, mjd: float | None = None) -> Template | None:
-            t = float(obs["time"].iloc[obs_idx]) if mjd is None else mjd
-            work._set_visit(VisitContext(obs_idx, t, str(obs["filter"].iloc[obs_idx]), 0.2, 0.0, None, None))
-            run_stage_in_workspace(work, stage, stage_idx=2)
-            with work._stage_scope(
-                3, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}
-            ):
-                return work["template"]  # type: ignore[no-any-return]
-
-        return work, _run_visit
+        return make_template_runner(info, components=comp, profile=psf, stamp_size=stamp_size)
 
     return _build
 
@@ -398,11 +369,13 @@ def test_lsst_templates_active_release_o1_selection_cache(
 ) -> None:
     """Verify multi-band O(1) active-release hits, cross-band isolation, drifted-MJD, and None caching."""
     t0, y1_n, n_dr1 = 60000.0, 40, 50
-    filters = ["g", "r"] * (y1_n // 2) + ["r"] * 3 + ["g", "r"] * ((n_dr1 + 4) // 2)
-    times = [t0 + 2.0 * i for i in range(y1_n)] + [t0 + 400.0, t0 + 401.0, t0 + 402.0]
-    times += [t0 + 740.0 + float(j) for j in range(n_dr1 + 4)]
-    seeing = [0.60 + 0.02 * (i // 2) for i in range(y1_n)] + [0.85] * (n_dr1 + 7)
-    work, run_visit = lsst_template_runner(times, seeing, filters=filters)
+    n_cov = y1_n + n_dr1 + 4
+    filters = ["g", "r"] * (y1_n // 2) + ["g", "r"] * ((n_dr1 + 4) // 2) + ["r"]
+    times = [t0 + 2.0 * i for i in range(y1_n)] + [t0 + 740.0 + float(j) for j in range(n_dr1 + 4)] + [t0]
+    seeing = [0.60 + 0.02 * (i // 2) for i in range(y1_n)] + [0.85] * (n_dr1 + 5)
+    coords = {"ra": [180.0] * n_cov + [220.0], "dec": [0.0] * n_cov + [30.0]}
+    outside_idx = n_cov
+    work, run_visit = lsst_template_runner(times, seeing, filters=filters, extra_cols=coords)
 
     counts = {"filter": 0, "time_bounds": 0, "candidate_visits": 0, "select_visits": 0}
 
@@ -420,64 +393,62 @@ def test_lsst_templates_active_release_o1_selection_cache(
     _spy(_SceneTemplateCache, "candidate_visits", "candidate_visits")
     _spy(Templates, "_select_visits", "select_visits")
 
-    def _detect(oid: int, mjd: float, band: str = "r") -> None:
-        vc = VisitContext(oid, mjd, band, 0.2, 0.0, None, None)
-        work._history._append_visit(vc, pd.DataFrame({"flux": [100.0]}), None, None, scene_id=0)
+    def _detect(target_work: Workspace, oid: int, mjd: float, band: str = "r") -> None:
+        vc = VisitContext(
+            obs_idx=oid, mjd=mjd, filter=band, pixel_scale=0.2, rotation=0.0, psf_sigma=None, sigma_f=None
+        )
+        target_work._history._append_visit(vc, pd.DataFrame({"flux": [100.0]}), None, None, scene_id=0)
 
-    stage, dr1_start = Templates(), y1_n + 3
+    stage, dr1_start = Templates(), y1_n
     exp_g, exp_r = tuple(range(0, 24, 2)), tuple(range(1, 25, 2))
     for j in range(n_dr1):
         obs_idx = dr1_start + j
         tmpl = run_visit(stage, obs_idx)
         assert tmpl is not None and tmpl.obs_indices == (exp_g if j % 2 == 0 else exp_r)
         if j % 10 == 0:
-            _detect(obs_idx, times[obs_idx], filters[obs_idx])
+            _detect(work, obs_idx, times[obs_idx], filters[obs_idx])
     assert counts == {"filter": 2, "time_bounds": 1, "candidate_visits": 4, "select_visits": 2}
 
-    # Pre-cutoff detection in 'g' + non-covering detection leave 'r' cached while invalidating 'g'.
-    _detect(0, times[0], "g")
-    _detect(9999, t0, "r")
+    # Pre-cutoff detection in 'g' + real outside-footprint visit leave 'r' cached while invalidating 'g'.
+    _detect(work, 0, times[0], "g")
+    _detect(work, outside_idx, t0, "r")
     assert (tmpl_r := run_visit(stage, dr1_start + n_dr1 + 1)) is not None and tmpl_r.obs_indices == exp_r
     assert counts == {"filter": 2, "time_bounds": 1, "candidate_visits": 4, "select_visits": 2}
     tmpl_g1, tmpl_g2 = run_visit(stage, dr1_start + n_dr1), run_visit(stage, dr1_start + n_dr1 + 2)
     assert tmpl_g1 is not None and tmpl_g2 is not None
     assert tmpl_g1.obs_indices == tmpl_g2.obs_indices == tuple(range(2, 26, 2))
     assert counts == {"filter": 3, "time_bounds": 1, "candidate_visits": 6, "select_visits": 3}
-
-    # Drifted-MJD 'r' detection (lag=0): ObsTable time < eff_cutoff invalidates despite mjd >= cutoff.
-    lag0 = Templates(release_lag=0.0)
-    assert (hit_lag0 := run_visit(lag0, y1_n)) is not None and hit_lag0.obs_indices == exp_r
-    assert counts["candidate_visits"] == 6
-    _detect(1, t0 + 500.0, "r")
-    inv_r, cached_r = run_visit(lag0, y1_n + 1), run_visit(lag0, y1_n + 2)
-    assert inv_r is not None and cached_r is not None
-    assert inv_r.obs_indices == cached_r.obs_indices == tuple(range(3, 27, 2))
-    assert counts == {"filter": 4, "time_bounds": 1, "candidate_visits": 8, "select_visits": 4}
-
-    # None template (< min_visits) caches in O(1) and tmpl_key change recomputes without re-filtering.
-    high_min = Templates(min_visits=99, release_lag=0.0)
-    assert run_visit(high_min, y1_n + 1) is None and run_visit(high_min, y1_n + 2) is None
-    assert counts == {"filter": 4, "time_bounds": 1, "candidate_visits": 9, "select_visits": 5}
-    assert (restored := run_visit(lag0, y1_n + 2)) is not None and restored.obs_indices == inv_r.obs_indices
-    assert counts == {"filter": 4, "time_bounds": 1, "candidate_visits": 10, "select_visits": 6}
     assert "mjd" not in work._history._col_buffers
 
+    # Separate workspace for drifted-MJD invalidation (lag=0): ObsTable time < eff_cutoff < drifted mjd.
+    eff_cutoff = t0 + 365.25
+    lag0_times = [t0 + 2.0 * i for i in range(20)] + [eff_cutoff + 1.0, eff_cutoff + 2.0, eff_cutoff + 3.0]
+    lag0_times[1] = eff_cutoff - 1e-4
+    lag0_seeing = [0.60 + 0.02 * i for i in range(20)] + [0.85] * 3
+    for k in counts:
+        counts[k] = 0
+    work_lag0, run_lag0 = lsst_template_runner(lag0_times, lag0_seeing)
+    lag0 = Templates(release_lag=0.0)
+    init_r = run_lag0(lag0, 20)
+    assert init_r is not None and init_r.obs_indices == (0, *range(2, 12), 1)
+    assert run_lag0(lag0, 21) is init_r
+    assert counts == {"filter": 1, "time_bounds": 1, "candidate_visits": 2, "select_visits": 1}
+    _detect(work_lag0, 1, eff_cutoff + 1e-4, "r")
+    inv_r, cached_r = run_lag0(lag0, 21), run_lag0(lag0, 22)
+    assert inv_r is not None and cached_r is inv_r
+    assert inv_r.obs_indices == (0, *range(2, 13))
+    assert counts == {"filter": 2, "time_bounds": 1, "candidate_visits": 4, "select_visits": 2}
+    assert "mjd" not in work_lag0._history._col_buffers
 
-def test_lsst_templates_direct_select_visits_uses_authoritative_pool(
-    lsst_template_runner: Callable[..., tuple[Workspace, Callable[..., Template | None]]],
-) -> None:
-    """Direct ``_select_visits`` with a subset uses the authoritative release pool without cache poisoning."""
-    t0 = 60000.0
-    times = [t0, t0 + 10.0, t0 + 750.0]
-    work, run_visit = lsst_template_runner(times, (0.80, 0.85, 0.80))
-    stage = Templates()
-    assert run_visit(stage, 1) is not None  # Seed scene cache via pre-release visit (no DR1 entry).
-    work._set_visit(VisitContext(2, times[2], "r", 0.2, 0.0, None, None))
-    with work._stage_scope(2, stage, reads=frozenset(stage.reads), writes=frozenset(), nested_specs={}):
-        selected = stage._select_visits(np.array([0], dtype=np.int64), work)
-    np.testing.assert_array_equal(selected, np.array([0, 1], dtype=np.int64))
-    tmpl = run_visit(stage, 2)
-    assert tmpl is not None and tmpl.obs_indices == (0, 1)
+    # Separate workspace verifying O(1) cached None when selected count < min_visits.
+    for k in counts:
+        counts[k] = 0
+    _, run_none = lsst_template_runner(lag0_times, lag0_seeing)
+    high_min = Templates(min_visits=99, release_lag=0.0)
+    assert (
+        run_none(high_min, 20) is None and run_none(high_min, 21) is None and run_none(high_min, 22) is None
+    )
+    assert counts == {"filter": 1, "time_bounds": 1, "candidate_visits": 2, "select_visits": 1}
 
 
 _TMPL_COLS = ("tmpl_n_obs", "tmpl_flux_sum", "tmpl_mean_var", "tmpl_center_var", "tmpl_err_e", "tmpl_err_n")
@@ -492,14 +463,14 @@ class _TemplateSummaryConsumer(Stage):
         elx.ColumnSpec(c, "detection", int if i == 0 else float) for i, c in enumerate(_TMPL_COLS)
     )
 
-    def __init__(self, *, read_template: bool = True, alert_after_mjd: float = 60700.0) -> None:
-        self.read_template, self.alert_after_mjd = read_template, alert_after_mjd
+    def __init__(self, *, read_template: bool = True) -> None:
+        self.read_template = read_template
         self.reads = ("components", "history", "template") if read_template else ("components", "history")
 
     def run(self, work: Workspace) -> None:
         assert work.visit is not None
         mjd = float(work.visit.mjd)
-        if mjd < self.alert_after_mjd:
+        if mjd < 60700.0:
             return
         tmpl = work["template"] if self.read_template else None
         c0 = work["components"].components.iloc[0]

@@ -42,31 +42,27 @@ LSST_DEFAULT_EXT_COEFF: dict[str, float] = {
 _FOOTPRINT_TO_FWHM_SQ: float = 2.0 * math.log(2.0) / math.pi
 _EMPTY_FLOAT64: NDArray[np.float64] = np.empty(0, dtype=np.float64)
 _EMPTY_FLOAT64.flags.writeable = False
-_SelectionParams = tuple[float, float, float, int, dict[str, float] | float | None]
-_TemplateKey = tuple[int, float, int]
 
 
 @dataclass(slots=True)
 class _ReleaseCacheEntry:
-    """Mutable active-release selection and template cache entry for one band."""
+    """Mutable active-release selection cache entry for one band."""
 
     release_num: int
-    eff_cutoff: float
     n_det: int
     selected: NDArray[np.int64]
-    params: _SelectionParams
-    tmpl_key: _TemplateKey | None = None
-    cached_tmpl: Template | None = None
 
 
 def _select_sharpest(
     obs_idx: NDArray[np.int64], seeing: NDArray[np.float64], limit: int
 ) -> NDArray[np.int64]:
-    """Return up to ``limit`` sharpest visits ordered ascending by ``(seeing, obs_idx)``."""
-    if obs_idx.size <= 1:
-        return obs_idx
-    order = np.lexsort((obs_idx, seeing))
-    selected = np.asarray(obs_idx[order[:limit]], dtype=np.int64)
+    """Return up to ``limit`` sharpest visits (tie-broken by ``obs_idx``) in input chronological order."""
+    if obs_idx.size <= limit:
+        selected = np.asarray(obs_idx, dtype=np.int64)
+    else:
+        order = np.lexsort((obs_idx, seeing))[:limit]
+        order.sort()
+        selected = np.asarray(obs_idx[order], dtype=np.int64)
     selected.flags.writeable = False
     return selected
 
@@ -326,7 +322,7 @@ class Templates(CoaddTemplates):
 
     def _resolve_active_release_entry(
         self, cache: _SceneTemplateCache, visit: VisitContext, work: Workspace
-    ) -> tuple[int, float, int, _SelectionParams, _ReleaseCacheEntry | None] | None:
+    ) -> tuple[int, float, int, _ReleaseCacheEntry | None] | None:
         """Resolve active DRP release metadata and validate any cached band entry, or ``None`` pre-DR1."""
         t0 = self.survey_start
         if t0 is None:
@@ -343,24 +339,12 @@ class Templates(CoaddTemplates):
             return None
 
         eff_cutoff = t0 + release_num * self.release_interval
-        params: _SelectionParams = (
-            self.max_seeing,
-            self.min_eff_time_zp_scale,
-            self.quantile_max,
-            self.n_visits_min,
-            self.ext_coeff,
-        )
         band_cache: dict[str, _ReleaseCacheEntry] = cache.selection_cache.setdefault("_bands", {})
         n_det = cache.last_n_detections
         entry = band_cache.get(band)
-        if (
-            entry is not None
-            and entry.release_num == release_num
-            and entry.eff_cutoff == eff_cutoff
-            and entry.params == params
-        ):
+        if entry is not None and entry.release_num == release_num:
             if n_det == entry.n_det:
-                return release_num, eff_cutoff, n_det, params, entry
+                return release_num, eff_cutoff, n_det, entry
             if n_det > entry.n_det:
                 order_map = cache.obs_order_by_band.get(band)
                 if order_map is None:
@@ -374,23 +358,22 @@ class Templates(CoaddTemplates):
                     )
                 if valid:
                     entry.n_det = n_det
-                    return release_num, eff_cutoff, n_det, params, entry
-        return release_num, eff_cutoff, n_det, params, None
+                    return release_num, eff_cutoff, n_det, entry
+        return release_num, eff_cutoff, n_det, None
 
     def _try_cached_template(
         self, cache: _SceneTemplateCache, visit: VisitContext, work: Workspace
     ) -> tuple[bool, Template | None]:
         """Return ``(True, cached_template)`` on a valid active-release cache hit."""
-        if type(self)._select_visits is not Templates._select_visits:
-            return False, None
         resolved = self._resolve_active_release_entry(cache, visit, work)
-        entry = None if resolved is None else resolved[4]
-        if entry is not None and entry.tmpl_key == (
-            self.min_visits,
-            self.astrometric_error,
-            self.cell_size_px,
-        ):
-            return True, entry.cached_tmpl
+        entry = None if resolved is None else resolved[3]
+        if entry is None:
+            return False, None
+        if entry.selected.size < self.min_visits:
+            return True, None
+        acc = cache.accumulators.get(visit.filter)
+        if acc is not None and np.array_equal(acc.selected_obs_arr, entry.selected):
+            return True, acc.template
         return False, None
 
     def _select_visits(self, candidate_obs_idx: NDArray[np.int64], work: Workspace) -> NDArray[np.int64]:
@@ -404,43 +387,12 @@ class Templates(CoaddTemplates):
             qual_obs, qual_seeing = self._filter_quality_and_seeing(obstable, candidate_obs_idx, band)
             return _select_sharpest(qual_obs, qual_seeing, self.pre_release_max_visits)
 
-        release_num, eff_cutoff, n_det, params, entry = resolved
+        release_num, eff_cutoff, n_det, entry = resolved
         if entry is None:
             pool = cache.candidate_visits(band, eff_cutoff)
             qual_obs, qual_seeing = self._filter_quality_and_seeing(obstable, pool, band)
             limit = max(int(np.round(self.quantile_max * qual_obs.size)), self.n_visits_min)
             selected = _select_sharpest(qual_obs, qual_seeing, limit)
-            entry = _ReleaseCacheEntry(release_num, eff_cutoff, n_det, selected, params)
+            entry = _ReleaseCacheEntry(release_num, n_det, selected)
             cache.selection_cache["_bands"][band] = entry
-        if type(self)._select_visits is Templates._select_visits:
-            cache.selection_cache["_pending_tmpl_entry"] = entry
         return entry.selected
-
-    def run(self, work: Workspace) -> None:
-        """Build or reuse the band's LSST coadd :class:`~emulynx.images.Template` on ``work["template"]``.
-
-        Parameters
-        ----------
-        work : Workspace
-            Per-scene workspace with an active visit context.
-
-        Raises
-        ------
-        CompatibilityError
-            If ``work.visit`` is ``None`` or grid metadata is invalid.
-        ValueError
-            If any selected visit has non-positive or non-finite background variance.
-        """
-        pre_cache: _SceneTemplateCache | None = None if work.visit is None else work[_COADD_CACHE_PRODUCT]
-        if pre_cache is not None:
-            pre_cache.selection_cache.pop("_pending_tmpl_entry", None)
-        super().run(work)
-        cache: _SceneTemplateCache = work[_COADD_CACHE_PRODUCT]
-        pending: _ReleaseCacheEntry | None = cache.selection_cache.pop("_pending_tmpl_entry", None)
-        if pending is not None and work.visit is not None:
-            pending.tmpl_key = (self.min_visits, self.astrometric_error, self.cell_size_px)
-            pending.cached_tmpl = (
-                None
-                if pending.selected.size < self.min_visits
-                else cache.accumulators[work.visit.filter].template
-            )
