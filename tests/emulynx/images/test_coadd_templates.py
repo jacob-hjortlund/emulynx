@@ -25,6 +25,7 @@ from emulynx.images import (
     visit_background_variance,
     visit_pixel_variance,
 )
+from emulynx.images import templates as _templates_mod
 from emulynx.images.templates import (
     _COADD_CACHE_PRODUCT,
     _BandAccumulator,
@@ -589,3 +590,120 @@ def test_coadd_templates_validation_and_edge_cases(
     work_zero = _setup_coadd_workspace(make_workspace, run_stage_in_workspace, zero_bg_obs)
     with pytest.raises(ValueError, match="background variance"):
         _run_coadd_visit(work_zero, CoaddTemplates(), zero_bg_obs, 1, run_stage_in_workspace)
+
+
+def _assert_templates_equal(actual: Template | None, expected: Template | None) -> None:
+    """Assert two Templates are bit-for-bit equal in image, variance, PSF, and metadata."""
+    assert isinstance(actual, Template) and isinstance(expected, Template)
+    assert actual.obs_indices == expected.obs_indices and actual.weights == expected.weights
+    assert actual.mean_variance == expected.mean_variance and actual.err_tmpl == expected.err_tmpl
+    assert actual.image.variance is not None and expected.image.variance is not None
+    np.testing.assert_array_equal(actual.image.data, expected.image.data)
+    np.testing.assert_array_equal(actual.image.variance, expected.image.variance)
+    np.testing.assert_array_equal(actual.psf.kernel, expected.psf.kernel)
+
+
+@pytest.mark.parametrize("n_visits", [20, 60, 180])
+def test_coadd_templates_linear_scaling_operation_count(
+    monkeypatch: pytest.MonkeyPatch,
+    make_scene_grid: Callable[..., SceneGrid],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    n_visits: int,
+) -> None:
+    """CoaddTemplates runs exactly V - 1 visit convolutions and one range_search per scene."""
+    obs = _make_coadd_obstable(
+        seeing=[0.7 + 0.05 * (i % 5) for i in range(n_visits)],
+        sky_bg_e=[400.0 + 10.0 * (i % 7) for i in range(n_visits)],
+        zp=[1.0] * n_visits,
+        radius=3.0,
+    )
+    fake_static = _make_fake_static(make_scene_grid(32, 32), ((16, 16, 1000.0),))
+    work = _setup_coadd_workspace(make_workspace, run_stage_in_workspace, obs, static_light=fake_static)
+    counts = {"conv": 0, "search": 0}
+    orig_conv, orig_search = _templates_mod._convolve_static_light_native, ObsTable.range_search
+
+    def _spy(key: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            counts[key] += 1
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    monkeypatch.setattr(_templates_mod, "_convolve_static_light_native", _spy("conv", orig_conv))
+    monkeypatch.setattr(ObsTable, "range_search", _spy("search", orig_search))
+    stage, tmpl = CoaddTemplates(), None
+    for obs_idx in range(n_visits):
+        tmpl = _run_coadd_visit(work, stage, obs, obs_idx, run_stage_in_workspace)
+    assert isinstance(tmpl, Template) and tmpl.obs_indices == tuple(range(n_visits - 1))
+    assert counts == {"conv": n_visits - 1, "search": 1}
+
+
+def test_coadd_templates_skipped_on_demand_visits_bit_for_bit_parity(
+    make_scene_grid: Callable[..., SceneGrid],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+) -> None:
+    """Skipping on_demand visits yields bit-for-bit parity on visits [3, 7, 11] with history cuts."""
+    obs = _make_coadd_obstable(
+        seeing=[0.75 + 0.12 * (i % 4) for i in range(12)],
+        sky_bg_e=[300.0 + 60.0 * (i % 5) for i in range(12)],
+        zp=[0.9 + 0.1 * (i % 3) for i in range(12)],
+    )
+    fake_static = _make_fake_static(make_scene_grid(48, 48), ((20, 26, 1500.0),))
+    stage, det_df = CoaddTemplates(astrometric_error=0.012), pd.DataFrame({"flux": [100.0, 120.0]})
+
+    def _run_seq(visits: tuple[int, ...]) -> dict[int, Template | None]:
+        work = _setup_coadd_workspace(make_workspace, run_stage_in_workspace, obs, static_light=fake_static)
+        out: dict[int, Template | None] = {}
+        for v in visits:
+            if v == 7:
+                for det_obs in (5, 2):
+                    ctx = _make_visit_context(det_obs, 60000.0 + det_obs, "r")
+                    work._history._append_visit(ctx, det_df, None, None, scene_id=0)
+            tmpl = _run_coadd_visit(work, stage, obs, v, run_stage_in_workspace)
+            if v in (3, 7, 11):
+                out[v] = tmpl
+        return out
+
+    full, skipped = _run_seq(tuple(range(12))), _run_seq((3, 7, 11))
+    assert isinstance(full[3], Template) and isinstance(full[7], Template)
+    assert 2 in full[3].obs_indices and 2 not in full[7].obs_indices and 5 not in full[7].obs_indices
+    for v in (3, 7, 11):
+        _assert_templates_equal(full[v], skipped[v])
+
+
+def test_coadd_templates_missing_band_min_visits_static_light_none_and_stateless(
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+) -> None:
+    """Missing band/min_visits return None; static_light=None, reuse, and compat checks hold."""
+    df = _make_coadd_obstable(seeing=[0.8, 0.9, 0.85], sky_bg_e=[400.0, 450.0, 420.0], zp=[1.0] * 3)._table
+    df = df.assign(ra=[180.0, 180.01, 10.0], dec=[0.0, 0.0, -30.0], filter=["r", "r", "g"])
+    obs_band = ObsTable(df, pixel_scale=0.2, radius=1.0, survey_name="coadd_missing_band")
+    shared = CoaddTemplates(astrometric_error=0.010)
+    work_1 = _setup_coadd_workspace(make_workspace, run_stage_in_workspace, obs_band)
+    assert _run_coadd_visit(work_1, shared, obs_band, 2, run_stage_in_workspace) is None
+    assert _run_coadd_visit(work_1, CoaddTemplates(min_visits=2), obs_band, 1, run_stage_in_workspace) is None
+    tmpl_1 = _run_coadd_visit(work_1, shared, obs_band, 1, run_stage_in_workspace)
+    assert isinstance(tmpl_1, Template) and tmpl_1.obs_indices == (0,)
+    obs_2 = _make_coadd_obstable(seeing=[0.7, 1.0, 0.9], sky_bg_e=[250.0, 600.0, 500.0], zp=[1.2, 0.9, 1.0])
+    work_2 = _setup_coadd_workspace(make_workspace, run_stage_in_workspace, obs_2)
+    work_ref = _setup_coadd_workspace(make_workspace, run_stage_in_workspace, obs_2)
+    _assert_templates_equal(
+        _run_coadd_visit(work_2, shared, obs_2, 2, run_stage_in_workspace),
+        _run_coadd_visit(work_ref, CoaddTemplates(astrometric_error=0.010), obs_2, 2, run_stage_in_workspace),
+    )
+    obs_no_time = ObsTable(df, pixel_scale=0.2, radius=1.0, survey_name="no_time")
+    obs_no_time._table = obs_no_time._table.drop(columns=["time"])
+    obs_nan_time = ObsTable(df, pixel_scale=0.2, radius=1.0, survey_name="nan_time")
+    obs_nan_time._table.loc[0, "time"] = float("nan")
+    for bad_obs in (
+        _make_coadd_obstable(seeing=[0.8], sky_bg_e=[400.0], zp=[1.0], radius=None),
+        _make_coadd_obstable(seeing=[0.8], sky_bg_e=[400.0], zp=[1.0], radius=-0.5),
+        obs_no_time,
+        obs_nan_time,
+        ObsTable(df.drop(columns=["sky_bg_e"]), pixel_scale=0.2, radius=1.0, survey_name="no_sky"),
+    ):
+        with pytest.raises(CompatibilityError):
+            shared.check_compatibility(make_survey_from_obstable(bad_obs))
