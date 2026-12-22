@@ -363,9 +363,9 @@ class Templates(CoaddTemplates):
                 return release_num, eff_cutoff, n_det, params, entry
             if n_det > entry.n_det:
                 order_map = cache.obs_order_by_band.get(band)
-                valid = order_map is None
-                if not valid:
-                    assert order_map is not None
+                if order_map is None:
+                    valid = True
+                else:
                     band_times = cache.covering_by_band[band][0]
                     det_obs = work["history"].detection_column_arrays(("obs_idx",))["obs_idx"][0]
                     valid = not any(
@@ -406,20 +406,7 @@ class Templates(CoaddTemplates):
 
         release_num, eff_cutoff, n_det, params, entry = resolved
         if entry is None:
-            cov_entry = cache.covering_by_band.get(band)
-            cut = (
-                0
-                if candidate_obs_idx.size == 0 or cov_entry is None
-                else int(np.searchsorted(cov_entry[0], eff_cutoff, side="left"))
-            )
-            order_map = cache.obs_order_by_band[band] if cut > 0 else {}
-            pool = (
-                np.array(
-                    [o for o in candidate_obs_idx.tolist() if order_map.get(o, cut) < cut], dtype=np.int64
-                )
-                if cut > 0
-                else _EMPTY_INT64
-            )
+            pool = cache.candidate_visits(band, eff_cutoff)
             qual_obs, qual_seeing = self._filter_quality_and_seeing(obstable, pool, band)
             limit = max(int(np.round(self.quantile_max * qual_obs.size)), self.n_visits_min)
             selected = _select_sharpest(qual_obs, qual_seeing, limit)

@@ -432,34 +432,52 @@ def test_lsst_templates_active_release_o1_selection_cache(
         assert tmpl is not None and tmpl.obs_indices == (exp_g if j % 2 == 0 else exp_r)
         if j % 10 == 0:
             _detect(obs_idx, times[obs_idx], filters[obs_idx])
-    assert counts == {"filter": 2, "time_bounds": 1, "candidate_visits": 2, "select_visits": 2}
+    assert counts == {"filter": 2, "time_bounds": 1, "candidate_visits": 4, "select_visits": 2}
 
     # Pre-cutoff detection in 'g' + non-covering detection leave 'r' cached while invalidating 'g'.
     _detect(0, times[0], "g")
     _detect(9999, t0, "r")
     assert (tmpl_r := run_visit(stage, dr1_start + n_dr1 + 1)) is not None and tmpl_r.obs_indices == exp_r
-    assert counts == {"filter": 2, "time_bounds": 1, "candidate_visits": 2, "select_visits": 2}
+    assert counts == {"filter": 2, "time_bounds": 1, "candidate_visits": 4, "select_visits": 2}
     tmpl_g1, tmpl_g2 = run_visit(stage, dr1_start + n_dr1), run_visit(stage, dr1_start + n_dr1 + 2)
     assert tmpl_g1 is not None and tmpl_g2 is not None
     assert tmpl_g1.obs_indices == tmpl_g2.obs_indices == tuple(range(2, 26, 2))
-    assert counts == {"filter": 3, "time_bounds": 1, "candidate_visits": 3, "select_visits": 3}
+    assert counts == {"filter": 3, "time_bounds": 1, "candidate_visits": 6, "select_visits": 3}
 
     # Drifted-MJD 'r' detection (lag=0): ObsTable time < eff_cutoff invalidates despite mjd >= cutoff.
     lag0 = Templates(release_lag=0.0)
     assert (hit_lag0 := run_visit(lag0, y1_n)) is not None and hit_lag0.obs_indices == exp_r
-    assert counts["candidate_visits"] == 3
+    assert counts["candidate_visits"] == 6
     _detect(1, t0 + 500.0, "r")
     inv_r, cached_r = run_visit(lag0, y1_n + 1), run_visit(lag0, y1_n + 2)
     assert inv_r is not None and cached_r is not None
     assert inv_r.obs_indices == cached_r.obs_indices == tuple(range(3, 27, 2))
-    assert counts == {"filter": 4, "time_bounds": 1, "candidate_visits": 4, "select_visits": 4}
+    assert counts == {"filter": 4, "time_bounds": 1, "candidate_visits": 8, "select_visits": 4}
 
     # None template (< min_visits) caches in O(1) and tmpl_key change recomputes without re-filtering.
     high_min = Templates(min_visits=99, release_lag=0.0)
     assert run_visit(high_min, y1_n + 1) is None and run_visit(high_min, y1_n + 2) is None
-    assert counts == {"filter": 4, "time_bounds": 1, "candidate_visits": 5, "select_visits": 5}
+    assert counts == {"filter": 4, "time_bounds": 1, "candidate_visits": 9, "select_visits": 5}
     assert (restored := run_visit(lag0, y1_n + 2)) is not None and restored.obs_indices == inv_r.obs_indices
-    assert counts == {"filter": 4, "time_bounds": 1, "candidate_visits": 6, "select_visits": 6}
+    assert counts == {"filter": 4, "time_bounds": 1, "candidate_visits": 10, "select_visits": 6}
+    assert "mjd" not in work._history._col_buffers
+
+
+def test_lsst_templates_direct_select_visits_uses_authoritative_pool(
+    lsst_template_runner: Callable[..., tuple[Workspace, Callable[..., Template | None]]],
+) -> None:
+    """Direct ``_select_visits`` with a subset uses the authoritative release pool without cache poisoning."""
+    t0 = 60000.0
+    times = [t0, t0 + 10.0, t0 + 750.0]
+    work, run_visit = lsst_template_runner(times, (0.80, 0.85, 0.80))
+    stage = Templates()
+    assert run_visit(stage, 1) is not None  # Seed scene cache via pre-release visit (no DR1 entry).
+    work._set_visit(VisitContext(2, times[2], "r", 0.2, 0.0, None, None))
+    with work._stage_scope(2, stage, reads=frozenset(stage.reads), writes=frozenset(), nested_specs={}):
+        selected = stage._select_visits(np.array([0], dtype=np.int64), work)
+    np.testing.assert_array_equal(selected, np.array([0, 1], dtype=np.int64))
+    tmpl = run_visit(stage, 2)
+    assert tmpl is not None and tmpl.obs_indices == (0, 1)
 
 
 _TMPL_COLS = ("tmpl_n_obs", "tmpl_flux_sum", "tmpl_mean_var", "tmpl_center_var", "tmpl_err_e", "tmpl_err_n")
