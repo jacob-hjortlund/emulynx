@@ -26,34 +26,17 @@ def _make_astrometry_obstable(
     n_rows: int = 3,
     rotation: float | list[float] | None = 0.0,
     ra0: float = 180.0,
-    dec0: float = 0.0,
 ) -> ObsTable:
     """Build a compact ObsTable with configurable East-of-North rotation angles."""
     data: dict[str, Any] = {
         "ra": [ra0] * n_rows,
-        "dec": [dec0] * n_rows,
+        "dec": [0.0] * n_rows,
         "time": [60000.0 + float(i) for i in range(n_rows)],
         "filter": ["r"] * n_rows,
     }
     if rotation is not None:
         data["rotation"] = [rotation] * n_rows if isinstance(rotation, int | float) else rotation
     return ObsTable(pd.DataFrame(data), survey_name="astrometry_test")
-
-
-def _worker_draw_astrometry(
-    args: tuple[KeyedSampler, np.ndarray, np.ndarray, np.ndarray, float, float, int],
-) -> tuple[Any, Any]:
-    """Evaluate draw_astrometric_error inside a spawned worker process."""
-    sampler, obs_idx, ra_deg, dec_deg, pixel_scale, astrometric_error, cell_size_px = args
-    return draw_astrometric_error(
-        sampler,
-        obs_idx,
-        ra_deg,
-        dec_deg,
-        pixel_scale=pixel_scale,
-        astrometric_error=astrometric_error,
-        cell_size_px=cell_size_px,
-    )
 
 
 def test_detector_cell_indices_boresight_centered_and_seams(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -64,7 +47,7 @@ def test_detector_cell_indices_boresight_centered_and_seams(monkeypatch: pytest.
 
     pixel_scale = 0.2
     sampler = KeyedSampler(
-        seed=11, survey_name="astrometry_test", obstable=_make_astrometry_obstable(ra0=0.0, dec0=0.0)
+        seed=11, survey_name="astrometry_test", obstable=_make_astrometry_obstable(ra0=0.0)
     )
 
     # Sky-projected probes strictly inside/outside +/-2000-px seams on both axes (libm-robust).
@@ -267,8 +250,16 @@ def test_draw_astrometric_error_same_cell_shared_and_worker_invariance(
         assert vec_e[k] == se
         assert vec_n[k] == sn
 
-    payload = (sampler, obs_vec, ra_vec, dec_vec, pixel_scale, 0.010, DEFAULT_DETECTOR_CELL_PX)
-    worker_e, worker_n = list(spawn_pool.map(_worker_draw_astrometry, [payload]))[0]
+    worker_e, worker_n = spawn_pool.submit(
+        draw_astrometric_error,
+        sampler,
+        obs_vec,
+        ra_vec,
+        dec_vec,
+        pixel_scale=pixel_scale,
+        astrometric_error=0.010,
+        cell_size_px=DEFAULT_DETECTOR_CELL_PX,
+    ).result()
     np.testing.assert_array_equal(worker_e, vec_e)
     np.testing.assert_array_equal(worker_n, vec_n)
 
@@ -303,6 +294,21 @@ def test_draw_astrometric_error_same_cell_shared_and_worker_invariance(
         ee, en = draw_astrometric_error(sampler, 0, [], [], pixel_scale=pixel_scale, astrometric_error=err)
         assert isinstance(ee, np.ndarray) and ee.dtype == np.float64 and ee.shape == (0,)
         assert isinstance(en, np.ndarray) and en.dtype == np.float64 and en.shape == (0,)
+
+    # Mixed broadcast (d): 2D (M, 1) obs_idx vs (1, N) sky coords matches elementwise scalar draws.
+    obs_col = obs_vec[:, None]
+    ra_row, dec_row = ra_sv[None, :], dec_sv[None, :]
+    grid_e, grid_n = draw_astrometric_error(
+        sampler, obs_col, ra_row, dec_row, pixel_scale=pixel_scale, astrometric_error=0.010
+    )
+    assert isinstance(grid_e, np.ndarray) and isinstance(grid_n, np.ndarray)
+    assert grid_e.shape == (3, 3) and grid_n.shape == (3, 3)
+    for m in range(3):
+        for n in range(3):
+            se, sn = draw_astrometric_error(
+                sampler, int(obs_vec[m]), float(ra_sv[n]), float(dec_sv[n]), pixel_scale=pixel_scale
+            )
+            assert grid_e[m, n] == se and grid_n[m, n] == sn
 
 
 def test_astrometry_validation_and_overflow() -> None:

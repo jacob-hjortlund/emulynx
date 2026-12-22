@@ -322,7 +322,6 @@ def _make_noise_plane(
     ra0: float = 180.0,
     dec0: float = 0.0,
     rotation: float = 0.0,
-    pixel_scale: float = 0.2,
     origin_i: int = 0,
     origin_j: int = 0,
 ) -> ImagePlane:
@@ -333,15 +332,15 @@ def _make_noise_plane(
         ra0=ra0,
         dec0=dec0,
         rotation=rotation,
-        pixel_scale=pixel_scale,
+        pixel_scale=0.2,
         origin_i=origin_i,
         origin_j=origin_j,
     )
 
 
-def _make_noise_sampler(n_rows: int = 2, seed: int = 12345) -> KeyedSampler:
+def _make_noise_sampler(n_rows: int = 2) -> KeyedSampler:
     """Build a KeyedSampler backed by _make_noise_obstable."""
-    return KeyedSampler(seed=seed, survey_name="noise_test", obstable=_make_noise_obstable(n_rows=n_rows))
+    return KeyedSampler(seed=12345, survey_name="noise_test", obstable=_make_noise_obstable(n_rows=n_rows))
 
 
 @pytest.mark.parametrize("rotation", [0.0, 30.0, 45.0])
@@ -393,19 +392,15 @@ def test_draw_visit_pixel_noise_rotation_sign(rotation: float) -> None:
         ra0=ra0,
         dec0=dec0,
         rotation=rotation,
-        pixel_scale=pixel_scale,
         origin_i=-base_i,
         origin_j=-base_j,
     )
-    boresight_plane = _make_noise_plane(
-        shape=(8, 8), ra0=180.0, dec0=0.0, rotation=rotation, pixel_scale=pixel_scale
-    )
+    boresight_plane = _make_noise_plane(shape=(8, 8), ra0=180.0, dec0=0.0, rotation=rotation)
     wrong_sign_plane = _make_noise_plane(
         shape=(8, 8),
         ra0=ra0,
         dec0=dec0,
         rotation=-rotation,
-        pixel_scale=pixel_scale,
         origin_i=-base_i,
         origin_j=-base_j,
     )
@@ -443,7 +438,11 @@ def test_draw_visit_pixel_noise_stream_separation(rotation: float) -> None:
 
 def test_draw_visit_pixel_noise_scene_separation_and_bounds() -> None:
     """Separated scenes are independent; out-of-range coords, bad streams, and bad obs_idx fail."""
-    sampler = _make_noise_sampler(n_rows=2)
+    sampler = KeyedSampler(
+        seed=12345,
+        survey_name="noise_test",
+        obstable=_make_noise_obstable(df_overrides={"ra": [180.0, 180.0], "dec": [0.0, 0.0]}, n_rows=2),
+    )
     plane_a = _make_noise_plane(shape=(64, 64), ra0=180.0, dec0=0.0, rotation=30.0)
     plane_b = _make_noise_plane(shape=(64, 64), ra0=180.05, dec0=0.02, rotation=30.0)
 
@@ -454,7 +453,7 @@ def test_draw_visit_pixel_noise_scene_separation_and_bounds() -> None:
     assert abs(float(np.corrcoef(noise_a.ravel(), noise_v1.ravel())[0, 1])) < 0.08
     assert np.intersect1d(noise_a.ravel(), noise_b.ravel()).size == 0
 
-    far_plane = _make_noise_plane(shape=(4, 4), ra0=180.0, dec0=89.9999999999, pixel_scale=0.2)
+    far_plane = _make_noise_plane(shape=(4, 4), ra0=180.0, dec0=89.9999999999)
     with pytest.raises(ValueError, match="safe int64 range"):
         draw_visit_pixel_noise(sampler, 0, far_plane)
 

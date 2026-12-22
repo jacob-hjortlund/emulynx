@@ -8,7 +8,13 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from numpy.typing import ArrayLike, NDArray
 
 from .._validation import coerce_float64_array, coerce_int64_array, require_float, require_int
-from ..sampler import _MAX_LATTICE_COORD, KeyedSampler, _read_obstable_floats, rotate_tangent_to_frame
+from ..sampler import (
+    _MAX_LATTICE_COORD,
+    KeyedSampler,
+    _check_obs_idx_bounds,
+    _resolve_obstable_column_values,
+    rotate_tangent_to_frame,
+)
 
 __all__ = [
     "DEFAULT_ASTROMETRIC_ERROR_ARCSEC",
@@ -41,11 +47,11 @@ def _prepare_astrometry_inputs(
     float,
     int,
     NDArray[np.int64],
-    NDArray[np.int64],
     NDArray[np.float64],
     NDArray[np.float64],
+    tuple[int, ...],
 ]:
-    """Validate sampler/parameters, Series alignment, bounds, and broadcast inputs."""
+    """Validate sampler/parameters, Series alignment, bounds, and output broadcast shape."""
     obstable = sampler._require_obstable()
     ps = require_float(pixel_scale, name="pixel_scale", min_val=0.0, strict_min=True)
     cell_px = require_int(cell_size_px, name="cell_size_px", min_val=1)
@@ -54,38 +60,33 @@ def _prepare_astrometry_inputs(
         if not series_inputs[0].index.equals(other.index):
             raise ValueError("Input pandas Series (obs_idx, ra_deg, dec_deg) must share identical indexes.")
     obs_arr = coerce_int64_array(obs_idx, name="obs_idx", allow_scalar=True)
-    n_obs = len(obstable)
-    if obs_arr.size > 0 and (int(obs_arr.min()) < 0 or int(obs_arr.max()) >= n_obs):
-        raise IndexError(f"obs_idx values must lie in [0, {n_obs}).")
+    _check_obs_idx_bounds(obs_arr, len(obstable))
     ra_arr = coerce_float64_array(ra_deg, name="ra_deg")
     dec_arr = coerce_float64_array(dec_deg, name="dec_deg")
     if not (bool(np.all(np.isfinite(ra_arr))) and bool(np.all(np.isfinite(dec_arr)))):
         raise ValueError("Astrometry sky coordinates (ra_deg, dec_deg) must be finite.")
     if bool(np.any((dec_arr < -90.0) | (dec_arr > 90.0))):
         raise ValueError("Astrometry dec_deg must lie in [-90, 90] degrees.")
-    obs_b, ra_b, dec_b = np.broadcast_arrays(obs_arr, ra_arr, dec_arr)
-    return obstable, ps, cell_px, obs_arr, obs_b, ra_b, dec_b
+    out_shape = np.broadcast_shapes(obs_arr.shape, ra_arr.shape, dec_arr.shape)
+    return obstable, ps, cell_px, obs_arr, ra_arr, dec_arr, out_shape
 
 
 def _cell_indices_validated(
     sampler: KeyedSampler,
     obstable: ObsTable,
     obs_arr: NDArray[np.int64],
-    obs_b: NDArray[np.int64],
-    ra_b: NDArray[np.float64],
-    dec_b: NDArray[np.float64],
+    ra_arr: NDArray[np.float64],
+    dec_arr: NDArray[np.float64],
     *,
     pixel_scale: float,
     cell_size_px: int,
 ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
     """Compute signed boresight-centered detector-cell indices for validated arrays."""
-    if obs_arr.ndim == 0:
-        rot: float | NDArray[np.float64] = float(
-            _read_obstable_floats(obstable, "rotation", obs_arr.reshape(1), default=0.0)[0]
-        )
-    else:
-        rot = _read_obstable_floats(obstable, "rotation", obs_b.reshape(-1), default=0.0).reshape(obs_b.shape)
-    x_e, y_n = sampler.sky_to_tangent(ra_b, dec_b, obs_arr if obs_arr.ndim == 0 else obs_b)
+    rot_flat = _resolve_obstable_column_values(obstable, "rotation", obs_arr.reshape(-1), default=0.0)
+    rot: float | NDArray[np.float64] = (
+        float(rot_flat[0]) if obs_arr.ndim == 0 else rot_flat.reshape(obs_arr.shape)
+    )
+    x_e, y_n = sampler.sky_to_tangent(ra_arr, dec_arr, obs_arr)
     x_d, y_d = rotate_tangent_to_frame(x_e, y_n, rot)
     with np.errstate(over="ignore"):
         px_x = x_d / pixel_scale
@@ -146,14 +147,15 @@ def detector_cell_indices(
         If any ``obs_idx`` lies outside ``[0, len(sampler.obstable))``.
     ValueError
         If ``sampler.obstable`` is ``None``, ``pixel_scale`` or ``cell_size_px`` is out
-        of bounds, coordinates are non-finite or outside ``dec`` ``[-90, 90]``, or
-        projected pixel coordinates exceed ``_MAX_LATTICE_COORD``.
+        of bounds, input pandas ``Series`` have misaligned indexes, coordinates are
+        non-finite or outside ``dec`` ``[-90, 90]``, or projected pixel coordinates
+        exceed ``_MAX_LATTICE_COORD``.
     """
-    obstable, ps, cell_px, obs_arr, obs_b, ra_b, dec_b = _prepare_astrometry_inputs(
+    obstable, ps, cell_px, obs_arr, ra_arr, dec_arr, _ = _prepare_astrometry_inputs(
         sampler, obs_idx, ra_deg, dec_deg, pixel_scale=pixel_scale, cell_size_px=cell_size_px
     )
     return _cell_indices_validated(
-        sampler, obstable, obs_arr, obs_b, ra_b, dec_b, pixel_scale=ps, cell_size_px=cell_px
+        sampler, obstable, obs_arr, ra_arr, dec_arr, pixel_scale=ps, cell_size_px=cell_px
     )
 
 
@@ -209,25 +211,25 @@ def draw_astrometric_error(
         If any ``obs_idx`` lies outside ``[0, len(sampler.obstable))``.
     ValueError
         If ``sampler.obstable`` is ``None``, parameters are invalid/non-finite/negative,
-        coordinates are non-finite or outside ``dec`` ``[-90, 90]``, or projected pixel
-        coordinates exceed ``_MAX_LATTICE_COORD``.
+        input pandas ``Series`` have misaligned indexes, coordinates are non-finite or
+        outside ``dec`` ``[-90, 90]``, or projected pixel coordinates exceed
+        ``_MAX_LATTICE_COORD``.
     """
     err_arcsec = require_float(astrometric_error, name="astrometric_error", min_val=0.0, strict_min=False)
-    obstable, ps, cell_px, obs_arr, obs_b, ra_b, dec_b = _prepare_astrometry_inputs(
+    obstable, ps, cell_px, obs_arr, ra_arr, dec_arr, out_shape = _prepare_astrometry_inputs(
         sampler, obs_idx, ra_deg, dec_deg, pixel_scale=pixel_scale, cell_size_px=cell_size_px
     )
-    is_scalar = obs_b.ndim == 0
+    is_scalar = len(out_shape) == 0
     if err_arcsec == 0.0:
         if is_scalar:
             return 0.0, 0.0
-        return np.zeros(obs_b.shape, dtype=np.float64), np.zeros(obs_b.shape, dtype=np.float64)
+        return np.zeros(out_shape, dtype=np.float64), np.zeros(out_shape, dtype=np.float64)
 
     cell_i, cell_j = _cell_indices_validated(
-        sampler, obstable, obs_arr, obs_b, ra_b, dec_b, pixel_scale=ps, cell_size_px=cell_px
+        sampler, obstable, obs_arr, ra_arr, dec_arr, pixel_scale=ps, cell_size_px=cell_px
     )
-    obs_key = obs_arr if obs_arr.ndim == 0 else obs_b
-    d_east = sampler._normal(_EAST_STREAM, obs_key, cell_i, cell_j) * err_arcsec
-    d_north = sampler._normal(_NORTH_STREAM, obs_key, cell_i, cell_j) * err_arcsec
+    d_east = sampler._normal(_EAST_STREAM, obs_arr, cell_i, cell_j) * err_arcsec
+    d_north = sampler._normal(_NORTH_STREAM, obs_arr, cell_i, cell_j) * err_arcsec
     if is_scalar:
         return float(d_east.item()), float(d_north.item())
     return np.asarray(d_east, dtype=np.float64), np.asarray(d_north, dtype=np.float64)
