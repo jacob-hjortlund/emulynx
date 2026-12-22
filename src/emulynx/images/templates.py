@@ -23,7 +23,7 @@ from .._validation import (
 from ..exceptions import CompatibilityError
 from ..sampler import sky_to_tangent
 from ..stages import StageScope, TemplatesStage, _unique_obstable_filters, _validate_obstable_float_col
-from ..workspace import ProductSpec, PSFGridSpec, PSFModel, SceneHistory, Workspace
+from ..workspace import ProductSpec, PSFGridSpec, PSFModel, SceneHistory, VisitContext, Workspace
 from .astrometry import DEFAULT_DETECTOR_CELL_PX, draw_astrometric_error
 from .grid import (
     _UNIFORM_SCALE_RTOL,
@@ -935,6 +935,13 @@ class CoaddTemplates(TemplatesStage):
         _ = work
         return candidate_obs_idx
 
+    def _try_cached_template(
+        self, cache: _SceneTemplateCache, visit: VisitContext, work: Workspace
+    ) -> tuple[bool, Template | None]:
+        """Return ``(True, cached_template)`` on a subclass fast-path hit, else ``(False, None)``."""
+        _ = (cache, visit, work)
+        return False, None
+
     def run(self, work: Workspace) -> None:
         """Build or incrementally extend the band's coadd :class:`Template` on ``work["template"]``.
 
@@ -964,6 +971,10 @@ class CoaddTemplates(TemplatesStage):
 
         band = visit.filter
         cache.update_detected_history(work["history"])
+        hit, cached_tmpl = self._try_cached_template(cache, visit, work)
+        if hit:
+            work["template"] = cached_tmpl
+            return
         cutoff_mjd = cache.visit_time(band, visit.obs_idx, fallback=visit.mjd)
         candidates = cache.candidate_visits(band, cutoff_mjd)
         selected = self._select_visits(candidates, work)

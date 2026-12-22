@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -15,15 +16,18 @@ from numpy.typing import NDArray
 from ..._validation import require_float, require_int, require_nonempty_str
 from ...exceptions import CompatibilityError
 from ...images.astrometry import DEFAULT_ASTROMETRIC_ERROR_ARCSEC, DEFAULT_DETECTOR_CELL_PX
-from ...images.templates import _COADD_CACHE_PRODUCT, CoaddTemplates, _SceneTemplateCache
+from ...images.templates import (
+    _COADD_CACHE_PRODUCT,
+    _EMPTY_INT64,
+    CoaddTemplates,
+    Template,
+    _SceneTemplateCache,
+)
 from ...sampler import _read_obstable_floats
 from ...stages import _unique_obstable_filters, _validate_obstable_float_col
-from ...workspace import Workspace
+from ...workspace import VisitContext, Workspace
 
-__all__ = [
-    "LSST_DEFAULT_EXT_COEFF",
-    "Templates",
-]
+__all__ = ["LSST_DEFAULT_EXT_COEFF", "Templates"]
 
 LSST_DEFAULT_EXT_COEFF: dict[str, float] = {
     "u": 0.458,
@@ -36,25 +40,31 @@ LSST_DEFAULT_EXT_COEFF: dict[str, float] = {
 """Default clear-sky atmospheric extinction magnitudes ``|k_b|`` [mag / airmass] for LSST ``ugrizy``."""
 
 _FOOTPRINT_TO_FWHM_SQ: float = 2.0 * math.log(2.0) / math.pi
-_EMPTY_INT64: NDArray[np.int64] = np.empty(0, dtype=np.int64)
-_EMPTY_INT64.flags.writeable = False
 _EMPTY_FLOAT64: NDArray[np.float64] = np.empty(0, dtype=np.float64)
 _EMPTY_FLOAT64.flags.writeable = False
-_SelectionCacheEntry = tuple[
-    int,
-    float,
-    int,
-    NDArray[np.int64],
-    tuple[float, float, float, int, dict[str, float] | float | None],
-]
+_SelectionParams = tuple[float, float, float, int, dict[str, float] | float | None]
+_TemplateKey = tuple[int, float, int]
+
+
+@dataclass(slots=True)
+class _ReleaseCacheEntry:
+    """Mutable active-release selection and template cache entry for one band."""
+
+    release_num: int
+    eff_cutoff: float
+    n_det: int
+    selected: NDArray[np.int64]
+    params: _SelectionParams
+    tmpl_key: _TemplateKey | None = None
+    cached_tmpl: Template | None = None
 
 
 def _select_sharpest(
     obs_idx: NDArray[np.int64], seeing: NDArray[np.float64], limit: int
 ) -> NDArray[np.int64]:
     """Return up to ``limit`` sharpest visits ordered ascending by ``(seeing, obs_idx)``."""
-    if obs_idx.size == 0:
-        return _EMPTY_INT64
+    if obs_idx.size <= 1:
+        return obs_idx
     order = np.lexsort((obs_idx, seeing))
     selected = np.asarray(obs_idx[order[:limit]], dtype=np.int64)
     selected.flags.writeable = False
@@ -98,7 +108,8 @@ class Templates(CoaddTemplates):
         ``None``. Must be a non-boolean integer ``>= 1``.
     max_seeing : float, default 1.4
         Maximum allowed equal-area Gaussian seeing FWHM [arcsec]; strictly positive
-        and finite.
+        and finite. Note that ``OpSimObsTable`` populates ``"psf_footprint"`` from
+        ``"seeing"`` and therefore uses the ``psf_footprint`` conversion branch.
     min_eff_time_zp_scale : float, default 0.75
         Minimum allowed ``effTimeZeroPointScale`` [dimensionless]; finite and ``>= 0.0``.
     release_interval : float, default 365.25
@@ -266,24 +277,14 @@ class Templates(CoaddTemplates):
         if isinstance(self.ext_coeff, float):
             return self.ext_coeff
         if isinstance(self.ext_coeff, dict):
-            if band not in self.ext_coeff:
-                raise CompatibilityError(f"ext_coeff mapping is missing filter {band!r}.")
             return self.ext_coeff[band]
         if "ext_coeff" in obstable:
             raw_ext = obstable["ext_coeff"]
             if isinstance(raw_ext, Mapping):
-                if band not in raw_ext:
-                    raise CompatibilityError(f"ObsTable 'ext_coeff' mapping is missing filter {band!r}.")
-                return abs(
-                    require_float(raw_ext[band], name=f"ext_coeff[{band!r}]", exc_type=CompatibilityError)
-                )
+                return abs(float(raw_ext[band]))
             if pd.api.types.is_scalar(raw_ext):
-                return abs(require_float(raw_ext, name="ext_coeff", exc_type=CompatibilityError))
+                return abs(float(raw_ext))
             return np.asarray(np.abs(_read_obstable_floats(obstable, "ext_coeff", obs_idx)), dtype=np.float64)
-        if band not in LSST_DEFAULT_EXT_COEFF:
-            raise CompatibilityError(
-                f"Filter {band!r} has no default LSST extinction coefficient and no 'ext_coeff' was provided."
-            )
         return LSST_DEFAULT_EXT_COEFF[band]
 
     def _filter_quality_and_seeing(
@@ -294,24 +295,18 @@ class Templates(CoaddTemplates):
             return _EMPTY_INT64, _EMPTY_FLOAT64
 
         if "psf_footprint" not in obstable and "seeing" in obstable:
-            seeing = _read_obstable_floats(obstable, "seeing", obs_idx, min_val=0.0, strict_min=True)
+            seeing = _read_obstable_floats(obstable, "seeing", obs_idx)
         else:
-            psf_footprint = _read_obstable_floats(
-                obstable, "psf_footprint", obs_idx, min_val=0.0, strict_min=True
-            )
-            pixel_scale = _read_obstable_floats(
-                obstable, "pixel_scale", obs_idx, min_val=0.0, strict_min=True
-            )
+            psf_footprint = _read_obstable_floats(obstable, "psf_footprint", obs_idx)
+            pixel_scale = _read_obstable_floats(obstable, "pixel_scale", obs_idx)
             seeing = np.asarray(
                 pixel_scale * np.sqrt(psf_footprint * _FOOTPRINT_TO_FWHM_SQ), dtype=np.float64
             )
 
         if "effTimeZeroPointScale" in obstable:
-            eff_zp = _read_obstable_floats(
-                obstable, "effTimeZeroPointScale", obs_idx, min_val=0.0, strict_min=False
-            )
+            eff_zp = _read_obstable_floats(obstable, "effTimeZeroPointScale", obs_idx)
         else:
-            airmass = _read_obstable_floats(obstable, "airmass", obs_idx, min_val=1.0, strict_min=False)
+            airmass = _read_obstable_floats(obstable, "airmass", obs_idx)
             abs_k = self._resolve_ext_coeff(obstable, obs_idx, band)
             eff_zp = np.power(10.0, -0.8 * abs_k * (airmass - 1.0))
 
@@ -329,51 +324,136 @@ class Templates(CoaddTemplates):
             release_num -= 1
         return release_num
 
-    def _select_visits(self, candidate_obs_idx: NDArray[np.int64], work: Workspace) -> NDArray[np.int64]:
-        """Select quality-filtered sharpest visits using pre-release or cached active DRP rules."""
-        visit = work.visit
-        assert visit is not None
-        obstable, band = work.survey_info.obstable, visit.filter
-        cache: _SceneTemplateCache = work[_COADD_CACHE_PRODUCT]
+    def _resolve_active_release_entry(
+        self, cache: _SceneTemplateCache, visit: VisitContext, work: Workspace
+    ) -> tuple[int, float, int, _SelectionParams, _ReleaseCacheEntry | None] | None:
+        """Resolve active DRP release metadata and validate any cached band entry, or ``None`` pre-DR1."""
         t0 = self.survey_start
         if t0 is None:
-            t0_cached = cache.selection_cache.get("_t0")
-            if t0_cached is None:
-                t0 = float(obstable.time_bounds()[0])
-                cache.selection_cache["_t0"] = t0
-            else:
-                t0 = float(t0_cached)
+            cached_t0: float | None = cache.selection_cache.get("_t0")
+            if cached_t0 is None:
+                cached_t0 = float(work.survey_info.obstable.time_bounds()[0])
+                cache.selection_cache["_t0"] = cached_t0
+            t0 = cached_t0
 
+        band = visit.filter
         visit_time = cache.visit_time(band, visit.obs_idx, fallback=visit.mjd)
         release_num = self._release_number(visit_time, t0)
         if release_num < 1:
-            qual_obs, qual_seeing = self._filter_quality_and_seeing(obstable, candidate_obs_idx, band)
-            return _select_sharpest(qual_obs, qual_seeing, self.pre_release_max_visits)
+            return None
 
-        eff_cutoff = min(t0 + release_num * self.release_interval, visit_time)
-        params = (
+        eff_cutoff = t0 + release_num * self.release_interval
+        params: _SelectionParams = (
             self.max_seeing,
             self.min_eff_time_zp_scale,
             self.quantile_max,
             self.n_visits_min,
             self.ext_coeff,
         )
-        band_cache: dict[str, _SelectionCacheEntry] = cache.selection_cache.setdefault("_bands", {})
+        band_cache: dict[str, _ReleaseCacheEntry] = cache.selection_cache.setdefault("_bands", {})
         n_det = cache.last_n_detections
         entry = band_cache.get(band)
-        if entry is not None and entry[0] == release_num and entry[1] == eff_cutoff and entry[4] == params:
-            cached_n_det, cached_sel = entry[2], entry[3]
-            if n_det == cached_n_det:
-                return cached_sel
-            if n_det > cached_n_det:
-                det_mjd, _ = work["history"].detection_column_arrays(("mjd",))["mjd"]
-                if bool(np.all(det_mjd[cached_n_det:n_det] >= eff_cutoff)):
-                    band_cache[band] = (release_num, eff_cutoff, n_det, cached_sel, params)
-                    return cached_sel
+        if (
+            entry is not None
+            and entry.release_num == release_num
+            and entry.eff_cutoff == eff_cutoff
+            and entry.params == params
+        ):
+            if n_det == entry.n_det:
+                return release_num, eff_cutoff, n_det, params, entry
+            if n_det > entry.n_det:
+                order_map = cache.obs_order_by_band.get(band)
+                valid = order_map is None
+                if not valid:
+                    assert order_map is not None
+                    band_times = cache.covering_by_band[band][0]
+                    det_obs = work["history"].detection_column_arrays(("obs_idx",))["obs_idx"][0]
+                    valid = not any(
+                        (pos := order_map.get(oid)) is not None and float(band_times[pos]) < eff_cutoff
+                        for oid in det_obs[entry.n_det : n_det].tolist()
+                    )
+                if valid:
+                    entry.n_det = n_det
+                    return release_num, eff_cutoff, n_det, params, entry
+        return release_num, eff_cutoff, n_det, params, None
 
-        pool = cache.candidate_visits(band, eff_cutoff)
-        qual_obs, qual_seeing = self._filter_quality_and_seeing(obstable, pool, band)
-        limit = max(int(np.round(self.quantile_max * qual_obs.size)), self.n_visits_min)
-        selected = _select_sharpest(qual_obs, qual_seeing, limit)
-        band_cache[band] = (release_num, eff_cutoff, n_det, selected, params)
-        return selected
+    def _try_cached_template(
+        self, cache: _SceneTemplateCache, visit: VisitContext, work: Workspace
+    ) -> tuple[bool, Template | None]:
+        """Return ``(True, cached_template)`` on a valid active-release cache hit."""
+        if type(self)._select_visits is not Templates._select_visits:
+            return False, None
+        resolved = self._resolve_active_release_entry(cache, visit, work)
+        entry = None if resolved is None else resolved[4]
+        if entry is not None and entry.tmpl_key == (
+            self.min_visits,
+            self.astrometric_error,
+            self.cell_size_px,
+        ):
+            return True, entry.cached_tmpl
+        return False, None
+
+    def _select_visits(self, candidate_obs_idx: NDArray[np.int64], work: Workspace) -> NDArray[np.int64]:
+        """Select quality-filtered sharpest visits using pre-release or cached active DRP rules."""
+        visit = work.visit
+        assert visit is not None
+        obstable, band = work.survey_info.obstable, visit.filter
+        cache: _SceneTemplateCache = work[_COADD_CACHE_PRODUCT]
+        resolved = self._resolve_active_release_entry(cache, visit, work)
+        if resolved is None:
+            qual_obs, qual_seeing = self._filter_quality_and_seeing(obstable, candidate_obs_idx, band)
+            return _select_sharpest(qual_obs, qual_seeing, self.pre_release_max_visits)
+
+        release_num, eff_cutoff, n_det, params, entry = resolved
+        if entry is None:
+            cov_entry = cache.covering_by_band.get(band)
+            cut = (
+                0
+                if candidate_obs_idx.size == 0 or cov_entry is None
+                else int(np.searchsorted(cov_entry[0], eff_cutoff, side="left"))
+            )
+            order_map = cache.obs_order_by_band[band] if cut > 0 else {}
+            pool = (
+                np.array(
+                    [o for o in candidate_obs_idx.tolist() if order_map.get(o, cut) < cut], dtype=np.int64
+                )
+                if cut > 0
+                else _EMPTY_INT64
+            )
+            qual_obs, qual_seeing = self._filter_quality_and_seeing(obstable, pool, band)
+            limit = max(int(np.round(self.quantile_max * qual_obs.size)), self.n_visits_min)
+            selected = _select_sharpest(qual_obs, qual_seeing, limit)
+            entry = _ReleaseCacheEntry(release_num, eff_cutoff, n_det, selected, params)
+            cache.selection_cache["_bands"][band] = entry
+        if type(self)._select_visits is Templates._select_visits:
+            cache.selection_cache["_pending_tmpl_entry"] = entry
+        return entry.selected
+
+    def run(self, work: Workspace) -> None:
+        """Build or reuse the band's LSST coadd :class:`~emulynx.images.Template` on ``work["template"]``.
+
+        Parameters
+        ----------
+        work : Workspace
+            Per-scene workspace with an active visit context.
+
+        Raises
+        ------
+        CompatibilityError
+            If ``work.visit`` is ``None`` or grid metadata is invalid.
+        ValueError
+            If any selected visit has non-positive or non-finite background variance.
+        """
+        pre_cache: _SceneTemplateCache | None = None if work.visit is None else work[_COADD_CACHE_PRODUCT]
+        if pre_cache is not None:
+            pre_cache.selection_cache.pop("_pending_tmpl_entry", None)
+        super().run(work)
+        cache: _SceneTemplateCache = work[_COADD_CACHE_PRODUCT]
+        pending: _ReleaseCacheEntry | None = cache.selection_cache.pop("_pending_tmpl_entry", None)
+        if pending is not None and work.visit is not None:
+            pending.tmpl_key = (self.min_visits, self.astrometric_error, self.cell_size_px)
+            pending.cached_tmpl = (
+                None
+                if pending.selected.size < self.min_visits
+                else cache.accumulators[work.visit.filter].template
+            )
