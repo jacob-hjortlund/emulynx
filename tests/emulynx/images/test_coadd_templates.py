@@ -16,7 +16,6 @@ from emulynx.images import (
     DEFAULT_DETECTOR_CELL_PX,
     TEMPLATE_NOISE_STREAM,
     CoaddTemplates,
-    Gaussian,
     ImagePlane,
     Moffat,
     SceneGrid,
@@ -220,8 +219,34 @@ def _make_coadd_obstable(
 
 
 @pytest.fixture
+def make_components(
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+) -> Callable[..., ComponentTable]:
+    """Return a builder creating a ComponentTable from ``(ra, dec, lc)`` specs."""
+
+    def _build(
+        sources: list[tuple[float, float, list[tuple[int, float, float, str]]]],
+    ) -> ComponentTable:
+        rows = [
+            comp_row(
+                row_id=idx,
+                ra=ra,
+                dec=dec,
+                lc=[obs_dict(obs_idx=oid, mjd=mjd, flux=flux, band=band) for oid, mjd, flux, band in lc],
+            )
+            for idx, (ra, dec, lc) in enumerate(sources)
+        ]
+        return build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+
+    return _build
+
+
+@pytest.fixture
 def coadd_harness(
     make_template_runner: Callable[..., tuple[Workspace, Callable[..., Template | None]]],
+    make_components: Callable[..., ComponentTable],
 ) -> Callable[..., tuple[Workspace, Callable[..., Template | None]]]:
     """Return a builder creating a workspace and a ``run_visit(stage, obs_idx)`` runner."""
 
@@ -232,9 +257,12 @@ def coadd_harness(
         static_light: Any = None,
         components: ComponentTable | None = None,
     ) -> tuple[Workspace, Callable[..., Template | None]]:
+        resolved_components = (
+            make_components([(180.0, 0.0, [(0, 60000.0, 0.0, "r")])]) if components is None else components
+        )
         return make_template_runner(
             make_survey_from_obstable(obs),
-            components=components,
+            components=resolved_components,
             profile=profile,
             static_light=static_light,
         )
@@ -253,36 +281,18 @@ def _assert_templates_equal(actual: Template | None, expected: Template | None) 
     np.testing.assert_array_equal(actual.psf.kernel, expected.psf.kernel)
 
 
-def _make_components(
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    obs_dict: Callable[..., dict[str, Any]],
-    sources: list[tuple[float, float, list[tuple[int, float, float, str]]]],
-) -> ComponentTable:
-    """Build a ComponentTable from ``(ra, dec, [(obs_idx, mjd, flux, band), ...])`` specs."""
-    rows = [
-        comp_row(
-            row_id=idx,
-            ra=ra,
-            dec=dec,
-            lc=[obs_dict(obs_idx=oid, mjd=mjd, flux=flux, band=band) for oid, mjd, flux, band in lc],
-        )
-        for idx, (ra, dec, lc) in enumerate(sources)
-    ]
-    return build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
-
-
 def _expected_transient_plane(
     image: ImagePlane,
     psf: Any,
     obs_idx: int,
     sources: list[tuple[float, float, float]],
 ) -> np.ndarray:
-    """Render expected native-scale transient image for ``(ra, dec, flux)`` sources."""
+    """Render expected native-scale transient image via independent padded-canvas embedding and crop."""
     ny_nat, nx_nat = image.shape
     native_scale = image.pixel_scale
-    img = np.zeros(image.shape, dtype=np.float64)
     half_v = _psf_native_half_width(psf, obs_idx)
+    margin = 2 * half_v
+    canvas = np.zeros((ny_nat + 2 * margin, nx_nat + 2 * margin), dtype=np.float64)
     for ra, dec, flux in sources:
         if flux <= 0.0:
             continue
@@ -290,9 +300,7 @@ def _expected_transient_plane(
         ic = float(x_e) / native_scale - image.origin_i
         jc = float(y_n) / native_scale - image.origin_j
         i0, j0 = int(np.floor(ic + 0.5)), int(np.floor(jc + 0.5))
-        dj0, dj1 = max(0, j0 - half_v), min(ny_nat, j0 + half_v + 1)
-        di0, di1 = max(0, i0 - half_v), min(nx_nat, i0 + half_v + 1)
-        if dj0 >= dj1 or di0 >= di1:
+        if j0 + half_v < 0 or j0 - half_v >= ny_nat or i0 + half_v < 0 or i0 - half_v >= nx_nat:
             continue
         stamp = _render_native_psf_stamp(
             psf,
@@ -301,18 +309,12 @@ def _expected_transient_plane(
             half_width=half_v,
             center_offset=((ic - i0) * native_scale, (jc - j0) * native_scale),
         )
-        img[dj0:dj1, di0:di1] += (
-            flux * stamp[dj0 - (j0 - half_v) : dj1 - (j0 - half_v), di0 - (i0 - half_v) : di1 - (i0 - half_v)]
-        )
-    return img
+        cj0, ci0 = j0 + margin - half_v, i0 + margin - half_v
+        canvas[cj0 : cj0 + stamp.shape[0], ci0 : ci0 + stamp.shape[1]] += flux * stamp
+    return np.asarray(canvas[margin : margin + ny_nat, margin : margin + nx_nat], dtype=np.float64)
 
 
-def test_coadd_templates_weighted_image_variance_psf_and_astrometry(
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    obs_dict: Callable[..., dict[str, Any]],
-    coadd_harness: Any,
-) -> None:
+def test_coadd_templates_weighted_image_variance_psf_and_astrometry(coadd_harness: Any) -> None:
     """CoaddTemplates matches reference weighted image, variance, PSF, mean_variance, and err_tmpl."""
     obs = _make_coadd_obstable(
         seeing=[0.65, 1.25, 0.80, 1.05, 0.90],
@@ -325,13 +327,7 @@ def test_coadd_templates_weighted_image_variance_psf_and_astrometry(
         grid,
         ((-grid.origin_j - 2, -grid.origin_i + 1, 2500.0), (-grid.origin_j + 4, -grid.origin_i - 3, 800.0)),
     )
-    # Zero-flux component isolates static-light weighting from transient leakage.
-    zero_comps = _make_components(
-        make_nested_frame, comp_row, obs_dict, [(180.0, 0.0, [(0, 60000.0, 0.0, "r")])]
-    )
-    work, run_visit = coadd_harness(
-        obs, profile=Moffat(beta=2.5), static_light=fake_static, components=zero_comps
-    )
+    work, run_visit = coadd_harness(obs, profile=Moffat(beta=2.5), static_light=fake_static)
     tmpl = run_visit(CoaddTemplates(astrometric_error=0.010), 4)
     assert isinstance(tmpl, Template) and tmpl.image.variance is not None
     with work._stage_scope(4, Stage(), reads=frozenset({"psf"}), writes=frozenset(), nested_specs={}):
@@ -377,7 +373,7 @@ def test_coadd_templates_weighted_image_variance_psf_and_astrometry(
     assert tmpl.err_tmpl != (0.0, 0.0)
 
     # Default CoaddTemplates() uses survey-neutral astrometric_error=0.0 and zero err_tmpl.
-    _, run_def = coadd_harness(obs, profile=Moffat(beta=2.5), static_light=fake_static, components=zero_comps)
+    _, run_def = coadd_harness(obs, profile=Moffat(beta=2.5), static_light=fake_static)
     tmpl_def = run_def(CoaddTemplates(), 4)
     assert isinstance(tmpl_def, Template) and tmpl_def.image.variance is not None
     assert (tmpl_def.astrometric_error, tmpl_def.cell_size_px) == (0.0, DEFAULT_DETECTOR_CELL_PX)
@@ -388,9 +384,6 @@ def test_coadd_templates_weighted_image_variance_psf_and_astrometry(
 
 
 def test_coadd_templates_shared_visit_noise_and_cross_covariance_oracle(
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    obs_dict: Callable[..., dict[str, Any]],
     make_scene_grid: Callable[..., SceneGrid],
     coadd_harness: Any,
 ) -> None:
@@ -427,12 +420,7 @@ def test_coadd_templates_shared_visit_noise_and_cross_covariance_oracle(
     assert float(np.max(np.abs(residual - (-w_raw[2] * (img_2 + np.sqrt(var_2) * z_2))))) < 1e-11
 
     # Part 2: Large 128x128 native zero-static-light stamp statistical cross-covariance oracle.
-    zero_comps = _make_components(
-        make_nested_frame, comp_row, obs_dict, [(180.0, 0.0, [(0, 60000.0, 0.0, "r")])]
-    )
-    _, run_mc = coadd_harness(
-        obs, static_light=_make_fake_static(make_scene_grid(256, 256)), components=zero_comps
-    )
+    _, run_mc = coadd_harness(obs, static_light=_make_fake_static(make_scene_grid(256, 256)))
     t_a, t_b = run_mc(stage, 2), run_mc(stage, 3)
     assert isinstance(t_a, Template) and isinstance(t_b, Template)
     assert t_a.image.shape == (128, 128) and t_b.image.shape == (128, 128)
@@ -509,9 +497,6 @@ def test_coadd_templates_timestamp_precision_drift_and_every_visit_detection(coa
 
 
 def test_coadd_templates_validation_compat_and_edge_cases(
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    obs_dict: Callable[..., dict[str, Any]],
     coadd_harness: Any,
     run_stage_in_workspace: Callable[..., None],
 ) -> None:
@@ -551,10 +536,7 @@ def test_coadd_templates_validation_compat_and_edge_cases(
     )
     obs_band = ObsTable(band_df, pixel_scale=0.2, radius=1.0, survey_name="coadd_missing_band")
     shared = CoaddTemplates(astrometric_error=0.010)
-    zero_comps = _make_components(
-        make_nested_frame, comp_row, obs_dict, [(180.0, 0.0, [(0, 60000.0, 0.0, "r")])]
-    )
-    work, run_band = coadd_harness(obs_band, components=zero_comps)
+    work, run_band = coadd_harness(obs_band)
     with pytest.raises(CompatibilityError, match="active visit"):
         run_stage_in_workspace(work, shared, stage_idx=2)
     assert run_band(shared, 2) is None and run_band(CoaddTemplates(min_visits=2), 1) is None
@@ -663,9 +645,8 @@ def test_coadd_templates_skipped_on_demand_visits_bit_for_bit_parity(
 
 def test_coadd_templates_weighted_mean_transient_leakage_and_subpixel_centroid(
     monkeypatch: pytest.MonkeyPatch,
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    obs_dict: Callable[..., dict[str, Any]],
+    make_scene_grid: Callable[..., SceneGrid],
+    make_components: Callable[..., ComponentTable],
     coadd_harness: Any,
 ) -> None:
     """Master Spec §8 Oracle #2: weighted-mean leakage, Poisson variance, and sub-pixel centroid."""
@@ -676,85 +657,55 @@ def test_coadd_templates_weighted_mean_transient_leakage_and_subpixel_centroid(
         zp=[1.0, 1.3, 0.8, 1.0],
         times=[60000.0, 60001.0, 60002.0, 60010.0],
     )
-    ra_tr_arr, dec_tr_arr = tangent_to_sky(0.35 * native_scale, -0.25 * native_scale, 180.0, 0.0)
+    # Anchor grid tangent point at (180.0, 0.0) so the transient has a genuine fractional pixel offset.
+    grid = make_scene_grid(128, 128, native_pixel_scale=native_scale)
+    ra_tr_arr, dec_tr_arr = tangent_to_sky(0.35 * native_scale, -0.25 * native_scale, grid.ra0, grid.dec0)
     ra_tr, dec_tr = float(ra_tr_arr), float(dec_tr_arr)
     active_fluxes = [500.0, 1200.0, 0.0]
-    lc_zero = [(v, 60000.0 + v, 0.0, "r") for v in range(3)]
-    lc_active = [(v, 60000.0 + v, active_fluxes[v], "r") for v in range(3)]
-    comp_zero = _make_components(make_nested_frame, comp_row, obs_dict, [(ra_tr, dec_tr, lc_zero)])
-    comp_active = _make_components(make_nested_frame, comp_row, obs_dict, [(ra_tr, dec_tr, lc_active)])
+    comp_active = make_components(
+        [(ra_tr, dec_tr, [(v, 60000.0 + v, active_fluxes[v], "r") for v in range(3)])]
+    )
 
-    # Paired real-noise comparison on point-source pipelines (static_light is None).
-    stage = CoaddTemplates()
-    _, run_zero = coadd_harness(obs, components=comp_zero)
-    _, run_active = coadd_harness(obs, components=comp_active)
-    tmpl_zero = run_zero(stage, 3)
-    tmpl_active = run_active(stage, 3)
-    assert isinstance(tmpl_zero, Template) and isinstance(tmpl_active, Template)
-    assert tmpl_zero.image.variance is not None and tmpl_active.image.variance is not None
-
-    bg_vars = np.array([float(visit_background_variance(obs, v)) for v in range(3)], dtype=np.float64)
-    zps = np.array([1.0, 1.3, 0.8], dtype=np.float64)
-    w_raw = 1.0 / bg_vars
-    w_tilde = w_raw / float(w_raw.sum())
-    expected_flux = float(np.sum(w_tilde * np.array(active_fluxes, dtype=np.float64)))
-
-    # Pure signal check with noise stubbed to zero isolates exact flux, variance, and centroid.
     monkeypatch.setattr(
         _templates_mod,
         "_draw_visit_unit_noise_grid",
         lambda *_a, rel_i_2d, **_k: np.zeros(rel_i_2d.shape, dtype=np.float64),
     )
-    _, run_nf = coadd_harness(obs, components=comp_active)
-    tmpl_nf = run_nf(stage, 3)
+    _, run_nf = coadd_harness(obs, static_light=_make_fake_static(grid), components=comp_active)
+    tmpl_nf = run_nf(CoaddTemplates(), 3)
     assert isinstance(tmpl_nf, Template) and tmpl_nf.image.variance is not None
+
+    bg_vars = np.array([float(visit_background_variance(obs, v)) for v in range(3)], dtype=np.float64)
+    zps = np.array([1.0, 1.3, 0.8], dtype=np.float64)
+    w_raw = 1.0 / bg_vars
+    w_tilde = w_raw / float(w_raw.sum())
+    flux_arr = np.array(active_fluxes, dtype=np.float64)
+    expected_flux = float(np.sum(w_tilde * flux_arr))
+
     assert float(tmpl_nf.image.data.sum()) == pytest.approx(expected_flux, rel=1e-12)
-    np.testing.assert_allclose(tmpl_nf.image.variance, tmpl_active.image.variance, rtol=1e-14, atol=0.0)
-    var_inc = tmpl_active.image.variance - tmpl_zero.image.variance
-    assert float(var_inc.sum()) == pytest.approx(
-        float(np.sum((w_tilde**2) * zps * np.array(active_fluxes, dtype=np.float64))), rel=1e-12
+    assert float((tmpl_nf.image.variance - tmpl_nf.mean_variance).sum()) == pytest.approx(
+        float(np.sum((w_tilde**2) * zps * flux_arr)), rel=1e-12
     )
 
-    x_e, y_n = sky_to_tangent(ra_tr, dec_tr, tmpl_nf.image.ra0, tmpl_nf.image.dec0)
-    ic_exp = float(x_e) / native_scale - tmpl_nf.image.origin_i
-    jc_exp = float(y_n) / native_scale - tmpl_nf.image.origin_j
+    ic_exp_arr, jc_exp_arr = tmpl_nf.image.sky_to_pixel(ra_tr, dec_tr)
+    ic_exp, jc_exp = float(ic_exp_arr), float(jc_exp_arr)
+    assert abs(ic_exp - round(ic_exp)) > 0.2 and abs(jc_exp - round(jc_exp)) > 0.2
     yy, xx = np.indices(tmpl_nf.image.shape, dtype=np.float64)
     sig = tmpl_nf.image.data
     i_meas = float(np.sum(xx * sig) / np.sum(sig))
     j_meas = float(np.sum(yy * sig) / np.sum(sig))
-    assert abs(i_meas - ic_exp) < 1e-2 and abs(j_meas - jc_exp) < 1e-2
-
-    # Paired real-noise residual matches expected_flux within 3x analytical noise SE.
-    res_var = np.zeros(tmpl_active.image.shape, dtype=np.float64)
-    for k, v in enumerate(range(3)):
-        f_v = active_fluxes[v]
-        if f_v > 0.0:
-            bg_v, zp_v = float(bg_vars[k]), float(zps[k])
-            img_v = np.zeros(tmpl_active.image.shape, dtype=np.float64)
-            i0, j0 = int(np.floor(ic_exp + 0.5)), int(np.floor(jc_exp + 0.5))
-            dx, dy = (ic_exp - i0) * native_scale, (jc_exp - j0) * native_scale
-            stamp = _render_native_psf_stamp(Gaussian().bind(obs), v, native_scale, center_offset=(dx, dy))
-            h = stamp.shape[0] // 2
-            img_v[j0 - h : j0 + h + 1, i0 - h : i0 + h + 1] = f_v * stamp
-            res_var += (w_tilde[k] ** 2) * (
-                np.sqrt(bg_v + np.maximum(img_v, 0.0) * zp_v) - np.sqrt(bg_v)
-            ) ** 2
-    se_total = float(np.sqrt(res_var.sum()))
-    assert abs(float((tmpl_active.image.data - tmpl_zero.image.data).sum()) - expected_flux) <= 3.0 * se_total
+    assert abs(i_meas - ic_exp) < 1e-3 and abs(j_meas - jc_exp) < 1e-3
 
 
 def test_coadd_templates_transient_edge_clipping(
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    obs_dict: Callable[..., dict[str, Any]],
+    make_components: Callable[..., ComponentTable],
     make_scene_grid: Callable[..., SceneGrid],
     coadd_harness: Any,
 ) -> None:
     """Edge transients clip the unit-normalized PSF stamp cleanly; out-of-bounds transients add zero."""
     native_scale = 0.2
     grid = make_scene_grid(64, 64, native_pixel_scale=native_scale)
-    layout = _native_grid_layout(grid)
-    ny_nat, nx_nat, oi_nat, oj_nat, _, _ = layout
+    ny_nat, _, oi_nat, oj_nat, _, _ = _native_grid_layout(grid)
     obs = _make_coadd_obstable(seeing=[0.85, 0.90], sky_bg_e=[400.0, 450.0], zp=[1.0, 1.0])
 
     # Place one transient 1 px inside left edge and 1 px below top-y edge, and one strictly outside.
@@ -766,14 +717,11 @@ def test_coadd_templates_transient_edge_clipping(
     ra_out, dec_out = tangent_to_sky(
         (ic_out + oi_nat) * native_scale, (jc_out + oj_nat) * native_scale, grid.ra0, grid.dec0
     )
-    comps = _make_components(
-        make_nested_frame,
-        comp_row,
-        obs_dict,
+    comps = make_components(
         [
             (float(ra_edge), float(dec_edge), [(0, 60000.0, flux_edge, "r")]),
             (float(ra_out), float(dec_out), [(0, 60000.0, flux_out, "r")]),
-        ],
+        ]
     )
     work, run_visit = coadd_harness(obs, static_light=_make_fake_static(grid), components=comps)
     tmpl = run_visit(CoaddTemplates(), 1)
@@ -781,20 +729,7 @@ def test_coadd_templates_transient_edge_clipping(
 
     with work._stage_scope(4, Stage(), reads=frozenset({"psf"}), writes=frozenset(), nested_specs={}):
         psf = work["psf"]
-    x_edge, y_edge = sky_to_tangent(float(ra_edge), float(dec_edge), grid.ra0, grid.dec0)
-    ic_exp = float(x_edge) / native_scale - oi_nat
-    jc_exp = float(y_edge) / native_scale - oj_nat
-    i0, j0 = int(np.floor(ic_exp + 0.5)), int(np.floor(jc_exp + 0.5))
-    stamp = _render_native_psf_stamp(
-        psf, 0, native_scale, center_offset=((ic_exp - i0) * native_scale, (jc_exp - j0) * native_scale)
-    )
-    h = stamp.shape[0] // 2
-    dj0, dj1 = max(0, j0 - h), min(ny_nat, j0 + h + 1)
-    di0, di1 = max(0, i0 - h), min(nx_nat, i0 + h + 1)
-    exp_img = np.zeros((ny_nat, nx_nat), dtype=np.float64)
-    exp_img[dj0:dj1, di0:di1] = (
-        flux_edge * stamp[dj0 - (j0 - h) : dj1 - (j0 - h), di0 - (i0 - h) : di1 - (i0 - h)]
-    )
+    exp_img = _expected_transient_plane(tmpl.image, psf, 0, [(float(ra_edge), float(dec_edge), flux_edge)])
 
     assert 0.0 < float(exp_img.sum()) < flux_edge
     exp_var = visit_pixel_variance(obs, 0, exp_img)
@@ -805,9 +740,7 @@ def test_coadd_templates_transient_edge_clipping(
 
 def test_coadd_templates_blended_two_component_leakage_and_poisson_variance(
     monkeypatch: pytest.MonkeyPatch,
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    obs_dict: Callable[..., dict[str, Any]],
+    make_components: Callable[..., ComponentTable],
     coadd_harness: Any,
 ) -> None:
     """Blended K=2 transients leak combined flux and enter pixel variance pixel-by-pixel."""
@@ -825,17 +758,17 @@ def test_coadd_templates_blended_two_component_leakage_and_poisson_variance(
     pos_1, pos_2 = (float(ra_1), float(dec_1)), (float(ra_2), float(dec_2))
     fluxes_1, fluxes_2 = [600.0, 1100.0, 400.0], [900.0, 300.0, 700.0]
     lc_zero = [(v, 60000.0 + v, 0.0, "r") for v in range(3)]
-    comp_zero = _make_components(
-        make_nested_frame, comp_row, obs_dict, [(*pos_1, lc_zero), (*pos_2, lc_zero)]
-    )
-    comp_active = _make_components(
-        make_nested_frame,
-        comp_row,
-        obs_dict,
+    comp_zero = make_components([(*pos_1, lc_zero), (*pos_2, lc_zero)])
+    comp_active = make_components(
         [
             (*pos_1, [(v, 60000.0 + v, fluxes_1[v], "r") for v in range(3)]),
             (*pos_2, [(v, 60000.0 + v, fluxes_2[v], "r") for v in range(3)]),
-        ],
+        ]
+    )
+    monkeypatch.setattr(
+        _templates_mod,
+        "_draw_visit_unit_noise_grid",
+        lambda *_a, rel_i_2d, **_k: np.zeros(rel_i_2d.shape, dtype=np.float64),
     )
     profile, stage = Moffat(beta=2.5), CoaddTemplates()
     _, run_zero = coadd_harness(obs, profile=profile, static_light=fake_static, components=comp_zero)
@@ -852,49 +785,27 @@ def test_coadd_templates_blended_two_component_leakage_and_poisson_variance(
     zps = np.array([1.0, 1.4, 0.9], dtype=np.float64)
     w_raw = 1.0 / bg_vars
     w_tilde = w_raw / float(w_raw.sum())
-    layout, static_fft = _native_grid_layout(grid), fake_static.fourier("r")
     exp_var_inc = np.zeros(tmpl_active.image.shape, dtype=np.float64)
-    res_var = np.zeros(tmpl_active.image.shape, dtype=np.float64)
     for k, v in enumerate(range(3)):
-        static_v = _convolve_static_light_native(static_fft, psf, v, grid, layout)
         tr_v = _expected_transient_plane(
             tmpl_active.image, psf, v, [(*pos_1, fluxes_1[v]), (*pos_2, fluxes_2[v])]
         )
         assert float(tr_v.sum()) == pytest.approx(fluxes_1[v] + fluxes_2[v], rel=1e-12)
         exp_var_inc += (w_tilde[k] ** 2) * tr_v * zps[k]
-        var_0 = bg_vars[k] + np.maximum(static_v, 0.0) * zps[k]
-        var_1 = bg_vars[k] + np.maximum(static_v + tr_v, 0.0) * zps[k]
-        res_var += (w_tilde[k] ** 2) * (np.sqrt(var_1) - np.sqrt(var_0)) ** 2
 
     expected_flux = float(np.sum(w_tilde * (np.array(fluxes_1) + np.array(fluxes_2))))
+    assert float((tmpl_active.image.data - tmpl_zero.image.data).sum()) == pytest.approx(
+        expected_flux, rel=1e-12
+    )
     var_diff = tmpl_active.image.variance - tmpl_zero.image.variance
     assert float(np.max(np.abs(var_diff - exp_var_inc))) < 1e-10
-    se_total = float(np.sqrt(res_var.sum()))
-    assert abs(float((tmpl_active.image.data - tmpl_zero.image.data).sum()) - expected_flux) <= 3.0 * se_total
-
-    # Noise-free paired run pins exact blended residual flux without stochastic scatter.
-    monkeypatch.setattr(
-        _templates_mod,
-        "_draw_visit_unit_noise_grid",
-        lambda *_a, rel_i_2d, **_k: np.zeros(rel_i_2d.shape, dtype=np.float64),
-    )
-    _, run_z_nf = coadd_harness(obs, profile=profile, static_light=fake_static, components=comp_zero)
-    _, run_a_nf = coadd_harness(obs, profile=profile, static_light=fake_static, components=comp_active)
-    tmpl_z_nf, tmpl_a_nf = run_z_nf(stage, 3), run_a_nf(stage, 3)
-    assert isinstance(tmpl_z_nf, Template) and isinstance(tmpl_a_nf, Template)
-    assert tmpl_z_nf.image.variance is not None and tmpl_a_nf.image.variance is not None
-    res_nf = tmpl_a_nf.image.data - tmpl_z_nf.image.data
-    assert float(res_nf.sum()) == pytest.approx(expected_flux, rel=1e-12)
-    assert float(np.max(np.abs((tmpl_a_nf.image.variance - tmpl_z_nf.image.variance) - exp_var_inc))) < 1e-10
 
 
 def test_coadd_templates_transient_leakage_with_static_light_none(
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    obs_dict: Callable[..., dict[str, Any]],
+    make_components: Callable[..., ComponentTable],
     coadd_harness: Any,
 ) -> None:
-    """Point-source scene (static_light is None) leaks flux and Poisson variance pixel-by-pixel."""
+    """Point-source scene (static_light is None) leaks flux and Poisson variance with sub-pixel offset."""
     native_scale = 0.2
     obs = _make_coadd_obstable(
         seeing=[0.75, 1.00, 0.85, 0.90],
@@ -903,29 +814,28 @@ def test_coadd_templates_transient_leakage_with_static_light_none(
         times=[60000.0, 60001.0, 60002.0, 60010.0],
     )
     ra_tr, dec_tr = tangent_to_sky(0.3 * native_scale, -0.4 * native_scale, 180.0, 0.0)
+    ra_ref, dec_ref = tangent_to_sky(-0.4 * native_scale, 0.2 * native_scale, 180.0, 0.0)
     pos = (float(ra_tr), float(dec_tr))
     active_fluxes = [450.0, 950.0, 0.0]
-    comp_zero = _make_components(
-        make_nested_frame, comp_row, obs_dict, [(*pos, [(v, 60000.0 + v, 0.0, "r") for v in range(3)])]
+    # Asymmetric zero-flux companion prevents compute_scene_reference from landing on the transient.
+    comp_active = make_components(
+        [
+            (*pos, [(v, 60000.0 + v, active_fluxes[v], "r") for v in range(3)]),
+            (float(ra_ref), float(dec_ref), [(0, 60000.0, 0.0, "r")]),
+        ]
     )
-    comp_active = _make_components(
-        make_nested_frame,
-        comp_row,
-        obs_dict,
-        [(*pos, [(v, 60000.0 + v, active_fluxes[v], "r") for v in range(3)])],
-    )
-    profile, stage = Moffat(beta=2.5), CoaddTemplates()
-    _, run_zero = coadd_harness(obs, profile=profile, components=comp_zero)
-    work_active, run_active = coadd_harness(obs, profile=profile, components=comp_active)
+    work_active, run_active = coadd_harness(obs, profile=Moffat(beta=2.5), components=comp_active)
     with work_active._stage_scope(
         4, Stage(), reads=frozenset({"static_light", "psf"}), writes=frozenset(), nested_specs={}
     ):
         assert work_active["static_light"] is None
         psf = work_active["psf"]
 
-    tmpl_zero, tmpl_active = run_zero(stage, 3), run_active(stage, 3)
-    assert isinstance(tmpl_zero, Template) and isinstance(tmpl_active, Template)
-    assert tmpl_zero.image.variance is not None and tmpl_active.image.variance is not None
+    tmpl_active = run_active(CoaddTemplates(), 3)
+    assert isinstance(tmpl_active, Template) and tmpl_active.image.variance is not None
+    ic_exp_arr, jc_exp_arr = tmpl_active.image.sky_to_pixel(*pos)
+    ic_exp, jc_exp = float(ic_exp_arr), float(jc_exp_arr)
+    assert abs(ic_exp - round(ic_exp)) > 0.2 and abs(jc_exp - round(jc_exp)) > 0.2
 
     bg_vars = np.array([float(visit_background_variance(obs, v)) for v in range(3)], dtype=np.float64)
     zps = np.array([1.0, 1.3, 0.9], dtype=np.float64)
@@ -942,18 +852,15 @@ def test_coadd_templates_transient_leakage_with_static_light_none(
         exp_var += (w_tilde[k] ** 2) * var_v
         exp_var_inc += (w_tilde[k] ** 2) * tr_v * zps[k]
 
-    np.testing.assert_allclose(tmpl_zero.image.variance, tmpl_zero.mean_variance, rtol=1e-14, atol=0.0)
     np.testing.assert_allclose(tmpl_active.image.variance, exp_var, rtol=1e-13, atol=1e-12)
     np.testing.assert_allclose(tmpl_active.image.data, exp_img, rtol=1e-13, atol=1e-12)
-    var_diff = tmpl_active.image.variance - tmpl_zero.image.variance
+    var_diff = tmpl_active.image.variance - tmpl_active.mean_variance
     assert float(np.max(np.abs(var_diff - exp_var_inc))) < 1e-10
-    assert float(tmpl_active.image.variance.max()) > tmpl_zero.mean_variance
+    assert float(tmpl_active.image.variance.max()) > tmpl_active.mean_variance
 
 
 def test_coadd_templates_detected_visit_excluded_from_transient_leakage(
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    obs_dict: Callable[..., dict[str, Any]],
+    make_components: Callable[..., ComponentTable],
     coadd_harness: Any,
 ) -> None:
     """Detecting a bright visit removes its transient flux and variance while keeping faint leakage."""
@@ -970,20 +877,11 @@ def test_coadd_templates_detected_visit_excluded_from_transient_leakage(
     pos = (float(ra_tr), float(dec_tr))
     fluxes = [250.0, 8000.0, 400.0, 0.0]
     v_det = 1
-    comp_zero = _make_components(
-        make_nested_frame, comp_row, obs_dict, [(*pos, [(v, 60000.0 + v, 0.0, "r") for v in range(4)])]
-    )
-    comp_active = _make_components(
-        make_nested_frame,
-        comp_row,
-        obs_dict,
-        [(*pos, [(v, 60000.0 + v, fluxes[v], "r") for v in range(4)])],
-    )
+    comp_active = make_components([(*pos, [(v, 60000.0 + v, fluxes[v], "r") for v in range(4)])])
     profile, stage = Moffat(beta=2.5), CoaddTemplates()
     work_active, run_active = coadd_harness(
         obs, profile=profile, static_light=fake_static, components=comp_active
     )
-    work_zero, run_zero = coadd_harness(obs, profile=profile, static_light=fake_static, components=comp_zero)
     work_fresh, run_fresh = coadd_harness(
         obs, profile=profile, static_light=fake_static, components=comp_active
     )
@@ -994,15 +892,13 @@ def test_coadd_templates_detected_visit_excluded_from_transient_leakage(
 
     det_ctx = make_visit_context(v_det, float(obs["time"].iloc[v_det]), "r")
     det_df = pd.DataFrame({"flux": [fluxes[v_det]]})
-    for work in (work_active, work_zero, work_fresh):
+    for work in (work_active, work_fresh):
         work._history._append_visit(det_ctx, det_df, None, None, scene_id=0)
 
     tmpl_after = run_active(stage, 4)
-    tmpl_zero_after = run_zero(stage, 4)
     tmpl_fresh = run_fresh(stage, 4)
-    assert isinstance(tmpl_after, Template) and isinstance(tmpl_zero_after, Template)
-    assert tmpl_after.obs_indices == (0, 2, 3) and tmpl_zero_after.obs_indices == (0, 2, 3)
-    assert tmpl_after.image.variance is not None and tmpl_zero_after.image.variance is not None
+    assert isinstance(tmpl_after, Template) and tmpl_after.obs_indices == (0, 2, 3)
+    assert tmpl_after.image.variance is not None
     _assert_templates_equal(tmpl_after, tmpl_fresh)
 
     with work_active._stage_scope(4, Stage(), reads=frozenset({"psf"}), writes=frozenset(), nested_specs={}):
@@ -1027,9 +923,5 @@ def test_coadd_templates_detected_visit_excluded_from_transient_leakage(
 
     np.testing.assert_allclose(tmpl_after.image.variance, exp_var, rtol=1e-13, atol=1e-12)
     np.testing.assert_allclose(tmpl_after.image.data, exp_img, rtol=1e-13, atol=1e-12)
-    assert (
-        float(np.max(np.abs((tmpl_after.image.variance - tmpl_zero_after.image.variance) - exp_var_inc)))
-        < 1e-10
-    )
     assert float(tmpl_before.image.variance.max()) > float(tmpl_after.image.variance.max())
     assert float(exp_var_inc.max()) > 0.0

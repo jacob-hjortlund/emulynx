@@ -13,7 +13,13 @@ import pandas as pd
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 
-from .._validation import _sorted_run_spans, coerce_float64_array, require_float, require_int
+from .._validation import (
+    _isin_sorted_int64,
+    _sorted_run_spans,
+    coerce_float64_array,
+    require_float,
+    require_int,
+)
 from ..exceptions import CompatibilityError
 from ..sampler import sky_to_tangent
 from ..stages import StageScope, TemplatesStage, _unique_obstable_filters, _validate_obstable_float_col
@@ -583,17 +589,13 @@ def _index_scene_transients(
     covering: NDArray[np.int64],
 ) -> dict[int, _F64Triple]:
     """Index positive-flux covering transient rows by ``obs_idx`` in native pixel coordinates."""
-    if observations.empty:
-        return {}
     flux_all = observations["flux_perfect"].to_numpy(dtype=np.float64)
     pos_rows = np.flatnonzero(flux_all > 0.0)
     if pos_rows.size == 0:
         return {}
     obs_all = observations["obs_idx"].to_numpy(dtype=np.int64)
     obs_pos = obs_all[pos_rows]
-    cov_sorted = np.sort(covering)
-    cov_idx = np.searchsorted(cov_sorted, obs_pos)
-    in_cov = (cov_idx < cov_sorted.size) & (cov_sorted[np.minimum(cov_idx, cov_sorted.size - 1)] == obs_pos)
+    in_cov = _isin_sorted_int64(obs_pos, np.sort(covering))
     if not bool(np.any(in_cov)):
         return {}
 
@@ -624,25 +626,35 @@ def _add_visit_transients(
     psf: PSFModel,
     obs_idx: int,
     native_scale: float,
+    *,
+    half_width: int,
+    canon_psf: NDArray[np.float64],
 ) -> None:
     """Add unit-normalized sub-pixel PSF stamps for visit transients into ``img_v`` in place."""
     ny_nat, nx_nat = img_v.shape
     i_coords, j_coords, fluxes = transients
-    half_v = _psf_native_half_width(psf, obs_idx)
     for ic, jc, flux in zip(i_coords.tolist(), j_coords.tolist(), fluxes.tolist(), strict=True):
         i0 = math.floor(ic + 0.5)
         j0 = math.floor(jc + 0.5)
-        dj0, dj1 = max(0, j0 - half_v), min(ny_nat, j0 + half_v + 1)
-        di0, di1 = max(0, i0 - half_v), min(nx_nat, i0 + half_v + 1)
+        dj0, dj1 = max(0, j0 - half_width), min(ny_nat, j0 + half_width + 1)
+        di0, di1 = max(0, i0 - half_width), min(nx_nat, i0 + half_width + 1)
         if dj0 >= dj1 or di0 >= di1:
             continue
         dx = (ic - i0) * native_scale
         dy = (jc - j0) * native_scale
-        stamp = _render_native_psf_stamp(
-            psf, obs_idx, native_scale, half_width=half_v, center_offset=(dx, dy)
+        stamp = (
+            canon_psf
+            if dx == 0.0 and dy == 0.0
+            else _render_native_psf_stamp(
+                psf, obs_idx, native_scale, half_width=half_width, center_offset=(dx, dy)
+            )
         )
         img_v[dj0:dj1, di0:di1] += (
-            flux * stamp[dj0 - (j0 - half_v) : dj1 - (j0 - half_v), di0 - (i0 - half_v) : di1 - (i0 - half_v)]
+            flux
+            * stamp[
+                dj0 - (j0 - half_width) : dj1 - (j0 - half_width),
+                di0 - (i0 - half_width) : di1 - (i0 - half_width),
+            ]
         )
 
 
@@ -760,10 +772,20 @@ def _accumulate_coadd_visits(
     for obs_idx, pos in zip(delta_list, delta_pos, strict=True):
         bg_v, zp_v = float(band_bg_vars[pos]), float(band_zps[pos])
         w_v = 1.0 / bg_v
+        half_v = _psf_native_half_width(psf, obs_idx)
+        canon_psf_v = _render_native_psf_stamp(psf, obs_idx, native_scale, half_width=half_v)
         img_v = _convolve_static_light_native(static_fft, psf, obs_idx, grid, layout)
         transients_v = cache.transients_by_obs.get(obs_idx)
         if transients_v is not None:
-            _add_visit_transients(img_v, transients_v, psf, obs_idx, native_scale)
+            _add_visit_transients(
+                img_v,
+                transients_v,
+                psf,
+                obs_idx,
+                native_scale,
+                half_width=half_v,
+                canon_psf=canon_psf_v,
+            )
         var_v = bg_v + np.maximum(img_v, 0.0) * zp_v
         z_v = _draw_visit_unit_noise_grid(
             work.sampler,
@@ -776,8 +798,6 @@ def _accumulate_coadd_visits(
             rel_j_2d=cache.rel_j_2d,
             stream=TEMPLATE_NOISE_STREAM,
         )
-        half_v = _psf_native_half_width(psf, obs_idx)
-        canon_psf_v = _render_native_psf_stamp(psf, obs_idx, native_scale, half_width=half_v)
 
         w_sum += w_v
         weights_raw.append(w_v)
