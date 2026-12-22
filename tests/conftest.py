@@ -282,6 +282,7 @@ def make_workspace(
         extra_lifetimes: dict[str, Any] | None = None,
         stage_dir: Path | None = None,
         stamp_size: int = 51,
+        image_cutout_size: int | None = None,
         seed: int = 7,
     ) -> Workspace:
         if components is None:
@@ -318,6 +319,7 @@ def make_workspace(
             survey_info=info,
             sampler=sampler,
             stamp_size=stamp_size,
+            image_cutout_size=image_cutout_size,
             scene=SceneContext(scene_id=0, region=(0, 0)),
             product_lifetimes=lifetimes,
             stage_dir=stage_dir,

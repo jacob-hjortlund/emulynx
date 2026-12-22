@@ -946,3 +946,122 @@ def test_pipeline_cross_stage_interaction_radius_check(
         )
         with pytest.raises(CompatibilityError, match="required_interaction_radius"):
             emu_bad.check_compatibility(info)
+
+
+class _CutoutSizeStage(Stage):
+    def __init__(self, cutout_size: Any, radius: float = 0.0) -> None:
+        self._cutout_size = cutout_size
+        self._radius = radius
+
+    def required_image_cutout_size(self, *, stamp_size: int) -> int:
+        _ = stamp_size
+        return self._cutout_size  # type: ignore[no-any-return]
+
+    def required_interaction_radius(self, survey_info: SurveyInfo, *, stamp_size: int | None = None) -> float:
+        _ = (survey_info, stamp_size)
+        return self._radius
+
+    def run(self, work: Workspace) -> None:
+        _ = work
+
+
+def test_pipeline_image_cutout_size_propagation_and_validation(
+    simple_survey_info: SurveyInfo,
+    make_nested_frame: Callable[..., NestedFrame],
+) -> None:
+    """PipelineEmulator computes max image_cutout_size, rejects invalid values, and passes it to Workspace."""
+    from emulynx.scenes import FriendsOfFriendsScenes
+
+    fof = FriendsOfFriendsScenes(interaction_radius=15.0)
+    assert PipelineEmulator([fof, _CutoutSizeStage(0)], stamp_size=51).image_cutout_size == 51
+    assert PipelineEmulator([fof], stamp_size=51).image_cutout_size == 51
+
+    seen_cutouts: list[int] = []
+
+    class _RecordCutoutStage(Stage):
+        def run(self, work: Workspace) -> None:
+            seen_cutouts.append(work.image_cutout_size)
+
+    emu = PipelineEmulator([fof, _CutoutSizeStage(102), _RecordCutoutStage()], stamp_size=51)
+    assert emu.image_cutout_size == 102
+
+    nf = make_nested_frame(
+        [
+            {
+                "id": 0,
+                "ra": 180.0,
+                "dec": 0.0,
+                "lightcurve": [
+                    {"mjd": 60000.0, "filter": "r", "flux_perfect": 100.0, "survey_idx": 0, "obs_idx": 0}
+                ],
+            }
+        ]
+    )
+    ct = build_component_table({"SNIa": nf}, survey_idx=0)
+    sampler = KeyedSampler(seed=3, survey_name="test_survey", obstable=simple_survey_info.obstable)
+    emu.run_scene(ct, scene_id=0, region=(0, 0), survey_info=simple_survey_info, sampler=sampler)
+    assert seen_cutouts == [102]
+
+    for bad_size, exc_cls in ((-1, ValueError), (True, TypeError), (102.5, TypeError)):
+        with pytest.raises(exc_cls, match="required_image_cutout_size"):
+            PipelineEmulator([fof, _CutoutSizeStage(bad_size)], stamp_size=51)
+
+
+def test_pipeline_image_cutout_size_fof_compatibility(
+    make_survey_info: Callable[..., SurveyInfo],
+) -> None:
+    """check_compatibility enforces rotated cutout radius via max and skips empty ObsTables."""
+    from emulynx.scenes import FriendsOfFriendsScenes
+
+    info = make_survey_info("cutout_fof", n_visits=2, pixel_scale=0.2)
+
+    # stamp_size=51 -> 7.21"; cutout_size=102 -> (sqrt(2)/2) * 102 * 0.2 = 14.425"
+    PipelineEmulator(
+        [FriendsOfFriendsScenes(interaction_radius=10.0), _CutoutSizeStage(51)], stamp_size=51
+    ).check_compatibility(info)
+
+    emu_fail = PipelineEmulator(
+        [FriendsOfFriendsScenes(interaction_radius=10.0), _CutoutSizeStage(102)], stamp_size=51
+    )
+    with pytest.raises(CompatibilityError) as exc_info:
+        emu_fail.check_compatibility(info)
+    msg = str(exc_info.value)
+    assert "image_cutout_size=102" in msg
+    assert "_CutoutSizeStage (stage 1)" in msg
+
+    PipelineEmulator(
+        [FriendsOfFriendsScenes(interaction_radius=14.5), _CutoutSizeStage(102)], stamp_size=51
+    ).check_compatibility(info)
+
+    # Combine stage_radius and cutout_radius via max (never sum): 14.425" vs 5.0" -> 14.425".
+    PipelineEmulator(
+        [FriendsOfFriendsScenes(interaction_radius=14.5), _CutoutSizeStage(102, radius=5.0)], stamp_size=51
+    ).check_compatibility(info)
+    with pytest.raises(CompatibilityError, match="image_cutout_size=102"):
+        PipelineEmulator(
+            [FriendsOfFriendsScenes(interaction_radius=14.0), _CutoutSizeStage(102, radius=5.0)],
+            stamp_size=51,
+        ).check_compatibility(info)
+    with pytest.raises(CompatibilityError):
+        PipelineEmulator(
+            [FriendsOfFriendsScenes(interaction_radius=15.0), _CutoutSizeStage(102, radius=16.0)],
+            stamp_size=51,
+        ).check_compatibility(info)
+
+    # Empty ObsTable (both scalar and empty Series pixel_scale) skips cutout FoF check cleanly.
+    empty_df = pd.DataFrame(
+        {
+            "ra": pd.Series([], dtype=np.float64),
+            "dec": pd.Series([], dtype=np.float64),
+            "time": pd.Series([], dtype=np.float64),
+            "filter": pd.Series([], dtype=object),
+        }
+    )
+    for empty_obs in (
+        ObsTable(empty_df, pixel_scale=0.2, survey_name="empty_scalar"),
+        ObsTable(empty_df.assign(pixel_scale=pd.Series([], dtype=np.float64)), survey_name="empty_series"),
+    ):
+        empty_info = SurveyInfo(
+            empty_obs, passbands=None, noise_model=None, survey_name="none", validate=False
+        )
+        emu_fail.check_compatibility(empty_info)

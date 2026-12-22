@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -900,6 +901,20 @@ class PipelineEmulator:
         )
         declared_columns = _validate_stage_order_rules(build_records, product_lifetimes, writers_by_product)
 
+        cutout_reqs: list[tuple[str, int]] = []
+        for idx, st in enumerate(stages_tuple[1:], start=1):
+            label = _stage_label(idx, st)
+            req = require_int(
+                st.required_image_cutout_size(stamp_size=self._stamp_size),
+                name=f"{label}.required_image_cutout_size()",
+                min_val=0,
+            )
+            cutout_reqs.append((label, req))
+        self._image_cutout_size: int = max(self._stamp_size, max((req for _, req in cutout_reqs), default=0))
+        self._cutout_requesters: tuple[str, ...] = tuple(
+            label for label, req in cutout_reqs if req > self._stamp_size
+        )
+
         self._stages: tuple[Stage, ...] = stages_tuple
         self._scene_stage: SceneStage = first
         self._stage_metas: dict[int, _StageMeta] = stage_metas
@@ -923,6 +938,11 @@ class PipelineEmulator:
     def stamp_size(self) -> int:
         """Return the square cutout width in pixels [px]."""
         return self._stamp_size
+
+    @property
+    def image_cutout_size(self) -> int:
+        """Return the effective square image cutout width in pixels [px]."""
+        return self._image_cutout_size
 
     @property
     def diff_noise_factor(self) -> float | dict[str, float]:
@@ -962,8 +982,9 @@ class PipelineEmulator:
         Validates required ``ObsTable`` geometry/PSF columns and ``diff_noise_factor``
         filter coverage, invokes every stage's :meth:`~emulynx.stages.Stage.check_compatibility`,
         sums positive non-scene :meth:`~emulynx.stages.Stage.required_interaction_radius`
-        contributions, and verifies them via
-        :meth:`~emulynx.stages.SceneStage.check_interaction_radius`.
+        contributions, combines any enlarged ``image_cutout_size > stamp_size`` rotated
+        half-diagonal via ``max`` (skipped on empty ``ObsTable``s), and verifies the
+        resulting radius via :meth:`~emulynx.stages.SceneStage.check_interaction_radius`.
 
         Parameters
         ----------
@@ -990,7 +1011,9 @@ class PipelineEmulator:
         obstable = survey_info.obstable
         sname = survey_info.survey_name
 
-        _validate_obstable_float_col(obstable, "pixel_scale", survey_name=sname, min_val=0.0, strict_min=True)
+        max_pixel_scale = _validate_obstable_float_col(
+            obstable, "pixel_scale", survey_name=sname, min_val=0.0, strict_min=True
+        )
         _validate_obstable_float_col(obstable, "ra", survey_name=sname)
         _validate_obstable_float_col(obstable, "dec", survey_name=sname, min_val=-90.0, max_val=90.0)
         _validate_obstable_float_col(obstable, "rotation", survey_name=sname, required=False)
@@ -1035,11 +1058,24 @@ class PipelineEmulator:
             )
             if r > 0.0:
                 contrib.append((label, r))
-        if contrib:
+        stage_radius = sum(r for _, r in contrib)
+        details = list(contrib)
+        if self._image_cutout_size > self._stamp_size and max_pixel_scale is not None and len(obstable) > 0:
+            cutout_radius = (math.sqrt(2.0) / 2.0) * self._image_cutout_size * max_pixel_scale
+            details.append(
+                (
+                    f"image_cutout_size={self._image_cutout_size} ({', '.join(self._cutout_requesters)})",
+                    cutout_radius,
+                )
+            )
+            required_radius = max(stage_radius, cutout_radius)
+        else:
+            required_radius = stage_radius
+        if details:
             self._scene_stage.check_interaction_radius(
-                sum(r for _, r in contrib),
+                required_radius,
                 survey_info=survey_info,
-                details=tuple(contrib),
+                details=tuple(details),
             )
 
     def _build_visit_context(
@@ -1253,6 +1289,7 @@ class PipelineEmulator:
             survey_info=survey_info,
             sampler=sampler,
             stamp_size=self._stamp_size,
+            image_cutout_size=self._image_cutout_size,
             scene=SceneContext(scene_id=scene_id, region=region),
             product_lifetimes=self._product_lifetimes,
             psf=default_psf if default_psf is not None else GaussianPSFModel(survey_info.obstable),

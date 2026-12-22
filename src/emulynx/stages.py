@@ -385,6 +385,28 @@ class Stage:
         _ = (survey_info, stamp_size)
         return 0.0
 
+    def required_image_cutout_size(self, *, stamp_size: int) -> int:
+        """Return minimum square image cutout width [px] required by this stage.
+
+        Used by :class:`~emulynx.pipeline_emulator.PipelineEmulator` to determine
+        :attr:`~emulynx.pipeline_emulator.PipelineEmulator.image_cutout_size` and
+        :attr:`~emulynx.workspace.Workspace.image_cutout_size`. Returning ``0`` or
+        any value ``<= stamp_size`` keeps ``image_cutout_size == stamp_size``.
+
+        Parameters
+        ----------
+        stamp_size : int
+            Square output stamp width in pixels [px] configured on ``PipelineEmulator``.
+
+        Returns
+        -------
+        int
+            Non-negative minimum square image cutout width in pixels [px]
+            (``0`` by default).
+        """
+        _ = stamp_size
+        return 0
+
     def run(self, work: Workspace) -> None:
         """Execute this stage against a per-scene ``Workspace``.
 

@@ -11,6 +11,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from lightcurvelynx.obstable.obs_table import ObsTable
+from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx.exceptions import WorkspaceAccessError
 from emulynx.sampler import FWHM_TO_SIGMA, compute_psf_sigma
@@ -1742,3 +1743,18 @@ def test_workspace_defer_payload_and_add_nested_rows(make_workspace: Callable[..
     work_u64._resolve_visit_detection_payloads(obs_idx=0, det_df=det_u64, det_start_idx=0)
     fin_u64 = work_u64._finalize_scene_payloads()
     assert len(fin_u64) == 1 and fin_u64[0].payload == "ok_u64" and fin_u64[0].resolved_history_det_idx == 1
+
+
+def test_workspace_image_cutout_size_default_and_validation(
+    make_workspace: Callable[..., Workspace],
+    simple_survey_info: SurveyInfo,
+) -> None:
+    """Workspace defaults image_cutout_size to stamp_size and validates lower bound and type."""
+    work = make_workspace(survey_info=simple_survey_info, stamp_size=51)
+    assert work.image_cutout_size == 51
+    work_wide = make_workspace(survey_info=simple_survey_info, stamp_size=51, image_cutout_size=102)
+    assert work_wide.image_cutout_size == 102
+    with pytest.raises(ValueError, match="image_cutout_size"):
+        make_workspace(survey_info=simple_survey_info, stamp_size=51, image_cutout_size=50)
+    with pytest.raises(TypeError, match="image_cutout_size"):
+        make_workspace(survey_info=simple_survey_info, stamp_size=51, image_cutout_size=True)

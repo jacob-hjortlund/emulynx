@@ -2170,6 +2170,9 @@ class Workspace:
         Initial scene PSF model (defaults to ``GaussianPSFModel(survey_info.obstable)``).
     stage_dir : pathlib.Path, optional
         Auxiliary per-survey directory for stage-owned region files, or ``None``.
+    image_cutout_size : int, optional
+        Square image synthesis cutout width in pixels [px] (``>= stamp_size``);
+        defaults to ``stamp_size`` when ``None``.
     """
 
     def __init__(
@@ -2183,10 +2186,16 @@ class Workspace:
         product_lifetimes: Mapping[str, ProductLifetime] | None = None,
         psf: PSFModel | None = None,
         stage_dir: Path | None = None,
+        image_cutout_size: int | None = None,
     ) -> None:
         self._survey_info: SurveyInfo = survey_info
         self._sampler: KeyedSampler = sampler
-        self._stamp_size: int = int(stamp_size)
+        self._stamp_size: int = require_int(stamp_size, name="stamp_size", min_val=1)
+        self._image_cutout_size: int = (
+            self._stamp_size
+            if image_cutout_size is None
+            else require_int(image_cutout_size, name="image_cutout_size", min_val=self._stamp_size)
+        )
         self._scene: SceneContext = scene
         self._stage_dir: Path | None = stage_dir
         self._visit: VisitContext | None = None
@@ -2230,6 +2239,11 @@ class Workspace:
     def stamp_size(self) -> int:
         """Return the emulator's square cutout width in pixels [px]."""
         return self._stamp_size
+
+    @property
+    def image_cutout_size(self) -> int:
+        """Return the effective square image synthesis cutout width in pixels [px]."""
+        return self._image_cutout_size
 
     @property
     def scene(self) -> SceneContext:

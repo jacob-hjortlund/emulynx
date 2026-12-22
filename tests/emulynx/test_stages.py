@@ -569,6 +569,11 @@ def test_stage_required_interaction_radius_and_scene_stage_check_noop(
     )
 
 
+def test_stage_required_image_cutout_size_default() -> None:
+    """Base Stage defaults required_image_cutout_size to 0."""
+    assert Stage().required_image_cutout_size(stamp_size=51) == 0
+
+
 def test_unique_obstable_filters_series_scalar_and_hazards(monkeypatch: pytest.MonkeyPatch) -> None:
     """_unique_obstable_filters returns first-seen bands without full-row scans and rejects bad entries."""
     base = pd.DataFrame(
