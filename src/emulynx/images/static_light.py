@@ -146,11 +146,7 @@ def _survey_filter_names(obstable: ObsTable) -> tuple[str, ...]:
         return ()
     raw = obstable["filter"]
     if isinstance(raw, str):
-        if not raw.strip():
-            return ()
-        return _unique_obstable_filters(
-            obstable, survey_name=str(obstable.survey_values.get("survey_name") or "")
-        )
+        return (raw,) if raw.strip() else ()
     if not isinstance(raw, pd.Series):
         return ()
     length = len(raw)

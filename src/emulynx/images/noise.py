@@ -8,8 +8,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from .._validation import coerce_float64_array, coerce_int64_array, require_int
 from ..exceptions import CompatibilityError
-from ..sampler import _read_obstable_floats
-from ..stages import _validate_obstable_float_col
+from ..sampler import _resolve_obstable_column_values
 
 __all__ = [
     "check_pixel_variance_compatibility",
@@ -18,17 +17,68 @@ __all__ = [
 ]
 
 
+def _exposure_count_col(obstable: ObsTable) -> str:
+    """Return ``'nexposure'`` when present, otherwise ``'exposure_count'``."""
+    return "nexposure" if "nexposure" in obstable else "exposure_count"
+
+
+def _resolve_compat_col(
+    obstable: ObsTable,
+    col_name: str,
+    *,
+    survey_name: str,
+    min_val: float,
+    strict_min: bool,
+    default: float | None = None,
+) -> float | NDArray[np.float64]:
+    """Resolve one full-table column or scalar for variance compatibility checks."""
+    try:
+        return _resolve_obstable_column_values(
+            obstable,
+            col_name,
+            None,
+            min_val=min_val,
+            strict_min=strict_min,
+            default=default,
+            validate_idx=False,
+        )
+    except (KeyError, ValueError, TypeError) as exc:
+        raise CompatibilityError(
+            f"Survey '{survey_name}' ObsTable invalid or missing column {col_name!r}: {exc}"
+        ) from exc
+
+
 def _visit_bg_variance_and_zp(
     obstable: ObsTable, idx: NDArray[np.int64]
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Return ``(bg_var, zp)`` arrays [nJy^2, nJy/e-] for pre-validated 1D visit indices."""
-    zp = _read_obstable_floats(obstable, "zp", idx, min_val=0.0, strict_min=True)
-    sky_bg_e = _read_obstable_floats(obstable, "sky_bg_e", idx, min_val=0.0, strict_min=False)
-    read_noise = _read_obstable_floats(obstable, "read_noise", idx, min_val=0.0, strict_min=False)
-    dark_current = _read_obstable_floats(obstable, "dark_current", idx, min_val=0.0, strict_min=False)
-    exptime = _read_obstable_floats(obstable, "exptime", idx, min_val=0.0, strict_min=False)
-    n_col = "nexposure" if "nexposure" in obstable else "exposure_count"
-    n_exp = _read_obstable_floats(obstable, n_col, idx, min_val=0.0, strict_min=True, default=1.0)
+    n_obs = len(obstable)
+    if idx.size > 0 and (int(idx.min()) < 0 or int(idx.max()) >= n_obs):
+        raise IndexError(f"obs_idx values must lie in [0, {n_obs}).")
+    zp = _resolve_obstable_column_values(
+        obstable, "zp", idx, min_val=0.0, strict_min=True, validate_idx=False
+    )
+    sky_bg_e = _resolve_obstable_column_values(
+        obstable, "sky_bg_e", idx, min_val=0.0, strict_min=False, validate_idx=False
+    )
+    read_noise = _resolve_obstable_column_values(
+        obstable, "read_noise", idx, min_val=0.0, strict_min=False, validate_idx=False
+    )
+    dark_current = _resolve_obstable_column_values(
+        obstable, "dark_current", idx, min_val=0.0, strict_min=False, validate_idx=False
+    )
+    exptime = _resolve_obstable_column_values(
+        obstable, "exptime", idx, min_val=0.0, strict_min=False, validate_idx=False
+    )
+    n_exp = _resolve_obstable_column_values(
+        obstable,
+        _exposure_count_col(obstable),
+        idx,
+        min_val=0.0,
+        strict_min=True,
+        default=1.0,
+        validate_idx=False,
+    )
     bg_var = np.asarray(
         (sky_bg_e + read_noise * read_noise * n_exp + dark_current * exptime) * (zp * zp),
         dtype=np.float64,
@@ -63,25 +113,35 @@ def check_pixel_variance_compatibility(obstable: ObsTable, *, survey_name: str) 
         raise CompatibilityError(
             f"Survey '{survey_name}' ObsTable is empty; cannot validate pixel variance metadata."
         )
-    _validate_obstable_float_col(obstable, "zp", survey_name=survey_name, min_val=0.0, strict_min=True)
-    for col in ("sky_bg_e", "read_noise", "dark_current", "exptime"):
-        _validate_obstable_float_col(obstable, col, survey_name=survey_name, min_val=0.0, strict_min=False)
-    n_col = (
-        "nexposure"
-        if "nexposure" in obstable
-        else ("exposure_count" if "exposure_count" in obstable else None)
+    zp = _resolve_compat_col(obstable, "zp", survey_name=survey_name, min_val=0.0, strict_min=True)
+    sky_bg_e = _resolve_compat_col(
+        obstable, "sky_bg_e", survey_name=survey_name, min_val=0.0, strict_min=False
     )
-    if n_col is not None:
-        _validate_obstable_float_col(obstable, n_col, survey_name=survey_name, min_val=0.0, strict_min=True)
-    bg_var, _ = _visit_bg_variance_and_zp(obstable, np.arange(len(obstable), dtype=np.int64))
-    if not bool(np.all(np.isfinite(bg_var))) or bool(np.any(bg_var <= 0.0)):
+    read_noise = _resolve_compat_col(
+        obstable, "read_noise", survey_name=survey_name, min_val=0.0, strict_min=False
+    )
+    dark_current = _resolve_compat_col(
+        obstable, "dark_current", survey_name=survey_name, min_val=0.0, strict_min=False
+    )
+    exptime = _resolve_compat_col(obstable, "exptime", survey_name=survey_name, min_val=0.0, strict_min=False)
+    n_exp = _resolve_compat_col(
+        obstable,
+        _exposure_count_col(obstable),
+        survey_name=survey_name,
+        min_val=0.0,
+        strict_min=True,
+        default=1.0,
+    )
+    with np.errstate(over="ignore", invalid="ignore"):
+        bg_var = (sky_bg_e + read_noise * read_noise * n_exp + dark_current * exptime) * (zp * zp)
+    if not (bool(np.all(np.isfinite(bg_var))) and bool(np.all(bg_var > 0.0))):
         raise CompatibilityError(
             f"Survey '{survey_name}' ObsTable yields non-positive or non-finite background pixel variance."
         )
 
 
 def visit_background_variance(obstable: ObsTable, obs_idx: int | ArrayLike) -> float | NDArray[np.float64]:
-    """Compute per-pixel background variance ``v_bar_i`` [nJy^2 / pixel] for visits.
+    """Compute per-pixel background variance ``v_bar_i`` [nJy^2] for visits.
 
     Evaluates ``(sky_bg_e + read_noise**2 * n_exp + dark_current * exptime) * zp**2``,
     using ``nexposure`` when present, else ``exposure_count``, else ``1.0``. Allows
@@ -98,7 +158,7 @@ def visit_background_variance(obstable: ObsTable, obs_idx: int | ArrayLike) -> f
     -------
     float or numpy.ndarray of float64
         Scalar Python ``float`` for scalar ``obs_idx``, or 1D ``float64`` array of
-        per-pixel background variances [nJy^2 / pixel] matching ``obs_idx``.
+        per-pixel background variances [nJy^2] matching ``obs_idx``.
 
     Raises
     ------
@@ -106,10 +166,8 @@ def visit_background_variance(obstable: ObsTable, obs_idx: int | ArrayLike) -> f
         If ``obs_idx`` is boolean, non-integer, wrong-dimensional, or out of bounds,
         or required ``ObsTable`` metadata is missing or invalid.
     """
-    if isinstance(obs_idx, bool | np.bool_):
-        raise TypeError(f"obs_idx must be an integer or 1D integer array, got {type(obs_idx).__name__}.")
     if isinstance(obs_idx, int | np.integer):
-        idx_scalar = require_int(obs_idx, name="obs_idx", check_int64=True)
+        idx_scalar = require_int(obs_idx, name="obs_idx")
         bg_var, _ = _visit_bg_variance_and_zp(obstable, np.array([idx_scalar], dtype=np.int64))
         return float(bg_var[0])
     idx_arr = coerce_int64_array(obs_idx, name="obs_idx", ndim=1)
@@ -122,7 +180,7 @@ def visit_pixel_variance(
     obs_idx: int,
     image_njy: NDArray[np.float64],
 ) -> NDArray[np.float64]:
-    """Compute per-pixel Poisson + background variance [nJy^2 / pixel] for one visit.
+    """Compute per-pixel Poisson + background variance [nJy^2] for one visit.
 
     Negative signal pixels are clamped to ``0.0`` before adding source Poisson variance,
     returning ``bg_var + np.maximum(image_njy, 0.0) * zp``. Matches
@@ -141,7 +199,7 @@ def visit_pixel_variance(
     Returns
     -------
     numpy.ndarray of float64
-        Per-pixel variance array [(nJy / pixel)^2] with the same shape as ``image_njy``.
+        Per-pixel variance array [nJy^2] with the same shape as ``image_njy``.
 
     Raises
     ------
@@ -149,7 +207,7 @@ def visit_pixel_variance(
         If ``obs_idx`` is invalid or out of bounds, ``image_njy`` contains booleans or
         non-finite entries, or required ``ObsTable`` metadata is missing or invalid.
     """
-    idx_scalar = require_int(obs_idx, name="obs_idx", check_int64=True)
+    idx_scalar = require_int(obs_idx, name="obs_idx")
     img = coerce_float64_array(image_njy, name="image_njy")
     if not bool(np.all(np.isfinite(img))):
         raise ValueError("image_njy values must be finite.")

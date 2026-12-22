@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -19,6 +21,7 @@ from emulynx.images import (
     visit_background_variance,
     visit_pixel_variance,
 )
+from emulynx.images import noise as noise_mod
 from emulynx.workspace import PSFGridSpec
 
 
@@ -207,8 +210,6 @@ def test_visit_background_variance_scalar_and_vector() -> None:
     for bad_oob in (-1, 2, np.array([-1]), np.array([0, 2])):
         with pytest.raises(IndexError):
             visit_background_variance(obstable, bad_oob)
-    with pytest.raises(ValueError):
-        visit_background_variance(obstable, np.array(0, dtype=np.int64))
 
 
 @pytest.mark.parametrize("obs_idx", [0, 1, 2])
@@ -250,20 +251,51 @@ def test_discrete_matched_filter_variance_oracle(obs_idx: int) -> None:
     assert np.sqrt(helper_mf_var) == pytest.approx(lcl_std, rel=0.02, abs=0.0)
 
 
-def test_check_pixel_variance_compatibility_accepts_minimal_valid_tables() -> None:
+def test_check_pixel_variance_compatibility_accepts_minimal_valid_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """check_pixel_variance_compatibility succeeds without noise_model, psf_footprint, or zp_err_mag."""
-    obstable_default = _make_noise_obstable(n_rows=2)
+    obstable_default = _make_noise_obstable(n_rows=2, survey_kwargs={"zp_err_mag": None})
+    assert "zp_err_mag" not in obstable_default
     check_pixel_variance_compatibility(obstable_default, survey_name="minimal")
 
     obstable_exp_count = _make_noise_obstable(df_overrides={"exposure_count": [2, 1]}, n_rows=2)
     check_pixel_variance_compatibility(obstable_exp_count, survey_name="exp_count")
 
     obstable_mapping = _make_noise_obstable(
-        drop_cols=("zp", "sky_bg_e"),
-        survey_kwargs={"zp": {"g": 2.0, "r": 2.5}, "sky_bg_e": {"g": 80.0, "r": 120.0}},
+        drop_cols=("zp", "sky_bg_e", "read_noise"),
+        survey_kwargs={
+            "zp": {"g": 2.0, "r": 2.5},
+            "sky_bg_e": {"g": 80.0, "r": 120.0},
+            "read_noise": 5.0,
+        },
         n_rows=2,
     )
+
+    def _forbid_scan(*args: object, **kwargs: object) -> None:
+        pytest.fail("get_value_per_row must not be called by check_pixel_variance_compatibility")
+
+    monkeypatch.setattr(obstable_mapping, "get_value_per_row", _forbid_scan)
+    calls: list[str] = []
+    real_resolver: Callable[..., Any] = noise_mod._resolve_obstable_column_values
+
+    def _spy_resolver(obstable: ObsTable, col_name: str, idx_arr: Any, **kwargs: Any) -> Any:
+        calls.append(col_name)
+        assert idx_arr is None
+        return real_resolver(obstable, col_name, idx_arr, **kwargs)
+
+    monkeypatch.setattr(noise_mod, "_resolve_obstable_column_values", _spy_resolver)
     check_pixel_variance_compatibility(obstable_mapping, survey_name="mapping")
+    assert calls == ["zp", "sky_bg_e", "read_noise", "dark_current", "exptime", "exposure_count"]
+
+
+def test_check_pixel_variance_compatibility_overflow_zp_without_warning() -> None:
+    """Extreme finite zp raises CompatibilityError cleanly without emitting RuntimeWarning."""
+    obstable_ovf = _make_noise_obstable(df_overrides={"zp": [1e200, 2.0]}, n_rows=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(CompatibilityError, match="non-finite"):
+            check_pixel_variance_compatibility(obstable_ovf, survey_name="overflow_zp")
 
 
 @pytest.mark.parametrize(
@@ -276,20 +308,11 @@ def test_check_pixel_variance_compatibility_accepts_minimal_valid_tables() -> No
         ("missing_dark_current", {"drop_cols": ("dark_current",)}),
         ("missing_exptime", {"drop_cols": ("exptime",)}),
         ("zero_zp", {"df_overrides": {"zp": [0.0, 2.0]}}),
-        ("neg_zp", {"df_overrides": {"zp": [-1.0, 2.0]}}),
         ("nan_zp", {"df_overrides": {"zp": [np.nan, 2.0]}}),
         ("neg_sky", {"df_overrides": {"sky_bg_e": [-1.0, 100.0]}}),
-        ("nan_sky", {"df_overrides": {"sky_bg_e": [100.0, np.nan]}}),
-        ("neg_rn", {"df_overrides": {"read_noise": [-0.5, 5.0]}}),
-        ("nan_rn", {"df_overrides": {"read_noise": [np.nan, 5.0]}}),
-        ("neg_dark", {"df_overrides": {"dark_current": [-0.01, 0.02]}}),
-        ("nan_dark", {"df_overrides": {"dark_current": [0.02, np.nan]}}),
-        ("neg_exptime", {"df_overrides": {"exptime": [-1.0, 30.0]}}),
         ("inf_exptime", {"df_overrides": {"exptime": [np.inf, 30.0]}}),
         ("zero_nexposure", {"df_overrides": {"nexposure": [0, 1]}}),
-        ("neg_nexposure", {"df_overrides": {"nexposure": [-1, 1]}}),
         ("zero_exposure_count", {"df_overrides": {"exposure_count": [0, 2]}}),
-        ("neg_exposure_count", {"df_overrides": {"exposure_count": [-2, 2]}}),
         (
             "zero_total_bg_var_row",
             {

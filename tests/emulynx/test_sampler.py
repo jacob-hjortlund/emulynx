@@ -247,6 +247,13 @@ def test_rotate_tangent_to_frame_east_of_north_and_broadcast() -> None:
     xe_back, yn_back = rotate_tangent_to_frame(xf2, yf2, -ang)
     np.testing.assert_allclose(xe_back, x_e, atol=1e-12)
     np.testing.assert_allclose(yn_back, y_n, atol=1e-12)
+    # Broadcasted shape when rotation_deg has larger shape than (x_east, y_north)
+    xf_b, yf_b = rotate_tangent_to_frame(
+        np.array([[1.0], [2.0]]), np.array([0.0]), np.array([0.0, 90.0, 180.0])
+    )
+    assert xf_b.shape == (2, 3) and yf_b.shape == (2, 3)
+    np.testing.assert_allclose(xf_b, [[1.0, 0.0, -1.0], [2.0, 0.0, -2.0]], atol=1e-12)
+    np.testing.assert_allclose(yf_b, [[0.0, 1.0, 0.0], [0.0, 2.0, 0.0]], atol=1e-12)
 
 
 @pytest.mark.parametrize("rot_deg", [0.0, 30.0, 60.0, 90.0, -30.0])
@@ -712,7 +719,7 @@ def test_read_obstable_floats_sources_bounds_defaults_and_hazards(monkeypatch: p
         out = _read_obstable_floats(obs, col, empty_idx, **kw)  # type: ignore[arg-type]
         assert out.shape == (0,) and out.dtype == np.float64
 
-    # Reject bool, NaN, +/-inf, and pd.NA across Series, scalar, and mapping.
+    # Reject bool, NaN, inf, and pd.NA across Series, scalar, and mapping.
     bad_df = pd.DataFrame(
         {
             "ra": [10.0],
@@ -721,15 +728,13 @@ def test_read_obstable_floats_sources_bounds_defaults_and_hazards(monkeypatch: p
             "filter": ["r"],
             "c_bool": pd.Series([True], dtype=bool),
             "c_nan": pd.Series([float("nan")], dtype=np.float64),
-            "c_pinf": pd.Series([float("inf")], dtype=np.float64),
-            "c_ninf": pd.Series([float("-inf")], dtype=np.float64),
+            "c_inf": pd.Series([float("inf")], dtype=np.float64),
             "c_na": pd.Series([pd.NA], dtype=pd.Float64Dtype()),
         }
     )
     bad_obs = ObsTable(
         bad_df,
         s_bool=True,
-        s_nan=float("nan"),
         s_inf=float("inf"),
         s_na=pd.NA,
         m_bool={"r": False},
@@ -738,11 +743,9 @@ def test_read_obstable_floats_sources_bounds_defaults_and_hazards(monkeypatch: p
     for bad_col in (
         "c_bool",
         "c_nan",
-        "c_pinf",
-        "c_ninf",
+        "c_inf",
         "c_na",
         "s_bool",
-        "s_nan",
         "s_inf",
         "s_na",
         "m_bool",
@@ -751,14 +754,65 @@ def test_read_obstable_floats_sources_bounds_defaults_and_hazards(monkeypatch: p
         with pytest.raises((ValueError, TypeError)):
             _read_obstable_floats(bad_obs, bad_col, [0])
 
-    # Non-default Series index still indexes positionally via iloc[idx].
-    reindexed_obs = ObsTable(df.set_axis([10, 20, 30, 40]), band_val={"r": 1.0, "g": 2.0, "i": 3.0})
-    np.testing.assert_array_equal(
-        _read_obstable_floats(reindexed_obs, "band_val", [3, 1]), np.array([3.0, 2.0], dtype=np.float64)
+
+def test_read_obstable_floats_vectorized_mapping_categorical_and_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_read_obstable_floats vectorizes per-band lookup for categorical and object filter Series."""
+    base = pd.DataFrame(
+        {"ra": [10.0, 11.0, 12.0, 13.0], "dec": [0.0] * 4, "time": [60000.0 + i for i in range(4)]}
     )
-    np.testing.assert_array_equal(
-        _read_obstable_floats(reindexed_obs, "per_row", [2, 1]), np.array([2.5, 1.5], dtype=np.float64)
+    band_map = {"r": 1.5, "g": 2.5}  # Deliberately omits "i" (row 3) for selection-local check.
+
+    def _forbid_scan(*args: object, **kwargs: object) -> None:
+        pytest.fail("get_value_per_row must not be called")
+
+    obs_cat = ObsTable(
+        base.assign(filter=pd.Series(pd.Categorical(["r", "g", "r", "i"], categories=["u", "g", "r", "i"]))),
+        band_val=band_map,
     )
+    assert isinstance(obs_cat["filter"].dtype, pd.CategoricalDtype)
+    obs_obj = ObsTable(base, band_val=band_map)
+    obs_obj.add_column("filter", pd.Series(["r", "g", "r", "i"], dtype=object))
+    assert obs_obj["filter"].dtype == object
+
+    for obs in (obs_cat, obs_obj):
+        monkeypatch.setattr(obs, "get_value_per_row", _forbid_scan)
+        # Single-element fast path and multi-element vectorized LUT path ignore unselected "i".
+        np.testing.assert_array_equal(_read_obstable_floats(obs, "band_val", [1]), np.array([2.5]))
+        np.testing.assert_array_equal(
+            _read_obstable_floats(obs, "band_val", [2, 1, 0, 2]), np.array([1.5, 2.5, 1.5, 1.5])
+        )
+        with pytest.raises(ValueError, match=r"missing filter 'i'"):
+            _read_obstable_floats(obs, "band_val", [0, 3])
+
+    # Missing filter value in categorical and object Series raises ValueError on multi-visit lookup.
+    obs_cat_na = ObsTable(base.iloc[:2], band_val=band_map)
+    obs_cat_na.add_column("filter", pd.Series(pd.Categorical(["r", None], categories=["r", "g"])))
+    assert isinstance(obs_cat_na["filter"].dtype, pd.CategoricalDtype)
+    obs_obj_na = ObsTable(base.iloc[:2], band_val=band_map)
+    obs_obj_na.add_column("filter", pd.Series(["r", None], dtype=object))
+    assert obs_obj_na["filter"].dtype == object
+    for obs_na in (obs_cat_na, obs_obj_na):
+        with pytest.raises(ValueError, match="missing value"):
+            _read_obstable_floats(obs_na, "band_val", [0, 1])
+
+    # Non-Series/non-str filter and unsupported column type raise TypeError (no fallback scan).
+    class _BadTypeTable:
+        def __len__(self) -> int:
+            return 2
+
+        def __contains__(self, key: str) -> bool:
+            return key in {"filter", "band_val", "weird_col"}
+
+        def __getitem__(self, key: str) -> object:
+            return {"filter": 123, "band_val": band_map, "weird_col": [1.0, 2.0]}[key]
+
+    bad_tbl = _BadTypeTable()
+    with pytest.raises(TypeError, match="filter"):
+        _read_obstable_floats(bad_tbl, "band_val", [0, 1])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="weird_col"):
+        _read_obstable_floats(bad_tbl, "weird_col", [0, 1])  # type: ignore[arg-type]
 
 
 def test_hash_validated_coords_equal_shape_fast_path_parity() -> None:

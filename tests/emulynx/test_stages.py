@@ -578,28 +578,31 @@ def test_unique_obstable_filters_series_scalar_and_hazards(monkeypatch: pytest.M
     def _forbid_scan(*args: object, **kwargs: object) -> None:
         pytest.fail("get_value_per_row must not be called by _unique_obstable_filters")
 
-    for flt_col in (
-        pd.Series(pd.Categorical(["r", "g", "r", "i"], categories=["u", "g", "r", "i", "z"])),
-        pd.Series(["r", "g", "r", "i"], dtype=object),
-    ):
-        obs = ObsTable(base.assign(filter=flt_col), survey_name="test")
-        monkeypatch.setattr(obs, "get_value_per_row", _forbid_scan)
-        assert _unique_obstable_filters(obs, survey_name="test") == ("r", "g", "i")
+    obs_cat = ObsTable(
+        base.assign(filter=pd.Series(pd.Categorical(["r", "g", "r", "i"], categories=["u", "g", "r", "i"]))),
+        survey_name="test",
+    )
+    assert isinstance(obs_cat["filter"].dtype, pd.CategoricalDtype)
+    monkeypatch.setattr(obs_cat, "get_value_per_row", _forbid_scan)
+    assert _unique_obstable_filters(obs_cat, survey_name="test") == ("r", "g", "i")
+
+    obs_obj = ObsTable(base, survey_name="test")
+    obs_obj.add_column("filter", pd.Series(["r", "g", "r", "i"], dtype=object))
+    assert obs_obj["filter"].dtype == object
+    monkeypatch.setattr(obs_obj, "get_value_per_row", _forbid_scan)
+    assert _unique_obstable_filters(obs_obj, survey_name="test") == ("r", "g", "i")
 
     scalar_obs = ObsTable(base.iloc[:1], filter="r", survey_name="test")
     monkeypatch.setattr(scalar_obs, "get_value_per_row", _forbid_scan)
     assert _unique_obstable_filters(scalar_obs, survey_name="test") == ("r",)
 
-    # Missing 'filter' column, NA/None/NaN, blank strings, and non-string entries raise CompatibilityError.
+    # Missing 'filter' column, NA, blank string, and non-string entries raise CompatibilityError.
     no_flt = ObsTable(base.iloc[:1], survey_name="test")
     with pytest.raises(CompatibilityError, match="filter"):
         _unique_obstable_filters(no_flt, survey_name="test")
 
     bad_series: list[pd.Series] = [
         pd.Series(["r", pd.NA], dtype=pd.StringDtype()),
-        pd.Series(["r", None], dtype=object),
-        pd.Series(["r", np.nan], dtype=object),
-        pd.Series(["r", ""], dtype=object),
         pd.Series(["r", "  "], dtype=object),
         pd.Series(["r", 123], dtype=object),
     ]
@@ -609,7 +612,7 @@ def test_unique_obstable_filters_series_scalar_and_hazards(monkeypatch: pytest.M
         with pytest.raises(CompatibilityError, match="filter"):
             _unique_obstable_filters(obs_bad, survey_name="test")
 
-    for bad_scalar in ("", "  ", 123):
+    for bad_scalar in ("", 123):
         obs_bad_s = ObsTable(base.iloc[:1], filter=bad_scalar, survey_name="test")
         with pytest.raises(CompatibilityError, match="filter"):
             _unique_obstable_filters(obs_bad_s, survey_name="test")

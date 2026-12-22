@@ -68,12 +68,7 @@ def _unique_obstable_filters(obstable: Any, *, survey_name: str) -> tuple[str, .
     """Return unique non-empty filter names from ``obstable['filter']`` in first-seen order."""
     if "filter" not in obstable:
         raise CompatibilityError(f"Survey '{survey_name}' ObsTable is missing 'filter' column.")
-    try:
-        raw = obstable["filter"]
-    except (KeyError, TypeError, ValueError) as exc:
-        raise CompatibilityError(
-            f"Survey '{survey_name}' ObsTable failed to resolve 'filter': {exc}"
-        ) from exc
+    raw = obstable["filter"]
     if isinstance(raw, str):
         return (
             require_nonempty_str(
