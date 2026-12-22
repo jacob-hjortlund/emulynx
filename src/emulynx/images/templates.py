@@ -13,8 +13,9 @@ import pandas as pd
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 
-from .._validation import coerce_float64_array, require_float, require_int
+from .._validation import _sorted_run_spans, coerce_float64_array, require_float, require_int
 from ..exceptions import CompatibilityError
+from ..sampler import sky_to_tangent
 from ..stages import StageScope, TemplatesStage, _unique_obstable_filters, _validate_obstable_float_col
 from ..workspace import ProductSpec, PSFGridSpec, PSFModel, SceneHistory, Workspace
 from .astrometry import DEFAULT_DETECTOR_CELL_PX, draw_astrometric_error
@@ -46,6 +47,7 @@ _COADD_CACHE_PRODUCT: str = "_coadd_template_cache"
 _EMPTY_INT64: NDArray[np.int64] = np.empty(0, dtype=np.int64)
 _EMPTY_INT64.flags.writeable = False
 _F64Pair = tuple[NDArray[np.float64], NDArray[np.float64]]
+_F64Triple = tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
 
 
 @dataclass(frozen=True, eq=False)
@@ -463,6 +465,7 @@ class _SceneTemplateCache:
     selection_cache: dict[str, Any] = field(default_factory=dict)
     _band_var_zp: dict[str, _F64Pair] = field(default_factory=dict)
     _band_astro: dict[str, _F64Pair] = field(default_factory=dict)
+    transients_by_obs: dict[int, _F64Triple] = field(default_factory=dict)
 
     @classmethod
     def from_workspace(cls, work: Workspace) -> _SceneTemplateCache:
@@ -503,6 +506,9 @@ class _SceneTemplateCache:
                 cache._obs_to_band_pos.update((o, (band_str, i)) for i, o in enumerate(obs_list))
                 cache._excluded_by_band[band_str] = np.zeros(obs_sorted.size, dtype=np.bool_)
                 cache._first_excluded_pos[band_str] = int(obs_sorted.size)
+            cache.transients_by_obs = _index_scene_transients(
+                work["components"].observations, grid, layout, covering
+            )
         return cache
 
     def visit_time(self, band: str, obs_idx: int, *, fallback: float) -> float:
@@ -568,6 +574,76 @@ class _SceneTemplateCache:
         out = band_obs[:cut][~self._excluded_by_band[band][:cut]]
         out.flags.writeable = False
         return out
+
+
+def _index_scene_transients(
+    observations: pd.DataFrame,
+    grid: SceneGrid,
+    layout: tuple[int, int, int, int, int, int],
+    covering: NDArray[np.int64],
+) -> dict[int, _F64Triple]:
+    """Index positive-flux covering transient rows by ``obs_idx`` in native pixel coordinates."""
+    if observations.empty:
+        return {}
+    flux_all = observations["flux_perfect"].to_numpy(dtype=np.float64)
+    pos_rows = np.flatnonzero(flux_all > 0.0)
+    if pos_rows.size == 0:
+        return {}
+    obs_all = observations["obs_idx"].to_numpy(dtype=np.int64)
+    obs_pos = obs_all[pos_rows]
+    cov_sorted = np.sort(covering)
+    cov_idx = np.searchsorted(cov_sorted, obs_pos)
+    in_cov = (cov_idx < cov_sorted.size) & (cov_sorted[np.minimum(cov_idx, cov_sorted.size - 1)] == obs_pos)
+    if not bool(np.any(in_cov)):
+        return {}
+
+    sel_rows = pos_rows[in_cov]
+    sel_obs = obs_pos[in_cov]
+    sel_flux = flux_all[sel_rows]
+    sel_ra = observations["ra"].to_numpy(dtype=np.float64)[sel_rows]
+    sel_dec = observations["dec"].to_numpy(dtype=np.float64)[sel_rows]
+    x_e, y_n = sky_to_tangent(sel_ra, sel_dec, grid.ra0, grid.dec0)
+    _, _, origin_i_nat, origin_j_nat, _, _ = layout
+    native_scale = grid.native_pixel_scale
+    i_c = x_e / native_scale - origin_i_nat
+    j_c = y_n / native_scale - origin_j_nat
+
+    order = np.argsort(sel_obs, kind="stable")
+    s_obs = sel_obs[order]
+    s_ic, s_jc, s_flux = i_c[order], j_c[order], sel_flux[order]
+    starts, stops = _sorted_run_spans(s_obs)
+    return {
+        int(s_obs[st]): (s_ic[st:en], s_jc[st:en], s_flux[st:en])
+        for st, en in zip(starts.tolist(), stops.tolist(), strict=True)
+    }
+
+
+def _add_visit_transients(
+    img_v: NDArray[np.float64],
+    transients: _F64Triple,
+    psf: PSFModel,
+    obs_idx: int,
+    native_scale: float,
+) -> None:
+    """Add unit-normalized sub-pixel PSF stamps for visit transients into ``img_v`` in place."""
+    ny_nat, nx_nat = img_v.shape
+    i_coords, j_coords, fluxes = transients
+    half_v = _psf_native_half_width(psf, obs_idx)
+    for ic, jc, flux in zip(i_coords.tolist(), j_coords.tolist(), fluxes.tolist(), strict=True):
+        i0 = math.floor(ic + 0.5)
+        j0 = math.floor(jc + 0.5)
+        dj0, dj1 = max(0, j0 - half_v), min(ny_nat, j0 + half_v + 1)
+        di0, di1 = max(0, i0 - half_v), min(nx_nat, i0 + half_v + 1)
+        if dj0 >= dj1 or di0 >= di1:
+            continue
+        dx = (ic - i0) * native_scale
+        dy = (jc - j0) * native_scale
+        stamp = _render_native_psf_stamp(
+            psf, obs_idx, native_scale, half_width=half_v, center_offset=(dx, dy)
+        )
+        img_v[dj0:dj1, di0:di1] += (
+            flux * stamp[dj0 - (j0 - half_v) : dj1 - (j0 - half_v), di0 - (i0 - half_v) : di1 - (i0 - half_v)]
+        )
 
 
 def _add_weighted_psf(
@@ -685,6 +761,9 @@ def _accumulate_coadd_visits(
         bg_v, zp_v = float(band_bg_vars[pos]), float(band_zps[pos])
         w_v = 1.0 / bg_v
         img_v = _convolve_static_light_native(static_fft, psf, obs_idx, grid, layout)
+        transients_v = cache.transients_by_obs.get(obs_idx)
+        if transients_v is not None:
+            _add_visit_transients(img_v, transients_v, psf, obs_idx, native_scale)
         var_v = bg_v + np.maximum(img_v, 0.0) * zp_v
         z_v = _draw_visit_unit_noise_grid(
             work.sampler,
