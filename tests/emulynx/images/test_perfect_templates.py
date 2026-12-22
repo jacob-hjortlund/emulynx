@@ -18,7 +18,6 @@ from emulynx import (
     SceneStage,
     Stage,
     StaticLightStage,
-    VisitContext,
     Workspace,
     emulate_products,
 )
@@ -43,7 +42,7 @@ from emulynx.images.templates import (
     _render_native_psf_stamp,
 )
 
-from .conftest import make_survey_from_obstable
+from .conftest import FakeStaticLightPlane, make_survey_from_obstable, make_visit_context
 
 
 def _make_unit_kernel(size: int = 5) -> np.ndarray:
@@ -324,30 +323,6 @@ def test_convolve_static_light_native_short_circuits_empty(
         np.testing.assert_array_equal(out, np.zeros((ny_nat, nx_nat), dtype=np.float64))
 
 
-class _FakeStaticLightPlane:
-    """Minimal duck-typed StaticLightPlane returning a fixed oversampled FFT without [images] deps."""
-
-    def __init__(self, grid: SceneGrid, image_by_band: dict[str, np.ndarray]) -> None:
-        self.grid = grid
-        self._fft_by_band = {band: np.fft.rfft2(arr) for band, arr in image_by_band.items()}
-
-    def fourier(self, band: str) -> np.ndarray:
-        return self._fft_by_band[band]
-
-
-def _make_visit_context(obs: ObsTable, obs_idx: int = 0) -> VisitContext:
-    """Construct a VisitContext for row ``obs_idx`` of ``obs``."""
-    return VisitContext(
-        obs_idx=obs_idx,
-        mjd=float(obs["time"].iloc[obs_idx]),
-        filter=str(obs["filter"].iloc[obs_idx]),
-        pixel_scale=float(obs.get_value_per_row("pixel_scale")[obs_idx]),
-        rotation=0.0,
-        psf_sigma=None,
-        sigma_f=None,
-    )
-
-
 @pytest.mark.parametrize(
     ("profile", "flux_tol"),
     [(Gaussian(), 1e-5), (Moffat(beta=2.5), 1e-3)],
@@ -364,7 +339,7 @@ def test_perfect_templates_with_duck_typed_static_light(
     native_scale = 0.2
     obs = make_seeing_obstable(0.8, pixel_scale=native_scale)
     survey = make_survey_from_obstable(obs)
-    visit = _make_visit_context(obs, obs_idx=0)
+    visit = make_visit_context(0, 60000.0, "r", pixel_scale=native_scale)
     work = make_workspace(survey_info=survey, visit=visit)
     run_stage_in_workspace(work, UsePSF(profile), stage_idx=0)
 
@@ -384,7 +359,7 @@ def test_perfect_templates_with_duck_typed_static_light(
     total_flux_true = 250.0
     oversampled = np.zeros(grid.shape, dtype=np.float64)
     oversampled[imp_j, imp_i] = total_flux_true
-    fake_static = _FakeStaticLightPlane(grid, {visit.filter: oversampled})
+    fake_static = FakeStaticLightPlane(grid, {visit.filter: oversampled})
 
     with work._stage_scope(
         1, Stage(), reads=frozenset(), writes=frozenset({"static_light"}), nested_specs={}
@@ -443,7 +418,7 @@ def test_perfect_templates_static_light_none_point_source_pipeline(
     native_scale = 0.2
     obs = make_seeing_obstable(0.8, pixel_scale=native_scale)
     survey = make_survey_from_obstable(obs)
-    visit = _make_visit_context(obs, obs_idx=0)
+    visit = make_visit_context(0, 60000.0, "r", pixel_scale=native_scale)
     work = make_workspace(survey_info=survey, visit=visit)
 
     run_stage_in_workspace(work, UsePSF(Gaussian()), stage_idx=0)

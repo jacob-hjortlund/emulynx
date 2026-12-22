@@ -6,14 +6,14 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 
-from .._validation import _not_in_sorted_int64, coerce_float64_array, require_float, require_int
+from .._validation import coerce_float64_array, require_float, require_int
 from ..exceptions import CompatibilityError
 from ..stages import StageScope, TemplatesStage, _unique_obstable_filters, _validate_obstable_float_col
 from ..workspace import ProductSpec, PSFGridSpec, PSFModel, SceneHistory, Workspace
@@ -43,6 +43,9 @@ __all__ = [
 
 _SUM_TOL: float = 1e-9
 _COADD_CACHE_PRODUCT: str = "_coadd_template_cache"
+_EMPTY_INT64: NDArray[np.int64] = np.empty(0, dtype=np.int64)
+_EMPTY_INT64.flags.writeable = False
+_F64Pair = tuple[NDArray[np.float64], NDArray[np.float64]]
 
 
 @dataclass(frozen=True, eq=False)
@@ -86,6 +89,15 @@ class TemplatePSF:
             "pixel_scale",
             require_float(self.pixel_scale, name="pixel_scale", min_val=0.0, strict_min=True),
         )
+
+    @classmethod
+    def _from_trusted(cls, kernel: NDArray[np.float64], pixel_scale: float) -> TemplatePSF:
+        """Construct a frozen ``TemplatePSF`` from an already-validated freshly owned kernel."""
+        kernel.flags.writeable = False
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "kernel", kernel)
+        object.__setattr__(obj, "pixel_scale", pixel_scale)
+        return obj
 
     @property
     def half_width(self) -> int:
@@ -196,6 +208,31 @@ class Template:
             )
         if self.cell_size_px is not None:
             _set(self, "cell_size_px", require_int(self.cell_size_px, name="cell_size_px", min_val=1))
+
+    @classmethod
+    def _from_trusted(
+        cls,
+        image: ImagePlane,
+        psf: TemplatePSF,
+        mean_variance: float,
+        err_tmpl: tuple[float, float],
+        obs_indices: tuple[int, ...],
+        weights: tuple[float, ...],
+        astrometric_error: float | None = None,
+        cell_size_px: int | None = None,
+    ) -> Template:
+        """Construct a frozen ``Template`` from pre-validated internal coadd fields."""
+        obj = object.__new__(cls)
+        _set = object.__setattr__
+        _set(obj, "image", image)
+        _set(obj, "psf", psf)
+        _set(obj, "mean_variance", mean_variance)
+        _set(obj, "err_tmpl", err_tmpl)
+        _set(obj, "obs_indices", obs_indices)
+        _set(obj, "weights", weights)
+        _set(obj, "astrometric_error", astrometric_error)
+        _set(obj, "cell_size_px", cell_size_px)
+        return obj
 
 
 def _psf_native_half_width(psf: PSFModel, obs_idx: int) -> int:
@@ -396,10 +433,9 @@ class PerfectTemplates(TemplatesStage):
 class _BandAccumulator:
     """Mutable per-band unnormalized coadd accumulator for incremental updates."""
 
-    selected_obs_chrono: tuple[int, ...]
-    selected_set: frozenset[int]
+    selected_obs_arr: NDArray[np.int64]
     w_sum: float
-    weights_raw: tuple[float, ...]
+    weights_raw: list[float]
     sum_w_img: NDArray[np.float64]
     sum_w2_var: NDArray[np.float64]
     sum_w_psf: NDArray[np.float64]
@@ -417,12 +453,16 @@ class _SceneTemplateCache:
     layout: tuple[int, int, int, int, int, int]
     rel_i_2d: NDArray[np.int64]
     rel_j_2d: NDArray[np.int64]
-    covering_by_band: dict[str, tuple[NDArray[np.float64], NDArray[np.int64]]]
-    obs_order_by_band: dict[str, dict[int, int]]
+    covering_by_band: dict[str, tuple[NDArray[np.float64], NDArray[np.int64]]] = field(default_factory=dict)
+    obs_order_by_band: dict[str, dict[int, int]] = field(default_factory=dict)
+    _obs_to_band_pos: dict[int, tuple[str, int]] = field(default_factory=dict)
+    _excluded_by_band: dict[str, NDArray[np.bool_]] = field(default_factory=dict)
+    _first_excluded_pos: dict[str, int] = field(default_factory=dict)
     last_n_detections: int = 0
-    detected_obs_sorted: NDArray[np.int64] = field(default_factory=lambda: np.empty(0, dtype=np.int64))
     accumulators: dict[str, _BandAccumulator] = field(default_factory=dict)
     selection_cache: dict[str, Any] = field(default_factory=dict)
+    _band_var_zp: dict[str, _F64Pair] = field(default_factory=dict)
+    _band_astro: dict[tuple[str, float, int], _F64Pair] = field(default_factory=dict)
 
     @classmethod
     def from_workspace(cls, work: Workspace) -> _SceneTemplateCache:
@@ -435,98 +475,128 @@ class _SceneTemplateCache:
         )
         layout = _native_grid_layout(grid)
         ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = layout
-        rel_i = origin_i_nat + np.arange(nx_nat, dtype=np.int64)
-        rel_j = origin_j_nat + np.arange(ny_nat, dtype=np.int64)
-        rel_i_2d, rel_j_2d = np.meshgrid(rel_i, rel_j, indexing="xy")
-
+        rel_i_2d, rel_j_2d = np.meshgrid(
+            origin_i_nat + np.arange(nx_nat, dtype=np.int64),
+            origin_j_nat + np.arange(ny_nat, dtype=np.int64),
+            indexing="xy",
+        )
+        cache = cls(grid, layout, rel_i_2d, rel_j_2d)
         obstable = work.survey_info.obstable
         covering = np.asarray(obstable.range_search(grid.ra0, grid.dec0), dtype=np.int64)
-        covering_by_band: dict[str, tuple[NDArray[np.float64], NDArray[np.int64]]] = {}
-        obs_order_by_band: dict[str, dict[int, int]] = {}
         if covering.size > 0:
             times = np.asarray(obstable["time"].iloc[covering], dtype=np.float64)
             raw_filters = obstable["filter"]
             if isinstance(raw_filters, str):
-                band_groups: list[tuple[str, NDArray[np.float64], NDArray[np.int64]]] = [
-                    (raw_filters, times, covering)
-                ]
+                band_groups = [(raw_filters, times, covering)]
             else:
                 filt_vals = np.asarray(raw_filters.iloc[covering], dtype=object)
-                band_groups = []
-                for band in pd.unique(filt_vals):
-                    mask = filt_vals == band
-                    band_groups.append((str(band), times[mask], covering[mask]))
+                band_groups = [
+                    (str(b), times[m], covering[m]) for b in pd.unique(filt_vals) for m in (filt_vals == b,)
+                ]
             for band_str, b_times, b_obs in band_groups:
                 order = np.lexsort((b_obs, b_times))
                 obs_sorted = b_obs[order]
-                covering_by_band[band_str] = (b_times[order], obs_sorted)
-                obs_order_by_band[band_str] = {int(o): i for i, o in enumerate(obs_sorted.tolist())}
+                obs_sorted.flags.writeable = False
+                cache.covering_by_band[band_str] = (b_times[order], obs_sorted)
+                obs_list = obs_sorted.tolist()
+                cache.obs_order_by_band[band_str] = {o: i for i, o in enumerate(obs_list)}
+                cache._obs_to_band_pos.update((o, (band_str, i)) for i, o in enumerate(obs_list))
+                cache._excluded_by_band[band_str] = np.zeros(obs_sorted.size, dtype=np.bool_)
+                cache._first_excluded_pos[band_str] = int(obs_sorted.size)
+        return cache
 
-        return cls(
-            grid=grid,
-            layout=layout,
-            rel_i_2d=rel_i_2d,
-            rel_j_2d=rel_j_2d,
-            covering_by_band=covering_by_band,
-            obs_order_by_band=obs_order_by_band,
-        )
+    def visit_time(self, band: str, obs_idx: int, *, fallback: float) -> float:
+        """Return authoritative ``ObsTable`` epoch for ``obs_idx`` in ``band``, else ``fallback``."""
+        order_map = self.obs_order_by_band.get(band)
+        pos = None if order_map is None else order_map.get(obs_idx)
+        return fallback if pos is None else float(self.covering_by_band[band][0][pos])
+
+    def band_metadata(
+        self, work: Workspace, band: str, astrometric_error: float, cell_size_px: int
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], _F64Pair | None]:
+        """Return cached per-band ``(bg_vars, zps, (err_e, err_n) | None)`` aligned with band visits."""
+        var_zp = self._band_var_zp.get(band)
+        if var_zp is None:
+            var_zp = _visit_bg_variance_and_zp(work.survey_info.obstable, self.covering_by_band[band][1])
+            self._band_var_zp[band] = var_zp
+        if astrometric_error == 0.0:
+            return var_zp[0], var_zp[1], None
+        key = (band, astrometric_error, cell_size_px)
+        err_pair = self._band_astro.get(key)
+        if err_pair is None:
+            err_pair = cast(
+                _F64Pair,
+                draw_astrometric_error(
+                    work.sampler,
+                    self.covering_by_band[band][1],
+                    self.grid.ra0,
+                    self.grid.dec0,
+                    pixel_scale=self.grid.native_pixel_scale,
+                    astrometric_error=astrometric_error,
+                    cell_size_px=cell_size_px,
+                ),
+            )
+            self._band_astro[key] = err_pair
+        return var_zp[0], var_zp[1], err_pair
 
     def update_detected_history(self, history: SceneHistory) -> None:
-        """Incrementally merge newly archived detection ``obs_idx`` values into the sorted set."""
+        """Incrementally mark newly archived detection ``obs_idx`` entries as excluded."""
         n_det = history.n_detections
         if n_det <= self.last_n_detections:
             return
-        obs_vals, valid_mask = history.detection_column_arrays(("obs_idx",))["obs_idx"]
-        new_obs = obs_vals[self.last_n_detections :]
-        if valid_mask is not None:
-            new_obs = new_obs[valid_mask[self.last_n_detections :]]
-        if new_obs.size > 0:
-            self.detected_obs_sorted = np.union1d(
-                self.detected_obs_sorted, np.asarray(new_obs, dtype=np.int64)
-            )
+        obs_vals, _ = history.detection_column_arrays(("obs_idx",))["obs_idx"]
+        obs_to_bp = self._obs_to_band_pos
+        for obs_id in obs_vals[self.last_n_detections :].tolist():
+            hit = obs_to_bp.get(obs_id)
+            if hit is not None:
+                band, pos = hit
+                self._excluded_by_band[band][pos] = True
+                if pos < self._first_excluded_pos[band]:
+                    self._first_excluded_pos[band] = pos
         self.last_n_detections = n_det
 
     def candidate_visits(self, band: str, cutoff_mjd: float) -> NDArray[np.int64]:
         """Return undetected covering visit indices in ``band`` strictly before ``cutoff_mjd``."""
         entry = self.covering_by_band.get(band)
         if entry is None:
-            return np.empty(0, dtype=np.int64)
+            return _EMPTY_INT64
         band_times, band_obs = entry
         cut = int(np.searchsorted(band_times, cutoff_mjd, side="left"))
         if cut == 0:
-            return np.empty(0, dtype=np.int64)
-        candidates = band_obs[:cut]
-        if self.detected_obs_sorted.size == 0:
-            return candidates.copy()
-        return candidates[_not_in_sorted_int64(candidates, self.detected_obs_sorted)]
+            return _EMPTY_INT64
+        if cut <= self._first_excluded_pos[band]:
+            return band_obs[:cut]
+        out = band_obs[:cut][~self._excluded_by_band[band][:cut]]
+        out.flags.writeable = False
+        return out
 
 
 def _add_weighted_psf(
-    sum_w_psf: NDArray[np.float64] | None,
+    sum_w_psf: NDArray[np.float64],
     psf_half: int,
     canon_psf: NDArray[np.float64],
     half_v: int,
     weight: float,
 ) -> tuple[NDArray[np.float64], int]:
-    """Add ``weight * canon_psf`` into ``sum_w_psf``, center-padding whichever side is smaller."""
-    if sum_w_psf is None:
+    """Add ``weight * canon_psf`` into ``sum_w_psf``, center-padding only when widening."""
+    if psf_half < 0:
         return weight * canon_psf, half_v
     if half_v > psf_half:
         sum_w_psf = _center_pad_kernel(sum_w_psf, half_v)
         psf_half = half_v
-    elif half_v < psf_half:
-        canon_psf = _center_pad_kernel(canon_psf, psf_half)
-    sum_w_psf += weight * canon_psf
+    if half_v < psf_half:
+        pad, size = psf_half - half_v, canon_psf.shape[0]
+        sum_w_psf[pad : pad + size, pad : pad + size] += weight * canon_psf
+    else:
+        sum_w_psf += weight * canon_psf
     return sum_w_psf, psf_half
 
 
 def _finalize_band_accumulator(
-    grid: SceneGrid,
-    layout: tuple[int, int, int, int, int, int],
-    *,
-    selected_obs_chrono: tuple[int, ...],
+    cache: _SceneTemplateCache,
+    selected_arr: NDArray[np.int64],
     w_sum: float,
-    weights_raw: tuple[float, ...],
+    weights_raw: list[float],
     sum_w_img: NDArray[np.float64],
     sum_w2_var: NDArray[np.float64],
     sum_w_psf: NDArray[np.float64],
@@ -537,112 +607,85 @@ def _finalize_band_accumulator(
     cell_size_px: int,
 ) -> _BandAccumulator:
     """Normalize running coadd sums into a frozen ``Template`` and wrap in ``_BandAccumulator``."""
-    _, _, origin_i_nat, origin_j_nat, _, _ = layout
-    data = np.asarray(sum_w_img / w_sum, dtype=np.float64)
-    variance = np.asarray(sum_w2_var / (w_sum * w_sum), dtype=np.float64)
+    grid = cache.grid
+    _, _, origin_i_nat, origin_j_nat, _, _ = cache.layout
     image = ImagePlane(
-        data=data,
-        variance=variance,
-        ra0=grid.ra0,
-        dec0=grid.dec0,
-        rotation=0.0,
-        pixel_scale=grid.native_pixel_scale,
-        origin_i=origin_i_nat,
-        origin_j=origin_j_nat,
-    )
-    psf_kernel = np.asarray(sum_w_psf / float(sum_w_psf.sum()), dtype=np.float64)
-    template = Template(
-        image=image,
-        psf=TemplatePSF(kernel=psf_kernel, pixel_scale=grid.native_pixel_scale),
-        mean_variance=1.0 / w_sum,
-        err_tmpl=(sum_w_err_e / w_sum, sum_w_err_n / w_sum),
-        obs_indices=selected_obs_chrono,
-        weights=tuple(w / w_sum for w in weights_raw),
-        astrometric_error=astrometric_error,
-        cell_size_px=cell_size_px,
-    )
-    return _BandAccumulator(
-        selected_obs_chrono=selected_obs_chrono,
-        selected_set=frozenset(selected_obs_chrono),
-        w_sum=w_sum,
-        weights_raw=weights_raw,
-        sum_w_img=sum_w_img,
-        sum_w2_var=sum_w2_var,
-        sum_w_psf=sum_w_psf,
-        psf_half=psf_half,
-        sum_w_err_e=sum_w_err_e,
-        sum_w_err_n=sum_w_err_n,
-        template=template,
-    )
-
-
-def _batch_visit_coadd_metadata(
-    work: Workspace,
-    grid: SceneGrid,
-    delta: tuple[int, ...],
-    *,
-    astrometric_error: float,
-    cell_size_px: int,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    """Batch-fetch validated ``(bg_vars, zps, err_e, err_n)`` for ``delta`` visits."""
-    delta_arr = np.asarray(delta, dtype=np.int64)
-    bg_vars, zps = _visit_bg_variance_and_zp(work.survey_info.obstable, delta_arr)
-    if not (bool(np.all(np.isfinite(bg_vars))) and bool(np.all(bg_vars > 0.0))):
-        raise ValueError("CoaddTemplates requires strictly positive finite visit background variance.")
-    err_e_raw, err_n_raw = draw_astrometric_error(
-        work.sampler,
-        delta_arr,
+        np.asarray(sum_w_img / w_sum, dtype=np.float64),
+        np.asarray(sum_w2_var / (w_sum * w_sum), dtype=np.float64),
         grid.ra0,
         grid.dec0,
-        pixel_scale=grid.native_pixel_scale,
-        astrometric_error=astrometric_error,
-        cell_size_px=cell_size_px,
+        0.0,
+        grid.native_pixel_scale,
+        origin_i_nat,
+        origin_j_nat,
     )
-    return bg_vars, zps, np.atleast_1d(err_e_raw), np.atleast_1d(err_n_raw)
+    psf_kernel = np.asarray(sum_w_psf / float(sum_w_psf.sum()), dtype=np.float64)
+    err_tmpl = (0.0, 0.0) if astrometric_error == 0.0 else (sum_w_err_e / w_sum, sum_w_err_n / w_sum)
+    template = Template._from_trusted(
+        image,
+        TemplatePSF._from_trusted(psf_kernel, grid.native_pixel_scale),
+        1.0 / w_sum,
+        err_tmpl,
+        tuple(selected_arr.tolist()),
+        tuple(w / w_sum for w in weights_raw),
+        astrometric_error,
+        cell_size_px,
+    )
+    return _BandAccumulator(
+        selected_arr,
+        w_sum,
+        weights_raw,
+        sum_w_img,
+        sum_w2_var,
+        sum_w_psf,
+        psf_half,
+        sum_w_err_e,
+        sum_w_err_n,
+        template,
+    )
 
 
 def _accumulate_coadd_visits(
     work: Workspace,
     cache: _SceneTemplateCache,
     band: str,
-    psf: PSFModel,
-    static_light: Any,
-    selected_chrono: tuple[int, ...],
+    selected_arr: NDArray[np.int64],
     prev: _BandAccumulator | None,
     *,
     astrometric_error: float,
     cell_size_px: int,
 ) -> _BandAccumulator:
-    """Extend a strict-prefix ``_BandAccumulator`` or rebuild from scratch for ``selected_chrono``."""
-    grid = cache.grid
-    layout = cache.layout
-    ny_nat, nx_nat = layout[0], layout[1]
+    """Extend a strict-prefix ``_BandAccumulator`` or rebuild from scratch for ``selected_arr``."""
+    grid, layout = cache.grid, cache.layout
     native_scale = grid.native_pixel_scale
-    is_prefix = (
+    if (
         prev is not None
-        and len(selected_chrono) > len(prev.selected_obs_chrono)
-        and selected_chrono[: len(prev.selected_obs_chrono)] == prev.selected_obs_chrono
-    )
-    if is_prefix and prev is not None:
-        delta = selected_chrono[len(prev.selected_obs_chrono) :]
-        w_sum, weights_raw_list = prev.w_sum, list(prev.weights_raw)
+        and prev.template.astrometric_error == astrometric_error
+        and prev.template.cell_size_px == cell_size_px
+        and selected_arr.size > prev.selected_obs_arr.size
+        and np.array_equal(selected_arr[: prev.selected_obs_arr.size], prev.selected_obs_arr)
+    ):
+        delta = selected_arr[prev.selected_obs_arr.size :]
+        w_sum, weights_raw = prev.w_sum, prev.weights_raw
         sum_w_img, sum_w2_var = prev.sum_w_img, prev.sum_w2_var
-        sum_w_psf: NDArray[np.float64] | None = prev.sum_w_psf
-        psf_half, sum_w_err_e, sum_w_err_n = prev.psf_half, prev.sum_w_err_e, prev.sum_w_err_n
+        sum_w_psf, psf_half = prev.sum_w_psf, prev.psf_half
+        sum_w_err_e, sum_w_err_n = prev.sum_w_err_e, prev.sum_w_err_n
     else:
-        delta = selected_chrono
-        w_sum, weights_raw_list = 0.0, []
-        sum_w_img = np.zeros((ny_nat, nx_nat), dtype=np.float64)
-        sum_w2_var = np.zeros((ny_nat, nx_nat), dtype=np.float64)
-        sum_w_psf, psf_half, sum_w_err_e, sum_w_err_n = None, 0, 0.0, 0.0
+        delta, w_sum, weights_raw = selected_arr, 0.0, []
+        shape = (layout[0], layout[1])
+        sum_w_img, sum_w2_var = np.zeros(shape, dtype=np.float64), np.zeros(shape, dtype=np.float64)
+        sum_w_psf, psf_half, sum_w_err_e, sum_w_err_n = np.empty((0, 0), dtype=np.float64), -1, 0.0, 0.0
 
-    bg_vars, zps, err_e, err_n = _batch_visit_coadd_metadata(
-        work, grid, delta, astrometric_error=astrometric_error, cell_size_px=cell_size_px
-    )
+    band_bg_vars, band_zps, band_err = cache.band_metadata(work, band, astrometric_error, cell_size_px)
+    delta_list = delta.tolist()
+    delta_pos = [cache.obs_order_by_band[band][o] for o in delta_list]
+    if not all((bg := float(band_bg_vars[p])) > 0.0 and math.isfinite(bg) for p in delta_pos):
+        raise ValueError("CoaddTemplates requires strictly positive finite visit background variance.")
+
+    psf, static_light = work["psf"], work["static_light"]
     static_fft = None if static_light is None else static_light.fourier(band)
-
-    for k, obs_idx in enumerate(delta):
-        bg_v, zp_v = float(bg_vars[k]), float(zps[k])
+    for obs_idx, pos in zip(delta_list, delta_pos, strict=True):
+        bg_v, zp_v = float(band_bg_vars[pos]), float(band_zps[pos])
         w_v = 1.0 / bg_v
         img_v = _convolve_static_light_native(static_fft, psf, obs_idx, grid, layout)
         var_v = bg_v + np.maximum(img_v, 0.0) * zp_v
@@ -661,28 +704,27 @@ def _accumulate_coadd_visits(
         canon_psf_v = _render_native_psf_stamp(psf, obs_idx, native_scale, half_width=half_v)
 
         w_sum += w_v
-        weights_raw_list.append(w_v)
+        weights_raw.append(w_v)
         sum_w_img += w_v * (img_v + np.sqrt(var_v) * z_v)
         sum_w2_var += (w_v * w_v) * var_v
         sum_w_psf, psf_half = _add_weighted_psf(sum_w_psf, psf_half, canon_psf_v, half_v, w_v)
-        sum_w_err_e += w_v * float(err_e[k])
-        sum_w_err_n += w_v * float(err_n[k])
+        if band_err is not None:
+            sum_w_err_e += w_v * float(band_err[0][pos])
+            sum_w_err_n += w_v * float(band_err[1][pos])
 
-    assert sum_w_psf is not None
     return _finalize_band_accumulator(
-        grid,
-        layout,
-        selected_obs_chrono=selected_chrono,
-        w_sum=w_sum,
-        weights_raw=tuple(weights_raw_list),
-        sum_w_img=sum_w_img,
-        sum_w2_var=sum_w2_var,
-        sum_w_psf=sum_w_psf,
-        psf_half=psf_half,
-        sum_w_err_e=sum_w_err_e,
-        sum_w_err_n=sum_w_err_n,
-        astrometric_error=astrometric_error,
-        cell_size_px=cell_size_px,
+        cache,
+        selected_arr,
+        w_sum,
+        weights_raw,
+        sum_w_img,
+        sum_w2_var,
+        sum_w_psf,
+        psf_half,
+        sum_w_err_e,
+        sum_w_err_n,
+        astrometric_error,
+        cell_size_px,
     )
 
 
@@ -823,34 +865,44 @@ class CoaddTemplates(TemplatesStage):
             cache = _SceneTemplateCache.from_workspace(work)
             work[_COADD_CACHE_PRODUCT] = cache
 
+        band = visit.filter
         cache.update_detected_history(work["history"])
-        candidates = cache.candidate_visits(visit.filter, visit.mjd)
+        cutoff_mjd = cache.visit_time(band, visit.obs_idx, fallback=visit.mjd)
+        candidates = cache.candidate_visits(band, cutoff_mjd)
         selected = self._select_visits(candidates, work)
-        if len(selected) < self.min_visits:
+        if selected is candidates:
+            selected_arr = selected
+        elif len(selected) < self.min_visits:
+            selected_arr = _EMPTY_INT64
+        else:
+            order_map = cache.obs_order_by_band[band]
+            raw_obs = np.asarray(selected, dtype=np.int64).tolist()
+            selected_arr = np.array(sorted(dict.fromkeys(raw_obs), key=order_map.__getitem__), dtype=np.int64)
+            selected_arr.flags.writeable = False
+
+        if selected_arr.size < self.min_visits:
             work["template"] = None
             return
 
-        order_map = cache.obs_order_by_band[visit.filter]
-        selected_chrono = tuple(sorted({int(v) for v in selected}, key=order_map.__getitem__))
-        if len(selected_chrono) < self.min_visits:
-            work["template"] = None
-            return
-
-        prev = cache.accumulators.get(visit.filter)
-        if prev is not None and selected_chrono == prev.selected_obs_chrono:
+        prev = cache.accumulators.get(band)
+        if (
+            prev is not None
+            and prev.template.astrometric_error == self.astrometric_error
+            and prev.template.cell_size_px == self.cell_size_px
+            and selected_arr.size == prev.selected_obs_arr.size
+            and np.array_equal(selected_arr, prev.selected_obs_arr)
+        ):
             work["template"] = prev.template
             return
 
         acc = _accumulate_coadd_visits(
             work,
             cache,
-            visit.filter,
-            work["psf"],
-            work["static_light"],
-            selected_chrono,
+            band,
+            selected_arr,
             prev,
             astrometric_error=self.astrometric_error,
             cell_size_px=self.cell_size_px,
         )
-        cache.accumulators[visit.filter] = acc
+        cache.accumulators[band] = acc
         work["template"] = acc.template

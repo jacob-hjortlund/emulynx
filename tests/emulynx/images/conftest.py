@@ -11,7 +11,33 @@ import pytest
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 
+from emulynx import VisitContext
 from emulynx.images import SceneGrid
+
+
+class FakeStaticLightPlane:
+    """Minimal duck-typed StaticLightPlane returning fixed oversampled FFTs without [images] deps."""
+
+    def __init__(self, grid: SceneGrid, image_by_band: dict[str, np.ndarray]) -> None:
+        self.grid = grid
+        self._fft_by_band = {band: np.fft.rfft2(arr) for band, arr in image_by_band.items()}
+
+    def fourier(self, band: str) -> np.ndarray:
+        """Return precomputed rfft2 array for ``band``."""
+        return self._fft_by_band[band]
+
+
+def make_visit_context(obs_idx: int, mjd: float, band: str, *, pixel_scale: float = 0.2) -> VisitContext:
+    """Build a minimal north-up ``VisitContext`` for template tests."""
+    return VisitContext(
+        obs_idx=obs_idx,
+        mjd=mjd,
+        filter=band,
+        pixel_scale=pixel_scale,
+        rotation=0.0,
+        psf_sigma=None,
+        sigma_f=None,
+    )
 
 
 def pa_diff_deg(a: float, b: float) -> float:
