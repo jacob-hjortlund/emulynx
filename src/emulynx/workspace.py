@@ -1894,6 +1894,11 @@ class PSFGridSpec:
         If True, convolve the continuous PSF with a native-pixel boxcar of width ``pixel_scale``.
     center_offset : tuple of (float, float), default (0.0, 0.0)
         Subpixel PSF center shift ``(dx, dy)`` [arcsec] relative to grid center.
+    rotation : float, default 0.0
+        East-of-North rotation angle ``theta_grid`` [deg] of the target grid frame
+        relative to celestial ``(East, North)``. Coordinates satisfy
+        ``r_det = R(theta_v - theta_grid)(r_grid - delta)``, where ``theta_v`` is the
+        visit rotation angle and ``delta = center_offset``.
     """
 
     shape: tuple[int, int]
@@ -1901,6 +1906,7 @@ class PSFGridSpec:
     oversampling: int = 1
     convolve_pixel: bool = False
     center_offset: tuple[float, float] = (0.0, 0.0)
+    rotation: float = 0.0
 
     def __post_init__(self) -> None:
         if len(self.shape) != 2:
@@ -1923,6 +1929,11 @@ class PSFGridSpec:
         dx = require_float(self.center_offset[0], name="PSFGridSpec.center_offset[0]")
         dy = require_float(self.center_offset[1], name="PSFGridSpec.center_offset[1]")
         object.__setattr__(self, "center_offset", (dx, dy))
+        object.__setattr__(
+            self,
+            "rotation",
+            require_float(self.rotation, name="PSFGridSpec.rotation", allow_inf=False),
+        )
 
 
 class PSFModel(ABC):
@@ -1977,7 +1988,10 @@ class PSFModel(ABC):
 
     @abstractmethod
     def adaptive_moments(self, obs_idx: int) -> tuple[float, float, float]:
-        """Return PSF adaptive second moments ``(ixx, iyy, ixy)`` [arcsec^2].
+        """Return PSF adaptive second moments ``(ixx, iyy, ixy)`` in celestial ``(East, North)``.
+
+        Implementations must return finite, strictly positive-definite second moments
+        satisfying ``ixx > 0``, ``iyy > 0``, and ``ixx * iyy > ixy**2``.
 
         Parameters
         ----------
@@ -1987,8 +2001,62 @@ class PSFModel(ABC):
         Returns
         -------
         ixx, iyy, ixy : tuple of (float, float, float)
-            PSF adaptive second moments in arcsec^2.
+            Finite, strictly positive-definite PSF adaptive second moments
+            in the celestial ``(East, North)`` frame [arcsec^2].
         """
+
+    @property
+    def estimated(self) -> PSFModel:
+        """Return the estimated PSF model used for reconstruction and PSF matching.
+
+        Returns
+        -------
+        PSFModel
+            Estimated PSF model; defaults to ``self`` when the true and estimated
+            PSFs coincide.
+        """
+        return self
+
+    @property
+    def is_isotropic(self) -> bool:
+        """Return whether this PSF is strictly rotationally symmetric.
+
+        Returns
+        -------
+        bool
+            ``True`` if the PSF is invariant under rotation (allowing rotation
+            fast paths); defaults conservatively to ``False``.
+        """
+        return False
+
+    def native_stamp_half_width(self, obs_idx: int, *, rotation: float = 0.0) -> int | None:
+        """Return the native PSF stamp half-width [px] for ``obs_idx``, if fixed.
+
+        Parameters
+        ----------
+        obs_idx : int
+            Visit index into the survey's ``ObsTable``.
+        rotation : float, default 0.0
+            Target grid East-of-North rotation angle [deg].
+
+        Returns
+        -------
+        int or None
+            Half-width ``H`` in native pixels such that the stamp spans ``2*H + 1``
+            pixels per side, or ``None`` if the model has unbounded/analytic support.
+        """
+        return None
+
+    def max_native_support_half_width(self) -> int | None:
+        """Return an upper bound on the PSF support half-width [px] across visits.
+
+        Returns
+        -------
+        int or None
+            Maximum native-pixel half-width across visits and rotations, or ``None``
+            if the model does not declare a finite support bound.
+        """
+        return None
 
 
 class GaussianPSFModel(PSFModel):
@@ -2003,6 +2071,11 @@ class GaussianPSFModel(PSFModel):
 
     def __init__(self, obstable: ObsTable) -> None:
         self._obstable = obstable
+
+    @property
+    def is_isotropic(self) -> bool:
+        """Return ``True`` because circular Gaussian PSFs are rotationally symmetric."""
+        return True
 
     def _validate_obs_idx(self, obs_idx: int) -> NDArray[np.int64]:
         """Validate ``obs_idx`` as a non-boolean integer within ``[0, len(obstable))``."""

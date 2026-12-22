@@ -27,6 +27,7 @@ from emulynx.workspace import (
     ObjectRowRef,
     ProductSpec,
     PSFGridSpec,
+    PSFModel,
     ResolvedPayload,
     SceneContext,
     SceneHistory,
@@ -1758,3 +1759,53 @@ def test_workspace_image_cutout_size_default_and_validation(
         make_workspace(survey_info=simple_survey_info, stamp_size=51, image_cutout_size=50)
     with pytest.raises(TypeError, match="image_cutout_size"):
         make_workspace(survey_info=simple_survey_info, stamp_size=51, image_cutout_size=True)
+
+
+def test_psf_grid_spec_rotation_and_validation() -> None:
+    """PSFGridSpec defaults rotation to 0.0 and rejects boolean or non-finite rotation values."""
+    default_spec = PSFGridSpec((11, 11), 0.2)
+    assert default_spec.rotation == 0.0
+    assert isinstance(default_spec.rotation, float)
+
+    rotated_spec = PSFGridSpec((11, 11), 0.2, rotation=37.5)
+    assert rotated_spec.rotation == 37.5
+    assert isinstance(rotated_spec.rotation, float)
+
+    for bad_rot in (True, False, np.nan, np.inf, -np.inf):
+        with pytest.raises((TypeError, ValueError), match="rotation"):
+            PSFGridSpec((11, 11), 0.2, rotation=bad_rot)
+
+
+class _MinimalPSFModel(PSFModel):
+    """Minimal concrete PSFModel implementing only the four abstract methods."""
+
+    def render(self, obs_idx: int, grid_spec: PSFGridSpec) -> np.ndarray:
+        return np.ones(grid_spec.shape, dtype=np.float64) / float(math.prod(grid_spec.shape))
+
+    def effective_area(self, obs_idx: int) -> float:
+        return 1.0
+
+    def fwhm(self, obs_idx: int) -> float:
+        return 0.7
+
+    def adaptive_moments(self, obs_idx: int) -> tuple[float, float, float]:
+        return (0.1, 0.2, 0.05)
+
+
+def test_psf_model_hooks_and_gaussian_defaults(simple_obstable: ObsTable) -> None:
+    """PSFModel supplies conservative forward-compatible defaults and GaussianPSFModel is isotropic."""
+    m = _MinimalPSFModel()
+    assert m.estimated is m
+    assert m.is_isotropic is False
+    assert m.native_stamp_half_width(0) is None
+    assert m.native_stamp_half_width(0, rotation=45.0) is None
+    assert m.max_native_support_half_width() is None
+
+    g = GaussianPSFModel(simple_obstable)
+    assert g.is_isotropic is True
+    assert g.estimated is g
+    assert g.native_stamp_half_width(0) is None
+    assert g.max_native_support_half_width() is None
+    ixx, iyy, ixy = g.adaptive_moments(0)
+    assert math.isfinite(ixx) and math.isfinite(iyy) and math.isfinite(ixy)
+    assert ixx > 0.0 and iyy > 0.0 and (ixx * iyy) > (ixy * ixy)
