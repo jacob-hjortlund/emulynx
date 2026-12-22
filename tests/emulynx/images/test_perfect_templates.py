@@ -31,6 +31,8 @@ from emulynx.images import (
     TemplatePSF,
     UsePSF,
     build_scene_grid,
+    psf_native_half_width,
+    render_native_psf_stamp,
 )
 from emulynx.images import templates as templates_mod
 from emulynx.images.grid import PSF_SUPPORT_SIGMA_MULTIPLIER
@@ -38,8 +40,6 @@ from emulynx.images.templates import (
     _center_pad_kernel,
     _convolve_static_light_native,
     _native_grid_layout,
-    _psf_native_half_width,
-    _render_native_psf_stamp,
 )
 
 from .conftest import FakeStaticLightPlane, make_survey_from_obstable, make_visit_context
@@ -195,10 +195,10 @@ def test_render_native_psf_stamp_and_half_width(make_seeing_obstable) -> None:
     expected_half = max(
         1, math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * math.sqrt(psf.effective_area(0) / (4.0 * math.pi))) + 1
     )
-    half = _psf_native_half_width(psf, 0)
+    half = psf_native_half_width(psf, 0)
     assert half == expected_half
 
-    stamp = _render_native_psf_stamp(psf, 0, 0.2, center_offset=(0.06, -0.04))
+    stamp = render_native_psf_stamp(psf, 0, 0.2, center_offset=(0.06, -0.04))
     assert stamp.shape == (2 * half + 1, 2 * half + 1)
     assert float(stamp.sum()) == pytest.approx(1.0, abs=1e-14)
     coords = (np.arange(2 * half + 1, dtype=np.float64) - half) * 0.2
@@ -396,7 +396,7 @@ def test_perfect_templates_with_duck_typed_static_light(
 
     assert tmpl.psf.pixel_scale == native_scale
     assert not tmpl.psf.kernel.flags.writeable
-    expected_psf = _render_native_psf_stamp(psf, visit.obs_idx, native_scale)
+    expected_psf = render_native_psf_stamp(psf, visit.obs_idx, native_scale)
     np.testing.assert_allclose(tmpl.psf.kernel, expected_psf, rtol=1e-14, atol=1e-14)
 
     flux_meas = float(tmpl.image.data.sum())
@@ -454,7 +454,7 @@ def test_perfect_templates_static_light_none_point_source_pipeline(
     assert tmpl.weights == (1.0,)
     assert tmpl.astrometric_error is None
     assert tmpl.cell_size_px is None
-    expected_psf = _render_native_psf_stamp(psf, visit.obs_idx, expected_grid.native_pixel_scale)
+    expected_psf = render_native_psf_stamp(psf, visit.obs_idx, expected_grid.native_pixel_scale)
     np.testing.assert_allclose(tmpl.psf.kernel, expected_psf, rtol=1e-14, atol=1e-14)
 
 

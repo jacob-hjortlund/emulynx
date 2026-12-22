@@ -22,6 +22,8 @@ from emulynx.images import (
     Template,
     draw_astrometric_error,
     draw_visit_pixel_noise,
+    psf_native_half_width,
+    render_native_psf_stamp,
     visit_background_variance,
     visit_pixel_variance,
 )
@@ -30,8 +32,6 @@ from emulynx.images.templates import (
     _center_pad_kernel,
     _convolve_static_light_native,
     _native_grid_layout,
-    _psf_native_half_width,
-    _render_native_psf_stamp,
     _SceneTemplateCache,
 )
 from emulynx.sampler import sky_to_tangent, tangent_to_sky
@@ -290,7 +290,7 @@ def _expected_transient_plane(
     """Render expected native-scale transient image via independent padded-canvas embedding and crop."""
     ny_nat, nx_nat = image.shape
     native_scale = image.pixel_scale
-    half_v = _psf_native_half_width(psf, obs_idx)
+    half_v = psf_native_half_width(psf, obs_idx)
     margin = 2 * half_v
     canvas = np.zeros((ny_nat + 2 * margin, nx_nat + 2 * margin), dtype=np.float64)
     for ra, dec, flux in sources:
@@ -302,7 +302,7 @@ def _expected_transient_plane(
         i0, j0 = int(np.floor(ic + 0.5)), int(np.floor(jc + 0.5))
         if j0 + half_v < 0 or j0 - half_v >= ny_nat or i0 + half_v < 0 or i0 - half_v >= nx_nat:
             continue
-        stamp = _render_native_psf_stamp(
+        stamp = render_native_psf_stamp(
             psf,
             obs_idx,
             native_scale,
@@ -346,7 +346,7 @@ def test_coadd_templates_weighted_image_variance_psf_and_astrometry(coadd_harnes
     assert tmpl.mean_variance == pytest.approx(1.0 / w_sum, rel=1e-14)
 
     layout, static_fft = _native_grid_layout(grid), fake_static.fourier("r")
-    halves = [_psf_native_half_width(psf, v) for v in contributing]
+    halves = [psf_native_half_width(psf, v) for v in contributing]
     max_half = max(halves)
     exp_img, exp_var = np.zeros(tmpl.image.shape), np.zeros(tmpl.image.shape)
     exp_psf, exp_err_e, exp_err_n = np.zeros((2 * max_half + 1, 2 * max_half + 1)), 0.0, 0.0
@@ -360,7 +360,7 @@ def test_coadd_templates_weighted_image_variance_psf_and_astrometry(coadd_harnes
         exp_img += w_tilde[k] * (img_v + np.sqrt(var_v) * z_v)
         exp_var += (w_tilde[k] ** 2) * var_v
         exp_psf += w_tilde[k] * _center_pad_kernel(
-            _render_native_psf_stamp(psf, v, grid.native_pixel_scale, half_width=halves[k]), max_half
+            render_native_psf_stamp(psf, v, grid.native_pixel_scale, half_width=halves[k]), max_half
         )
         exp_err_e += w_tilde[k] * float(err_e_v)
         exp_err_n += w_tilde[k] * float(err_n_v)

@@ -31,7 +31,9 @@ __all__ = [
     "RadialPSF",
     "RadialPSFModel",
     "UsePSF",
+    "psf_native_half_width",
     "psf_to_fourier",
+    "render_native_psf_stamp",
 ]
 
 _ADAPTIVE_MOMENT_RTOL: float = 1e-11
@@ -275,6 +277,11 @@ class RadialPSFModel(PSFModel):
     def _scale(self, obs_idx: int) -> float:
         """Return radial profile scale radius ``s`` [arcsec] for ``obs_idx``."""
         return self._gaussian._sigma(obs_idx) * self._scale_factor
+
+    @property
+    def is_isotropic(self) -> bool:
+        """Return ``True`` because circular radial PSFs are rotationally symmetric."""
+        return True
 
     def effective_area(self, obs_idx: int) -> float:
         """Return PSF effective area ``A_PSF`` [native pixel^2] for visit ``obs_idx``.
@@ -695,6 +702,114 @@ class UsePSF(PSFStage):
         work["psf"] = self._profile.bind(work.survey_info.obstable)
 
 
+def psf_native_half_width(psf: PSFModel, obs_idx: int, *, rotation: float = 0.0) -> int:
+    """Return the canonical native-pixel odd-stamp PSF half-width [px] for ``obs_idx``.
+
+    Uses ``psf.native_stamp_half_width(obs_idx, rotation=rotation)`` when the model
+    declares a finite support bound; otherwise computes
+    ``max(1, ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * sigma_px) + 1)`` from the
+    equal-effective-area Gaussian width ``sigma_px = sqrt(effective_area / (4 * pi))``.
+
+    Parameters
+    ----------
+    psf : PSFModel
+        Bound PSF model providing ``native_stamp_half_width`` and ``effective_area``.
+    obs_idx : int
+        Visit index into the survey's ``ObsTable``.
+    rotation : float, default 0.0
+        Target grid East-of-North rotation angle [deg].
+
+    Returns
+    -------
+    int
+        Strictly positive stamp half-width ``H`` [native pixels] defining a
+        ``(2 * H + 1, 2 * H + 1)`` odd stamp.
+
+    Raises
+    ------
+    TypeError
+        If ``psf.native_stamp_half_width`` returns a non-integer or boolean value.
+    ValueError
+        If ``psf.native_stamp_half_width`` returns a value less than 1.
+    """
+    native_half = psf.native_stamp_half_width(obs_idx, rotation=rotation)
+    if native_half is not None:
+        return require_int(native_half, name="native_stamp_half_width", min_val=1)
+    sigma_px = math.sqrt(psf.effective_area(obs_idx) / (4.0 * math.pi))
+    return max(1, math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * sigma_px) + 1)
+
+
+def render_native_psf_stamp(
+    psf: PSFModel,
+    obs_idx: int,
+    native_pixel_scale: float,
+    *,
+    half_width: int | None = None,
+    rotation: float = 0.0,
+    center_offset: tuple[float, float] = (0.0, 0.0),
+) -> NDArray[np.float64]:
+    """Render a unit-sum read-only odd native-scale pixel-convolved PSF stamp.
+
+    Preserves signed negative wing pixels without clipping.
+
+    Parameters
+    ----------
+    psf : PSFModel
+        Bound PSF model providing ``render``, ``native_stamp_half_width``, and
+        ``effective_area``.
+    obs_idx : int
+        Visit index into the survey's ``ObsTable``.
+    native_pixel_scale : float
+        Native detector pixel scale [arcsec / px] (> 0, finite).
+    half_width : int or None, optional
+        Explicit stamp half-width [native pixels] (>= 1). When ``None``, determined
+        via :func:`psf_native_half_width`.
+    rotation : float, default 0.0
+        Target grid East-of-North rotation angle [deg].
+    center_offset : tuple of (float, float), default (0.0, 0.0)
+        Subpixel PSF center shift ``(dx, dy)`` [arcsec] relative to stamp center.
+
+    Returns
+    -------
+    numpy.ndarray of float64
+        Read-only 2D array of shape ``(2 * H + 1, 2 * H + 1)`` normalized to unit sum.
+
+    Raises
+    ------
+    TypeError
+        If ``half_width`` (or ``psf.native_stamp_half_width``) is non-integer or boolean.
+    ValueError
+        If ``half_width < 1``, ``PSFGridSpec`` validation fails, or the rendered stamp
+        has non-finite or non-positive total weight.
+    """
+    h = (
+        psf_native_half_width(psf, obs_idx, rotation=rotation)
+        if half_width is None
+        else require_int(half_width, name="half_width", min_val=1)
+    )
+    size = 2 * h + 1
+    stamp = np.asarray(
+        psf.render(
+            obs_idx,
+            PSFGridSpec(
+                shape=(size, size),
+                pixel_scale=native_pixel_scale,
+                oversampling=1,
+                convolve_pixel=True,
+                center_offset=center_offset,
+                rotation=rotation,
+            ),
+        ),
+        dtype=np.float64,
+    )
+    total = float(stamp.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError(f"Rendered native PSF stamp must have finite positive total weight, got {total}.")
+    out = np.asarray(stamp / total, dtype=np.float64)
+    out.flags.writeable = False
+    return out
+
+
 def psf_to_fourier(
     psf: PSFModel,
     obs_idx: int,
@@ -715,7 +830,8 @@ def psf_to_fourier(
     Parameters
     ----------
     psf : PSFModel
-        Bound PSF model providing ``effective_area(obs_idx)`` and ``render(obs_idx, spec)``.
+        Bound PSF model providing ``native_stamp_half_width``, ``effective_area``, and
+        ``render``.
     obs_idx : int
         Visit index into the survey's ``ObsTable``.
     grid : SceneGrid
@@ -724,8 +840,10 @@ def psf_to_fourier(
         Whether to convolve the PSF with the native detector pixel response once.
     stamp_half_px : int or None, optional
         Explicit PSF stamp half-width [oversampled pixels], clamped to
-        ``(min(grid.ny, grid.nx) - 1) // 2``. When ``None``, sized automatically from
-        ``PSF_SUPPORT_SIGMA_MULTIPLIER`` times the equal-effective-area Gaussian ``sigma``.
+        ``(min(grid.ny, grid.nx) - 1) // 2``. When ``None``, honors
+        ``psf.native_stamp_half_width(obs_idx, rotation=0.0) * grid.oversampling`` if
+        provided; otherwise sizes automatically from ``PSF_SUPPORT_SIGMA_MULTIPLIER``
+        times the equal-effective-area Gaussian ``sigma``.
 
     Returns
     -------
@@ -736,16 +854,25 @@ def psf_to_fourier(
     Raises
     ------
     TypeError
-        If ``stamp_half_px`` is provided and is not a non-boolean integer.
+        If ``stamp_half_px`` (or ``psf.native_stamp_half_width``) is not a non-boolean
+        integer.
     ValueError
-        If ``stamp_half_px`` is provided and is less than 1, or if ``psf.render`` fails.
+        If ``stamp_half_px`` (or ``psf.native_stamp_half_width``) is less than 1, or if
+        ``psf.render`` fails.
     """
     max_half = (min(grid.ny, grid.nx) - 1) // 2
     if stamp_half_px is None:
-        sigma_eq = math.sqrt(psf.effective_area(obs_idx) / (4.0 * math.pi)) * grid.native_pixel_scale
-        margin = grid.oversampling if convolve_pixel else 0
-        raw_half = math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * sigma_eq / grid.pixel_scale) + margin
-        half = min(max_half, raw_half)
+        native_half = psf.native_stamp_half_width(obs_idx, rotation=0.0)
+        if native_half is not None:
+            half = min(
+                max_half,
+                require_int(native_half, name="native_stamp_half_width", min_val=1) * grid.oversampling,
+            )
+        else:
+            sigma_eq = math.sqrt(psf.effective_area(obs_idx) / (4.0 * math.pi)) * grid.native_pixel_scale
+            margin = grid.oversampling if convolve_pixel else 0
+            raw_half = math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * sigma_eq / grid.pixel_scale) + margin
+            half = min(max_half, raw_half)
     else:
         half = min(require_int(stamp_half_px, name="stamp_half_px", min_val=1), max_half)
 

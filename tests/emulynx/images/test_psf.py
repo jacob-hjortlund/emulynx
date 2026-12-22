@@ -22,12 +22,14 @@ from emulynx.images import (
     RadialPSF,
     RadialPSFModel,
     UsePSF,
+    psf_native_half_width,
     psf_to_fourier,
+    render_native_psf_stamp,
 )
 from emulynx.sampler import compute_psf_sigma
 from emulynx.workspace import GaussianPSFModel, PSFGridSpec
 
-from .conftest import eval_gaussian, make_survey_from_obstable
+from .conftest import DipolePSFModel, EllipticalPSFModel, eval_gaussian, make_survey_from_obstable
 
 
 def _full_grid_gl_reference(
@@ -353,3 +355,181 @@ def test_psf_to_fourier_rejects_invalid_stamp_half_px(
     grid = make_scene_grid(32, 32)
     with pytest.raises(exc_type):
         psf_to_fourier(psf, 0, grid, stamp_half_px=bad_half)
+
+
+def _make_rotated_obstable(rotation_deg: float, *, pixel_scale: float = 0.2) -> ObsTable:
+    """Build a single-visit ObsTable with explicit East-of-North rotation."""
+    table = pd.DataFrame(
+        {
+            "ra": [180.0],
+            "dec": [0.0],
+            "time": [60000.0],
+            "filter": ["r"],
+            "seeing": [0.8],
+            "rotation": [rotation_deg],
+        }
+    )
+    return ObsTable(table, pixel_scale=pixel_scale, survey_name="psf_test_survey")
+
+
+@pytest.mark.parametrize(
+    "profile_factory",
+    [
+        pytest.param(lambda: Moffat(beta=2.5), id="moffat"),
+        pytest.param(Kolmogorov, id="kolmogorov"),
+    ],
+)
+def test_radial_psf_model_is_isotropic_and_default_hooks(
+    make_seeing_obstable: Callable[..., ObsTable],
+    profile_factory: Callable[[], PSFProfile],
+) -> None:
+    """RadialPSFModel reports is_isotropic=True, estimated=self, and unbounded support."""
+    model = profile_factory().bind(make_seeing_obstable(0.8))
+    assert model.is_isotropic is True
+    assert model.estimated is model
+    assert model.native_stamp_half_width(0) is None
+    assert model.max_native_support_half_width() is None
+
+
+def test_synthetic_anisotropic_psf_fixtures_rotation_convention() -> None:
+    """EllipticalPSFModel and DipolePSFModel obey r_det = R(theta_v - theta_grid)(r_grid - delta)."""
+    obs_30 = _make_rotated_obstable(30.0)
+    ell = EllipticalPSFModel(obs_30, fixed_half_width=12)
+    assert ell.is_isotropic is False
+    assert ell.native_stamp_half_width(0) == 12
+    assert ell.max_native_support_half_width() == 12
+
+    spec_sky = PSFGridSpec(
+        shape=(41, 41), pixel_scale=0.2, oversampling=1, convolve_pixel=False, rotation=0.0
+    )
+    img_sky = ell.render(0, spec_sky)
+    coords = (np.arange(41, dtype=np.float64) - 20.0) * 0.2
+    ixx_m = float(np.sum(img_sky * (coords[None, :] ** 2)))
+    iyy_m = float(np.sum(img_sky * (coords[:, None] ** 2)))
+    ixy_m = float(np.sum(img_sky * coords[:, None] * coords[None, :]))
+    ixx_e, iyy_e, ixy_e = ell.adaptive_moments(0)
+    assert ixy_e > 0.0
+    np.testing.assert_allclose((ixx_m, iyy_m, ixy_m), (ixx_e, iyy_e, ixy_e), rtol=1e-4, atol=1e-5)
+
+    spec_det = PSFGridSpec(
+        shape=(41, 41), pixel_scale=0.2, oversampling=1, convolve_pixel=False, rotation=30.0
+    )
+    img_det = ell.render(0, spec_det)
+    ixx_d = float(np.sum(img_det * (coords[None, :] ** 2)))
+    iyy_d = float(np.sum(img_det * (coords[:, None] ** 2)))
+    ixy_d = float(np.sum(img_det * coords[:, None] * coords[None, :]))
+    np.testing.assert_allclose((ixx_d, iyy_d, ixy_d), (0.25**2, 0.50**2, 0.0), rtol=1e-4, atol=1e-5)
+
+    obs_90 = _make_rotated_obstable(90.0)
+    dip = DipolePSFModel(obs_90)
+    assert dip.is_isotropic is False
+    c25 = (np.arange(25, dtype=np.float64) - 12.0) * 0.2
+    stamp_sky = dip.render(0, PSFGridSpec(shape=(25, 25), pixel_scale=0.2, convolve_pixel=True, rotation=0.0))
+    stamp_det = dip.render(
+        0, PSFGridSpec(shape=(25, 25), pixel_scale=0.2, convolve_pixel=True, rotation=90.0)
+    )
+    assert float(stamp_sky.min()) < 0.0
+    assert float(stamp_sky.sum()) == pytest.approx(1.0, abs=1e-14)
+    assert float(np.sum(stamp_sky * c25[None, :])) > 0.05
+    assert abs(float(np.sum(stamp_sky * c25[:, None]))) < 1e-12
+    assert abs(float(np.sum(stamp_det * c25[None, :]))) < 1e-12
+    assert float(np.sum(stamp_det * c25[:, None])) > 0.05
+
+
+def test_psf_to_fourier_honors_native_stamp_half_width(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_scene_grid: Callable[..., Any],
+) -> None:
+    """psf_to_fourier sizes auto stamps from native_stamp_half_width(obs_idx, rotation=0.0) and clamps."""
+    obstable = make_seeing_obstable(0.8, pixel_scale=0.2)
+    recorded_specs: list[PSFGridSpec] = []
+    recorded_queries: list[tuple[int, float]] = []
+
+    class RecordingEllipticalPSF(EllipticalPSFModel):
+        def native_stamp_half_width(self, obs_idx: int, *, rotation: float = 0.0) -> int | None:
+            recorded_queries.append((obs_idx, rotation))
+            return super().native_stamp_half_width(obs_idx, rotation=rotation)
+
+        def render(self, obs_idx: int, grid_spec: PSFGridSpec) -> np.ndarray:
+            recorded_specs.append(grid_spec)
+            return super().render(obs_idx, grid_spec)
+
+    psf = RecordingEllipticalPSF(obstable, fixed_half_width=10)
+    grid = make_scene_grid(64, 64, oversampling=2)
+    psf_fft = psf_to_fourier(psf, 0, grid, convolve_pixel=True)
+    assert recorded_queries == [(0, 0.0)]
+    assert recorded_specs[-1].shape == (2 * 10 * 2 + 1, 2 * 10 * 2 + 1)
+    assert not psf_fft.flags.writeable
+    assert psf_fft[0, 0] == pytest.approx(1.0 + 0j, abs=1e-12)
+
+    grid_small = make_scene_grid(32, 32, oversampling=2)
+    psf_to_fourier(psf, 0, grid_small, convolve_pixel=True)
+    assert recorded_specs[-1].shape == (31, 31)
+
+    recorded_queries.clear()
+    psf_to_fourier(psf, 0, grid, convolve_pixel=True, stamp_half_px=5)
+    assert recorded_queries == []
+    assert recorded_specs[-1].shape == (11, 11)
+
+
+@pytest.mark.parametrize(
+    "profile_factory",
+    [
+        pytest.param(Gaussian, id="gaussian"),
+        pytest.param(lambda: Moffat(beta=2.5), id="moffat"),
+        pytest.param(Kolmogorov, id="kolmogorov"),
+    ],
+)
+def test_psf_native_half_width_analytic_and_fixed(
+    make_seeing_obstable: Callable[..., ObsTable],
+    profile_factory: Callable[[], PSFProfile],
+) -> None:
+    """psf_native_half_width honors fixed support or falls back to ceil(6 * sigma_px) + 1."""
+    obstable = make_seeing_obstable(0.8, pixel_scale=0.2)
+    psf = profile_factory().bind(obstable)
+    expected = max(1, math.ceil(6.0 * math.sqrt(psf.effective_area(0) / (4.0 * math.pi))) + 1)
+    assert psf_native_half_width(psf, 0) == expected
+
+    ell = EllipticalPSFModel(obstable, fixed_half_width=10)
+    assert psf_native_half_width(ell, 0, rotation=37.0) == 10
+
+
+def test_render_native_psf_stamp_forwards_rotation_offset_and_preserves_negative_wings(
+    make_seeing_obstable: Callable[..., ObsTable],
+) -> None:
+    """render_native_psf_stamp forwards rotation/center_offset, freezes output, and keeps negative wings."""
+    obstable = make_seeing_obstable(0.8, pixel_scale=0.2)
+    recorded_specs: list[PSFGridSpec] = []
+
+    class RecordingDipolePSF(DipolePSFModel):
+        def render(self, obs_idx: int, grid_spec: PSFGridSpec) -> np.ndarray:
+            recorded_specs.append(grid_spec)
+            return super().render(obs_idx, grid_spec)
+
+    psf = RecordingDipolePSF(obstable, fixed_half_width=12)
+    stamp = render_native_psf_stamp(psf, 0, 0.2, rotation=30.0, center_offset=(0.05, -0.03))
+    assert recorded_specs[-1] == PSFGridSpec(
+        shape=(25, 25),
+        pixel_scale=0.2,
+        oversampling=1,
+        convolve_pixel=True,
+        center_offset=(0.05, -0.03),
+        rotation=30.0,
+    )
+    assert stamp.shape == (25, 25)
+    assert stamp.dtype == np.float64
+    assert not stamp.flags.writeable
+    assert float(stamp.min()) < 0.0
+    assert float(stamp.sum()) == pytest.approx(1.0, abs=1e-14)
+
+    smaller = render_native_psf_stamp(psf, 0, 0.2, half_width=8, rotation=15.0)
+    assert smaller.shape == (17, 17)
+    assert recorded_specs[-1].rotation == 15.0
+
+    class ZeroDipolePSF(DipolePSFModel):
+        def render(self, obs_idx: int, grid_spec: PSFGridSpec) -> np.ndarray:
+            _ = obs_idx
+            return np.zeros(grid_spec.shape, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="total weight"):
+        render_native_psf_stamp(ZeroDipolePSF(obstable), 0, 0.2)

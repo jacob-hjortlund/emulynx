@@ -23,11 +23,10 @@ from .._validation import (
 from ..exceptions import CompatibilityError
 from ..sampler import sky_to_tangent
 from ..stages import StageScope, TemplatesStage, _unique_obstable_filters, _validate_obstable_float_col
-from ..workspace import ProductSpec, PSFGridSpec, PSFModel, SceneHistory, VisitContext, Workspace
+from ..workspace import ProductSpec, PSFModel, SceneHistory, VisitContext, Workspace
 from .astrometry import DEFAULT_DETECTOR_CELL_PX, draw_astrometric_error
 from .grid import (
     _UNIFORM_SCALE_RTOL,
-    PSF_SUPPORT_SIGMA_MULTIPLIER,
     ImagePlane,
     SceneGrid,
     _survey_grid_summary,
@@ -39,7 +38,7 @@ from .noise import (
     _visit_bg_variance_and_zp,
     check_pixel_variance_compatibility,
 )
-from .psf import psf_to_fourier
+from .psf import psf_native_half_width, psf_to_fourier, render_native_psf_stamp
 
 __all__ = [
     "CoaddTemplates",
@@ -243,40 +242,6 @@ class Template:
         return obj
 
 
-def _psf_native_half_width(psf: PSFModel, obs_idx: int) -> int:
-    """Return canonical odd-stamp native half-width [px] for visit ``obs_idx``."""
-    sigma_px = math.sqrt(psf.effective_area(obs_idx) / (4.0 * math.pi))
-    return max(1, math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * sigma_px) + 1)
-
-
-def _render_native_psf_stamp(
-    psf: PSFModel,
-    obs_idx: int,
-    native_pixel_scale: float,
-    *,
-    half_width: int | None = None,
-    center_offset: tuple[float, float] = (0.0, 0.0),
-) -> NDArray[np.float64]:
-    """Render a unit-sum odd native-scale pixel-convolved PSF stamp for ``obs_idx``."""
-    h = _psf_native_half_width(psf, obs_idx) if half_width is None else half_width
-    size = 2 * h + 1
-    stamp = np.asarray(
-        psf.render(
-            obs_idx,
-            PSFGridSpec(
-                shape=(size, size),
-                pixel_scale=native_pixel_scale,
-                oversampling=1,
-                convolve_pixel=True,
-                center_offset=center_offset,
-            ),
-        ),
-        dtype=np.float64,
-    )
-    total = float(stamp.sum())
-    return np.asarray(stamp / total, dtype=np.float64)
-
-
 def _center_pad_kernel(kernel: NDArray[np.float64], target_half: int) -> NDArray[np.float64]:
     """Center-pad an odd square kernel into shape ``(2*target_half + 1, 2*target_half + 1)``."""
     cur_size = kernel.shape[0]
@@ -423,7 +388,7 @@ class PerfectTemplates(TemplatesStage):
             origin_i=origin_i_nat,
             origin_j=origin_j_nat,
         )
-        psf_stamp = _render_native_psf_stamp(psf, visit.obs_idx, grid.native_pixel_scale)
+        psf_stamp = render_native_psf_stamp(psf, visit.obs_idx, grid.native_pixel_scale)
         template_psf = TemplatePSF(kernel=psf_stamp, pixel_scale=grid.native_pixel_scale)
         work["template"] = Template(
             image=image,
@@ -645,7 +610,7 @@ def _add_visit_transients(
         stamp = (
             canon_psf
             if dx == 0.0 and dy == 0.0
-            else _render_native_psf_stamp(
+            else render_native_psf_stamp(
                 psf, obs_idx, native_scale, half_width=half_width, center_offset=(dx, dy)
             )
         )
@@ -772,8 +737,8 @@ def _accumulate_coadd_visits(
     for obs_idx, pos in zip(delta_list, delta_pos, strict=True):
         bg_v, zp_v = float(band_bg_vars[pos]), float(band_zps[pos])
         w_v = 1.0 / bg_v
-        half_v = _psf_native_half_width(psf, obs_idx)
-        canon_psf_v = _render_native_psf_stamp(psf, obs_idx, native_scale, half_width=half_v)
+        half_v = psf_native_half_width(psf, obs_idx)
+        canon_psf_v = render_native_psf_stamp(psf, obs_idx, native_scale, half_width=half_v)
         img_v = _convolve_static_light_native(static_fft, psf, obs_idx, grid, layout)
         transients_v = cache.transients_by_obs.get(obs_idx)
         if transients_v is not None:
