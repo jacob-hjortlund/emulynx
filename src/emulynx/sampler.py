@@ -41,6 +41,7 @@ __all__ = [
     "assign_draw_slots",
     "check_psf_sigma_compatibility",
     "compute_psf_sigma",
+    "rotate_tangent_to_frame",
     "seed_from_rng",
     "sky_to_tangent",
     "tangent_to_sky",
@@ -543,6 +544,56 @@ def tangent_to_sky(
         coerce_float64_array(dec0_deg, name="dec0_deg"),
     )
     return _tangent_to_sky_validated(x, y, ra0, dec0)
+
+
+def rotate_tangent_to_frame(
+    x_east: ArrayLike,
+    y_north: ArrayLike,
+    rotation_deg: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Rotate tangent-plane offsets ``(x_east, y_north)`` into a frame rotated East of North.
+
+    Matches ``lightcurvelynx``'s ``DetectorFootprint.rotate_to_center`` sign convention:
+
+    .. math::
+        x_{\\mathrm{frame}} = x_{\\mathrm{east}} \\cos\\theta - y_{\\mathrm{north}} \\sin\\theta, \\quad
+        y_{\\mathrm{frame}} = x_{\\mathrm{east}} \\sin\\theta + y_{\\mathrm{north}} \\cos\\theta.
+
+    A positive ``rotation_deg`` rotates the frame's ``+y_frame`` axis East of North.
+    Pass ``-rotation_deg`` to apply the exact inverse transformation back to the
+    tangent plane.
+
+    Parameters
+    ----------
+    x_east, y_north : array-like of float
+        Tangent-plane offsets (``+x`` East, ``+y`` North), broadcast with ``rotation_deg``.
+    rotation_deg : array-like of float
+        East-of-North frame rotation angle in degrees [deg].
+
+    Returns
+    -------
+    x_frame, y_frame : tuple of numpy.ndarray of float64
+        Rotated frame coordinates with the NumPy broadcast shape of all inputs.
+    """
+    rot = np.asarray(rotation_deg, dtype=np.float64)
+    if rot.ndim == 0 and float(rot) == 0.0:
+        x_b, y_b = np.broadcast_arrays(
+            np.asarray(x_east, dtype=np.float64),
+            np.asarray(y_north, dtype=np.float64),
+        )
+        return x_b.copy(), y_b.copy()
+    x_e, y_n, rot_b = np.broadcast_arrays(
+        np.asarray(x_east, dtype=np.float64),
+        np.asarray(y_north, dtype=np.float64),
+        rot,
+    )
+    theta = np.deg2rad(rot_b)
+    cos_t = np.cos(theta)
+    sin_t = np.sin(theta)
+    return (
+        np.asarray(x_e * cos_t - y_n * sin_t, dtype=np.float64),
+        np.asarray(x_e * sin_t + y_n * cos_t, dtype=np.float64),
+    )
 
 
 def assign_draw_slots(

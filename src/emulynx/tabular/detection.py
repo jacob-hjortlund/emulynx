@@ -28,6 +28,7 @@ from ..sampler import (
     _resolve_tabular_draw_keys,
     _resolve_tabular_draw_keys_batch,
     compute_psf_sigma,
+    rotate_tangent_to_frame,
 )
 from ..stages import DetectionStage
 from ..workspace import VisitContext, Workspace
@@ -87,8 +88,7 @@ class _FootprintGridCtx:
     pixel_scale: float
     threshold: float
     r_grow_px: float
-    cos_t: float
-    sin_t: float
+    rot_val: float
     sigma_f: Callable[[ArrayLike], NDArray[np.float64]]
     sigma_0: float
     noise_field_fn: Callable[[NDArray[np.float64], NDArray[np.float64]], NDArray[np.float64]] | None
@@ -684,8 +684,7 @@ def _eval_above_grid(
     u_vec = np.arange(i_lo, i_hi + 1, dtype=np.float64) * ctx.pixel_scale
     v_vec = np.arange(j_lo, j_hi + 1, dtype=np.float64) * ctx.pixel_scale
     u_grid, v_grid = np.meshgrid(u_vec, v_vec, indexing="ij")
-    x_grid = u_grid * ctx.cos_t - v_grid * ctx.sin_t
-    y_grid = u_grid * ctx.sin_t + v_grid * ctx.cos_t
+    x_grid, y_grid = rotate_tangent_to_frame(u_grid, v_grid, -ctx.rot_val)
 
     f0_grid = _eval_flux_map(x_grid, y_grid, ux, uy, uf, ctx.sigma)
     ferr_grid = _sigma_f_array(ctx.sigma_f, f0_grid)
@@ -987,13 +986,8 @@ def _merge_gaussian_footprints_canonical(
     if n_peaks == 1:
         return np.array([0], dtype=np.int64)
 
-    theta = math.radians(rot_val)
-    cos_t = math.cos(theta)
-    sin_t = math.sin(theta)
-    peak_u = px_arr * cos_t + py_arr * sin_t
-    peak_v = -px_arr * sin_t + py_arr * cos_t
-    comp_u = ux * cos_t + uy * sin_t
-    comp_v = -ux * sin_t + uy * cos_t
+    peak_u, peak_v = rotate_tangent_to_frame(px_arr, py_arr, rot_val)
+    comp_u, comp_v = rotate_tangent_to_frame(ux, uy, rot_val)
 
     r_grow = grow_val * sigma_val
     ctx = _FootprintGridCtx(
@@ -1006,8 +1000,7 @@ def _merge_gaussian_footprints_canonical(
         pixel_scale=ps_val,
         threshold=thresh_val,
         r_grow_px=r_grow / ps_val,
-        cos_t=cos_t,
-        sin_t=sin_t,
+        rot_val=rot_val,
         sigma_f=sigma_f,
         sigma_0=_sigma_f_scalar(sigma_f, 0.0),
         noise_field_fn=noise_field_fn,
@@ -1084,7 +1077,7 @@ def merge_gaussian_footprints(
         noise field on 2D tangent-plane arrays [arcsec]. Defaults to zero noise when
         ``None``.
     rotation_deg : float, default 0.0
-        Visit sky rotation angle in degrees [deg] defining the pixel frame ``(u, v)``.
+        Visit sky rotation angle in degrees [deg] (East of North) defining the pixel frame ``(u, v)``.
 
     Returns
     -------

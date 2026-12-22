@@ -170,14 +170,38 @@ def test_in_rotated_stamp_geometry_wraparound_and_pointing_tan() -> None:
         np.array([True, False]),
     )
 
-    # High-declination visit-pointing TAN frame
+    # Asymmetric 30 deg / 60 deg / -30 deg East-of-North containment oracle:
+    # (x_f = x_E cos(theta) - y_N sin(theta), y_f = x_E sin(theta) + y_N cos(theta))
+    asym_ra, asym_dec = tangent_to_sky(
+        np.array([5.2, 5.2, 2.0, 2.0]), np.array([2.0, -2.0, 5.2, -5.2]), 180.0, 0.0
+    )
+    for rot_asym, expected_mask in (
+        (0.0, [False, False, False, False]),
+        (30.0, [True, False, False, True]),
+        (60.0, [False, True, True, False]),
+        (-30.0, [False, True, True, False]),
+    ):
+        np.testing.assert_array_equal(
+            in_rotated_stamp(
+                asym_ra,
+                asym_dec,
+                180.0,
+                0.0,
+                rotation_deg=rot_asym,
+                stamp_size=stamp_size,
+                pixel_scale=pixel_scale,
+            ),
+            np.array(expected_mask),
+        )
+
+    # High-declination visit-pointing TAN frame (+u axis points along (cos(theta), -sin(theta)))
     pointing_ra, pointing_dec, rot_deg = 120.0, -85.0, 30.0
     center_ra, center_dec = tangent_to_sky(3600.0, 1800.0, pointing_ra, pointing_dec)
     cx, cy = sky_to_tangent(float(center_ra), float(center_dec), pointing_ra, pointing_dec)
     theta = math.radians(rot_deg)
     p_ra, p_dec = tangent_to_sky(
         np.array([float(cx) + 4.8 * math.cos(theta), float(cx) + 5.2 * math.cos(theta)]),
-        np.array([float(cy) + 4.8 * math.sin(theta), float(cy) + 5.2 * math.sin(theta)]),
+        np.array([float(cy) - 4.8 * math.sin(theta), float(cy) - 5.2 * math.sin(theta)]),
         pointing_ra,
         pointing_dec,
     )

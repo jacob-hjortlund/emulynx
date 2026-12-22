@@ -34,6 +34,7 @@ from emulynx.sampler import (
     assign_draw_slots,
     check_psf_sigma_compatibility,
     compute_psf_sigma,
+    rotate_tangent_to_frame,
     seed_from_rng,
     sky_to_tangent,
     tangent_to_sky,
@@ -217,6 +218,55 @@ def test_tan_projection_roundtrip_and_boundaries() -> None:
     ):
         with pytest.raises(ValueError, match=pat):
             sky_to_tangent(*bad_args)
+
+
+def test_rotate_tangent_to_frame_east_of_north_and_broadcast() -> None:
+    """rotate_tangent_to_frame applies East-of-North PA rotation, broadcasts, and inverts."""
+    # +90 deg: +y_frame points East (+1, 0), so (1, 0) -> (0, 1) and (1, 1) -> (-1, 1)
+    xf, yf = rotate_tangent_to_frame(np.array([1.0, 1.0]), np.array([0.0, 1.0]), 90.0)
+    np.testing.assert_allclose(xf, [0.0, -1.0], atol=1e-12)
+    np.testing.assert_allclose(yf, [1.0, 1.0], atol=1e-12)
+    # Scalar 0 deg fast path returns broadcasted float64 arrays (not views of inputs)
+    x_in = np.array([1.5, -2.5], dtype=np.float32)
+    y_in = np.array([3.0], dtype=np.float32)
+    xf0, yf0 = rotate_tangent_to_frame(x_in, y_in, 0.0)
+    assert xf0.dtype == np.float64 and yf0.dtype == np.float64
+    assert xf0.shape == (2,) and yf0.shape == (2,)
+    np.testing.assert_array_equal(xf0, [1.5, -2.5])
+    np.testing.assert_array_equal(yf0, [3.0, 3.0])
+    # Asymmetric 30 deg & 60 deg vectorized rotation_deg array (never scalar truth-value ambiguity)
+    ang = np.array([0.0, 30.0, 60.0])
+    x_e = np.array([1.0, 2.0, -0.5])
+    y_n = np.array([0.0, -1.5, 3.0])
+    xf2, yf2 = rotate_tangent_to_frame(x_e, y_n, ang)
+    rad = np.deg2rad(ang)
+    np.testing.assert_allclose(xf2, x_e * np.cos(rad) - y_n * np.sin(rad))
+    np.testing.assert_allclose(yf2, x_e * np.sin(rad) + y_n * np.cos(rad))
+    # Exact inverse with -rotation_deg
+    xe_back, yn_back = rotate_tangent_to_frame(xf2, yf2, -ang)
+    np.testing.assert_allclose(xe_back, x_e, atol=1e-12)
+    np.testing.assert_allclose(yn_back, y_n, atol=1e-12)
+
+
+@pytest.mark.parametrize("rot_deg", [0.0, 30.0, 60.0, 90.0, -30.0])
+def test_rotate_tangent_to_frame_matches_detector_footprint_rotate_to_center(rot_deg: float) -> None:
+    """rotate_tangent_to_frame matches lightcurvelynx DetectorFootprint.rotate_to_center in arcsec."""
+    from lightcurvelynx.astro_utils.detector_footprint import DetectorFootprint
+
+    ra0, dec0 = 180.0, -25.0
+    x_e = np.array([10.0, 0.0, 7.0, -12.5])
+    y_n = np.array([0.0, 10.0, -5.0, 3.25])
+    ra, dec = tangent_to_sky(x_e, y_n, ra0, dec0)
+    lon_deg, lat_deg = DetectorFootprint.rotate_to_center(
+        ra.copy(),
+        dec.copy(),
+        np.full_like(ra, ra0),
+        np.full_like(dec, dec0),
+        rotation=np.full_like(ra, rot_deg),
+    )
+    xf, yf = rotate_tangent_to_frame(x_e, y_n, rot_deg)
+    np.testing.assert_allclose(xf, lon_deg * 3600.0, atol=1e-3)
+    np.testing.assert_allclose(yf, lat_deg * 3600.0, atol=1e-3)
 
 
 def test_keyed_seeds_golden_vectors() -> None:

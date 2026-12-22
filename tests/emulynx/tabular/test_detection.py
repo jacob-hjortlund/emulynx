@@ -561,12 +561,13 @@ def test_footprint_rotated_negative_quadrants_and_tiled_parity(
     pixel_scale = 0.2
     sigma_f = _const_sigma_f(10.0)
 
-    # Independent hand-computed rotation-sign oracle matching schema.in_rotated_stamp:
+    # Independent hand-computed East-of-North rotation-sign oracle matching schema.in_rotated_stamp:
+    # (u = x cos(theta) - y sin(theta), v = x sin(theta) + y cos(theta))
     # Peak 0 at (0, 0) and Peak 1 at (1.3*cos(30 deg), 1.3*sin(30 deg)) with pixel_scale=1.0, sigma=0.40,
     # flux=65.0, sigma_f=10.0, threshold=5.0, grow=0:
-    # - At +30 deg: Peak 1 lands at (u, v) = (1.3, 0) -> pixel (1, 0), 4-connected to (0, 0) -> merged [0, 0].
-    # - At -30 deg: Peak 1 lands at (u, v) = (0.65, 1.1258) -> pixel (1, 1) while (1, 0) & (0, 1) stay < 5.0
+    # - At +30 deg: Peak 1 lands at (u, v) = (0.65, 1.1258) -> pixel (1, 1) while (1, 0) & (0, 1) stay < 5.0
     #   -> disconnected under 4-connectivity -> split [0, 1].
+    # - At -30 deg: Peak 1 lands at (u, v) = (1.3, 0) -> pixel (1, 0), 4-connected to (0, 0) -> merged [0, 0].
     p1x = 1.3 * math.cos(math.radians(30.0))
     p1y = 1.3 * math.sin(math.radians(30.0))
     fp_rot_pos = merge_gaussian_footprints(
@@ -595,8 +596,8 @@ def test_footprint_rotated_negative_quadrants_and_tiled_parity(
         sigma_f=_const_sigma_f(10.0),
         rotation_deg=-30.0,
     )
-    assert fp_rot_pos.tolist() == [0, 0]
-    assert fp_rot_neg.tolist() == [0, 1]
+    assert fp_rot_pos.tolist() == [0, 1]
+    assert fp_rot_neg.tolist() == [0, 0]
 
     # Stage-level GaussianDetection run verifying visit.rotation is passed to footprint merging:
     # Scale flux/threshold 100x so O(1) visit noise cannot perturb the +30 deg vs -30 deg decision.
@@ -611,8 +612,8 @@ def test_footprint_rotated_negative_quadrants_and_tiled_parity(
     )
     det_pos = run_tabular_stages(info_pos, rot_specs, [GaussianCandidates(), rot_det], seed=31)
     det_neg = run_tabular_stages(info_neg, rot_specs, [GaussianCandidates(), rot_det], seed=31)
-    assert len(det_pos) == 1
-    assert len(det_neg) == 2
+    assert len(det_pos) == 2
+    assert len(det_neg) == 1
 
     def _fp_at_tile(
         px: ArrayLike,
@@ -655,7 +656,7 @@ def test_footprint_rotated_negative_quadrants_and_tiled_parity(
     def _det_noise(gx: NDArray[np.float64], gy: NDArray[np.float64]) -> NDArray[np.float64]:
         return 0.5 * np.sin(gx * 2.0) * np.cos(gy * 2.0)
 
-    for rot in (-45.0, 0.0, 45.0, 90.0, 137.0):
+    for rot in (-45.0, 0.0, 30.0, 45.0, 60.0, 90.0, 137.0):
         fp_direct = _fp_at_tile(
             comp_x, comp_y, comp_x, comp_y, comp_flux, tile_size=1024, nf=_det_noise, rot=rot
         )

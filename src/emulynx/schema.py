@@ -30,7 +30,7 @@ from .hats_io import (
     objects_in_region_mask,
 )
 from .pipeline_emulator import SceneExecutionResult
-from .sampler import _sky_to_tangent_validated
+from .sampler import _sky_to_tangent_validated, rotate_tangent_to_frame
 from .workspace import (
     _DETECTION_FLOAT_COLUMNS,
     _LIGHTCURVE_CORE_COLUMN_NAMES,
@@ -165,9 +165,7 @@ def _in_rotated_stamp_validated(
         dx, dy = _sky_to_tangent_validated(
             comp_ra, comp_dec, np.asarray(c_ra, dtype=np.float64), np.asarray(c_dec, dtype=np.float64)
         )
-    theta = math.radians(rot_deg)
-    cos_t, sin_t = math.cos(theta), math.sin(theta)
-    u, v = dx * cos_t + dy * sin_t, -dx * sin_t + dy * cos_t
+    u, v = rotate_tangent_to_frame(dx, dy, rot_deg)
     return np.asarray((np.abs(u) <= half_width) & (np.abs(v) <= half_width), dtype=np.bool_)
 
 
@@ -192,7 +190,7 @@ def in_rotated_stamp(
     center_ra, center_dec : float
         Stamp center sky coordinates [deg].
     rotation_deg : float, default 0.0
-        Visit sky rotation angle [deg].
+        Visit sky rotation angle [deg] (East of North).
     stamp_size : int
         Square cutout width in pixels [px] (> 0).
     pixel_scale : float
