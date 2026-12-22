@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import pandas as pd
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 
-from .._validation import coerce_float64_array, require_float, require_int
+from .._validation import _not_in_sorted_int64, coerce_float64_array, require_float, require_int
 from ..exceptions import CompatibilityError
 from ..stages import StageScope, TemplatesStage
-from ..workspace import ProductSpec, PSFGridSpec, PSFModel, Workspace
+from ..workspace import ProductSpec, PSFGridSpec, PSFModel, SceneHistory, Workspace
 from .grid import (
     _UNIFORM_SCALE_RTOL,
     PSF_SUPPORT_SIGMA_MULTIPLIER,
@@ -32,6 +34,7 @@ __all__ = [
 ]
 
 _SUM_TOL: float = 1e-9
+_COADD_CACHE_PRODUCT: str = "_coadd_template_cache"
 
 
 @dataclass(frozen=True, eq=False)
@@ -379,3 +382,112 @@ class PerfectTemplates(TemplatesStage):
             astrometric_error=None,
             cell_size_px=None,
         )
+
+
+@dataclass
+class _BandAccumulator:
+    """Mutable per-band unnormalized coadd accumulator for incremental updates."""
+
+    selected_obs_chrono: tuple[int, ...]
+    selected_set: frozenset[int]
+    w_sum: float
+    weights_raw: tuple[float, ...]
+    sum_w_img: NDArray[np.float64]
+    sum_w2_var: NDArray[np.float64]
+    sum_w_psf: NDArray[np.float64]
+    psf_half: int
+    sum_w_err_e: float
+    sum_w_err_n: float
+    template: Template
+
+
+@dataclass
+class _SceneTemplateCache:
+    """Scene-lifetime cache holding the native grid, range_search index, history, and accumulators."""
+
+    grid: SceneGrid
+    layout: tuple[int, int, int, int, int, int]
+    rel_i_2d: NDArray[np.int64]
+    rel_j_2d: NDArray[np.int64]
+    covering_by_band: dict[str, tuple[NDArray[np.float64], NDArray[np.int64]]]
+    obs_order_by_band: dict[str, dict[int, int]]
+    last_n_detections: int = 0
+    detected_obs_sorted: NDArray[np.int64] = field(default_factory=lambda: np.empty(0, dtype=np.int64))
+    accumulators: dict[str, _BandAccumulator] = field(default_factory=dict)
+    selection_cache: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_workspace(cls, work: Workspace) -> _SceneTemplateCache:
+        """Build the scene cache once per scene using a single ``obstable.range_search`` call."""
+        static_light = work["static_light"]
+        grid = (
+            build_scene_grid(work["components"], work.survey_info, stamp_size=work.stamp_size)
+            if static_light is None
+            else static_light.grid
+        )
+        layout = _native_grid_layout(grid)
+        ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = layout
+        rel_i = origin_i_nat + np.arange(nx_nat, dtype=np.int64)
+        rel_j = origin_j_nat + np.arange(ny_nat, dtype=np.int64)
+        rel_i_2d, rel_j_2d = np.meshgrid(rel_i, rel_j, indexing="xy")
+
+        obstable = work.survey_info.obstable
+        covering = np.asarray(obstable.range_search(grid.ra0, grid.dec0), dtype=np.int64)
+        covering_by_band: dict[str, tuple[NDArray[np.float64], NDArray[np.int64]]] = {}
+        obs_order_by_band: dict[str, dict[int, int]] = {}
+        if covering.size > 0:
+            times = np.asarray(obstable["time"].iloc[covering], dtype=np.float64)
+            raw_filters = obstable["filter"]
+            if isinstance(raw_filters, str):
+                band_groups: list[tuple[str, NDArray[np.float64], NDArray[np.int64]]] = [
+                    (raw_filters, times, covering)
+                ]
+            else:
+                filt_vals = np.asarray(raw_filters.iloc[covering], dtype=object)
+                band_groups = []
+                for band in pd.unique(filt_vals):
+                    mask = filt_vals == band
+                    band_groups.append((str(band), times[mask], covering[mask]))
+            for band_str, b_times, b_obs in band_groups:
+                order = np.lexsort((b_obs, b_times))
+                obs_sorted = b_obs[order]
+                covering_by_band[band_str] = (b_times[order], obs_sorted)
+                obs_order_by_band[band_str] = {int(o): i for i, o in enumerate(obs_sorted.tolist())}
+
+        return cls(
+            grid=grid,
+            layout=layout,
+            rel_i_2d=rel_i_2d,
+            rel_j_2d=rel_j_2d,
+            covering_by_band=covering_by_band,
+            obs_order_by_band=obs_order_by_band,
+        )
+
+    def update_detected_history(self, history: SceneHistory) -> None:
+        """Incrementally merge newly archived detection ``obs_idx`` values into the sorted set."""
+        n_det = history.n_detections
+        if n_det <= self.last_n_detections:
+            return
+        obs_vals, valid_mask = history.detection_column_arrays(("obs_idx",))["obs_idx"]
+        new_obs = obs_vals[self.last_n_detections :]
+        if valid_mask is not None:
+            new_obs = new_obs[valid_mask[self.last_n_detections :]]
+        if new_obs.size > 0:
+            self.detected_obs_sorted = np.union1d(
+                self.detected_obs_sorted, np.asarray(new_obs, dtype=np.int64)
+            )
+        self.last_n_detections = n_det
+
+    def candidate_visits(self, band: str, cutoff_mjd: float) -> NDArray[np.int64]:
+        """Return undetected covering visit indices in ``band`` strictly before ``cutoff_mjd``."""
+        entry = self.covering_by_band.get(band)
+        if entry is None:
+            return np.empty(0, dtype=np.int64)
+        band_times, band_obs = entry
+        cut = int(np.searchsorted(band_times, cutoff_mjd, side="left"))
+        if cut == 0:
+            return np.empty(0, dtype=np.int64)
+        candidates = band_obs[:cut]
+        if self.detected_obs_sorted.size == 0:
+            return candidates.copy()
+        return candidates[_not_in_sorted_int64(candidates, self.detected_obs_sorted)]
