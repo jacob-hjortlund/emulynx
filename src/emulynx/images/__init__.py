@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from .psf import UsePSF as UsePSF
     from .psf import psf_to_fourier as psf_to_fourier
     from .static_light import StaticLight as StaticLight
+    from .templates import Template as Template
+    from .templates import TemplatePSF as TemplatePSF
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DEFAULT_ASTROMETRIC_ERROR_ARCSEC": (".astrometry", "DEFAULT_ASTROMETRIC_ERROR_ARCSEC"),
@@ -49,6 +51,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "StaticLight": (".static_light", "StaticLight"),
     "StaticLightPlane": ("._render", "StaticLightPlane"),
     "TEMPLATE_NOISE_STREAM": (".noise", "TEMPLATE_NOISE_STREAM"),
+    "Template": (".templates", "Template"),
+    "TemplatePSF": (".templates", "TemplatePSF"),
     "UsePSF": (".psf", "UsePSF"),
     "build_scene_grid": (".grid", "build_scene_grid"),
     "check_pixel_variance_compatibility": (".noise", "check_pixel_variance_compatibility"),
