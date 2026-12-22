@@ -173,7 +173,7 @@ def _extract_role_center(
     ra_col: str,
     dec_col: str,
 ) -> tuple[float, float]:
-    """Extract and validate finite ``(ra, dec)`` [deg] center for a ``'sky'`` or ``'lens'`` galaxy."""
+    """Extract finite ``(ra, dec)`` [deg] center for a ``'sky'``, ``'lens'``, or ``'lensed'`` galaxy."""
     ctx = f"{node_label} ({role})"
     ra = require_float(row[ra_col], name=f"{ctx} {ra_col}")
     dec = require_float(row[dec_col], name=f"{ctx} {dec_col}")
@@ -309,14 +309,19 @@ class StaticLight(StaticLightStage):
 
     Raises
     ------
+    ImportError
+        If a provided ``LensSpec`` requires optional ``[images]`` dependencies
+        (``caustics``, ``caskade``, ``torch``) that are not installed.
     TypeError
         If ``light``, any class role map, ``lenses``, or ``lens_wrappers`` is not a
-        ``Mapping``, or any ``lenses`` value is not a :class:`~emulynx.images.LensSpec`.
+        ``Mapping``, any ``lenses`` value is not a :class:`~emulynx.images.LensSpec`,
+        or a ``LensSpec.lens`` is not a ray-tracing ``caskade.Module``.
     ValueError
         If any class label, node label, or wrapper label is invalid, any role is not
         ``"sky"``, ``"lens"``, or ``"lensed"``, ``lenses`` omits a ``"lensed"`` class
         or has unused/extraneous keys, wrapper labels conflict, are missing, unused,
-        extraneous, or collide with a node label in ``light[cls]``.
+        extraneous, or collide with a node label in ``light[cls]``, or lens preparation
+        fails validation in ``prepare_lens``.
     CompatibilityError
         If a provided ``LensSpec`` targets a non-``"torch"`` ``caustics`` backend.
     """
@@ -341,26 +346,23 @@ class StaticLight(StaticLightStage):
         self.group_invariant_params = self.params.copy()
 
     def __getstate__(self) -> dict[str, Any]:
-        if not self._prepared_lenses:
-            return self.__dict__.copy()
-        cloudpickle = import_cloudpickle()
+        """Serialize stage state, cloudpickling prepared lenses only when present."""
         state = self.__dict__.copy()
-        state["_prepared_lenses"] = {
-            cls: dataclasses.replace(prep, stored_lens=cloudpickle.dumps(prep.stored_lens))
-            for cls, prep in self._prepared_lenses.items()
-        }
+        if self._prepared_lenses:
+            cloudpickle = import_cloudpickle()
+            state["_prepared_lenses"] = {
+                cls: dataclasses.replace(prep, stored_lens=cloudpickle.dumps(prep.stored_lens))
+                for cls, prep in self._prepared_lenses.items()
+            }
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore stage state, unpickling cloudpickled lenses only when present."""
         self.__dict__.update(state)
         if self._prepared_lenses:
             cloudpickle = import_cloudpickle()
             self._prepared_lenses = {
-                cls: (
-                    dataclasses.replace(prep, stored_lens=cloudpickle.loads(prep.stored_lens))
-                    if isinstance(prep.stored_lens, bytes)
-                    else prep
-                )
+                cls: dataclasses.replace(prep, stored_lens=cloudpickle.loads(prep.stored_lens))
                 for cls, prep in self._prepared_lenses.items()
             }
 

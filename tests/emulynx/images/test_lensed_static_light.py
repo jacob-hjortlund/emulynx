@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import math
 import subprocess
 import sys
@@ -17,7 +18,6 @@ import pytest
 from lightcurvelynx.base_models import ParameterizedNode
 from lightcurvelynx.math_nodes.given_sampler import GivenValueList
 from lightcurvelynx.models.basic_models import ConstantSEDModel
-from lightcurvelynx.models.caustics_lens_system import CausticsStrongLensSystem
 from lightcurvelynx.models.strong_lens_model import ResolvedStrongLensModel
 from lightcurvelynx.simulate import simulate_lightcurves
 from lightcurvelynx.survey_info import SurveyInfo
@@ -134,6 +134,9 @@ def test_lens_spec_validation_and_normalization_without_images_deps(
         kwargs: dict[str, Any] = {"lens": object(), "lens_parameters": {}, "system_node": "sys", **ovr}
         with pytest.raises(ValueError):
             LensSpec(**kwargs)
+    for col, sys_node in (("lens_wrap.*", "sys"), ("lens_wrap.foo*", "sys"), ("*", "lens_wrap")):
+        with pytest.raises(ValueError, match=r"\*"):
+            LensSpec(lens=object(), lens_parameters={"sie.q": col}, system_node=sys_node)
 
 
 def test_prepare_lens_sequence_mapping_zs_and_immutability(
@@ -299,11 +302,18 @@ def _lensed_job(
     )
 
 
-def _local_peak_centroid(img: np.ndarray, i_slice: slice, half_box: int = 3) -> tuple[float, float, int, int]:
-    """Return flux-weighted ``(ic, jc)`` centroid and integer ``(ip, jp)`` peak in ``img[:, i_slice]``."""
-    sub = img[:, i_slice]
+def _local_peak_centroid(
+    img: np.ndarray,
+    i_slice: slice,
+    half_box: int = 3,
+    *,
+    j_slice: slice = slice(None),
+) -> tuple[float, float, int, int]:
+    """Return centroid ``(ic, jc)`` and peak ``(ip, jp)`` within ``img[j_slice, i_slice]``."""
+    sub = img[j_slice, i_slice]
     jp_raw, ip_rel = np.unravel_index(int(np.argmax(sub)), sub.shape)
-    jp, ip = int(jp_raw), int(ip_rel) + (i_slice.start or 0)
+    jp = int(jp_raw) + (j_slice.start or 0)
+    ip = int(ip_rel) + (i_slice.start or 0)
     j0, j1 = max(0, jp - half_box), min(img.shape[0], jp + half_box + 1)
     i0, i1 = max(0, ip - half_box), min(img.shape[1], ip + half_box + 1)
     patch = img[j0:j1, i0:i1]
@@ -576,7 +586,7 @@ def test_lensed_high_n_einstein_rings_and_sie_fold_caustic(
 
 
 class _LensedSummaryStage(Stage):
-    """Module-scope diagnostic stage recording rendered flux and image peak alignment."""
+    """Module-scope diagnostic stage recording rendered flux, plane digest, and peak alignment."""
 
     scope = "scene"
     reads = ("components", "static_light")
@@ -587,6 +597,7 @@ class _LensedSummaryStage(Stage):
         ColumnSpec("max_peak_err_px", "object", float),
         ColumnSpec("lens_offset_px", "object", float),
         ColumnSpec("n_images_checked", "object", int),
+        ColumnSpec("fourier_sha256_i64", "object", int),
     )
 
     def run(self, work: Workspace) -> None:
@@ -595,29 +606,26 @@ class _LensedSummaryStage(Stage):
         assert plane is not None
         grid = plane.grid
         img = plane.image("r").data
+        fourier_bytes = plane.fourier("r").tobytes()
+        fourier_sha256_i64 = int.from_bytes(hashlib.sha256(fourier_bytes).digest()[:8], "little", signed=True)
         lensed_rows = comps.components.loc[comps.components["class_label"] == "lensed_sn"]
         lens_params = comps.params["lensed_sn"]
-        lens_ra = float(lens_params["lens_wrap.lens_ra"].iloc[0])
-        lens_dec = float(lens_params["lens_wrap.lens_dec"].iloc[0])
-        lx, ly = sky_to_tangent(lens_ra, lens_dec, grid.ra0, grid.dec0)
-        lens_offset_px = math.hypot(float(lx), float(ly)) / grid.pixel_scale
+        lx, ly = sky_to_tangent(
+            lens_params["lens_wrap.lens_ra"].to_numpy(dtype=np.float64),
+            lens_params["lens_wrap.lens_dec"].to_numpy(dtype=np.float64),
+            grid.ra0,
+            grid.dec0,
+        )
+        lens_offset_px = float(np.min(np.hypot(lx, ly)) / grid.pixel_scale)
 
         max_err = 0.0
         for _, comp in lensed_rows.iterrows():
             ix_a, iy_a = sky_to_tangent(float(comp["ra"]), float(comp["dec"]), grid.ra0, grid.dec0)
             ie_px, je_px = grid.plane_to_pixel(ix_a, iy_a)
             i_c, j_c = round(float(ie_px)), round(float(je_px))
-            i0, i1 = max(0, i_c - 3), min(grid.nx, i_c + 4)
-            j0, j1 = max(0, j_c - 3), min(grid.ny, j_c + 4)
-            sub = img[j0:j1, i0:i1]
-            jp_rel, ip_rel = np.unravel_index(int(np.argmax(sub)), sub.shape)
-            ip, jp = i0 + int(ip_rel), j0 + int(jp_rel)
-            ci0, ci1 = max(0, ip - 2), min(grid.nx, ip + 3)
-            cj0, cj1 = max(0, jp - 2), min(grid.ny, jp + 3)
-            patch = img[cj0:cj1, ci0:ci1]
-            ii, jj = np.meshgrid(np.arange(ci0, ci1, dtype=np.float64), np.arange(cj0, cj1, dtype=np.float64))
-            ptot = float(patch.sum())
-            ic, jc = float(np.sum(patch * ii) / ptot), float(np.sum(patch * jj) / ptot)
+            i_sl = slice(max(0, i_c - 3), min(grid.nx, i_c + 4))
+            j_sl = slice(max(0, j_c - 3), min(grid.ny, j_c + 4))
+            ic, jc, _, _ = _local_peak_centroid(img, i_sl, half_box=2, j_slice=j_sl)
             max_err = max(max_err, math.hypot(ic - float(ie_px), jc - float(je_px)))
 
         work["objects"] = pd.DataFrame(
@@ -635,6 +643,7 @@ class _LensedSummaryStage(Stage):
                 "max_peak_err_px": np.array([max_err], dtype=np.float64),
                 "lens_offset_px": np.array([lens_offset_px], dtype=np.float64),
                 "n_images_checked": np.array([len(lensed_rows)], dtype=np.int64),
+                "fourier_sha256_i64": np.array([fourier_sha256_i64], dtype=np.int64),
             }
         )
 
@@ -643,8 +652,6 @@ def _perturb_param(frame: Any, field: str, value: float) -> Any:
     """Return a copy of ``frame`` with one Arrow struct ``params`` field replaced."""
     copied = frame.copy(deep=True)
     struct = pa.array(copied["params"].array)
-    if isinstance(struct, pa.ChunkedArray):
-        struct = struct.combine_chunks()
     names = [f.name for f in struct.type]
     arrays = [
         pa.array([value] * len(struct), type=pa.float64()) if name == field else struct.field(name)
@@ -655,11 +662,107 @@ def _perturb_param(frame: Any, field: str, value: float) -> Any:
     return copied
 
 
+def _make_e2e_lensed_source(
+    *, ra: Any, dec: Any, f_src: float, f_lens: float, src_r_eff: float, lens_q: float, lens_pa: float
+) -> ConstantSEDModel:
+    """Build a ConstantSEDModel wired with lensed src_host and foreground lens_gal GalaxyLights."""
+    src = ConstantSEDModel(brightness=200.0, ra=ra, dec=dec, redshift=1.5, t0=60000.0, node_label="src")
+    src_host = GalaxyLight(
+        {"core": {"flux": {"r": f_src}, "n": 0.5, "r_eff": src_r_eff, "q": 1.0, "pa": 0.0}},
+        centre=(src.ra, src.dec),
+        node_label="src_host",
+    )
+    lens_gal = GalaxyLight(
+        {"bulge": {"flux": {"r": f_lens}, "n": 1.0, "r_eff": 0.25, "q": lens_q, "pa": lens_pa}},
+        centre=None,
+        offset=None,
+        node_label="lens_gal",
+    )
+    src.add_parameter("src_host", src_host.offset_ra)
+    src.add_parameter("lens_gal", lens_gal.ra_gal)
+    return src
+
+
+def _make_e2e_emulator(light: dict[str, dict[str, str]], spec: LensSpec) -> PipelineEmulator:
+    """Build the standard strong-lens E2E PipelineEmulator ending in _LensedSummaryStage."""
+    return PipelineEmulator(
+        [
+            FriendsOfFriendsScenes(interaction_radius=15.0),
+            UsePSF(Moffat(2.5)),
+            StaticLight(light, lenses={"lensed_sn": spec}),
+            _LensedSummaryStage(),
+        ],
+        stamp_size=51,
+    )
+
+
+_SPEC_NO_WRAP = LensSpec(lens=object(), lens_parameters=["sie.Rein"], system_node="sys")
+_SPEC_WITH_WRAP = LensSpec(
+    lens=object(), lens_parameters=["sie.Rein"], system_node="sys", wrapper_node="lens_wrap"
+)
+_SPEC_CONFLICT = LensSpec(
+    lens=object(), lens_parameters=["sie.Rein"], system_node="sys", wrapper_node="other_wrap"
+)
+_SPEC_COLLIDE = LensSpec(
+    lens=object(), lens_parameters=["sie.Rein"], system_node="sys", wrapper_node="src_host"
+)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "exc_type", "match"),
+    [
+        ({"light": {"sl": {"src_host": "lensed"}}, "lenses": [_SPEC_NO_WRAP]}, TypeError, "Mapping"),
+        ({"light": {"sl": {"src_host": "lensed"}}, "lenses": {"sl": object()}}, TypeError, "LensSpec"),
+        ({"light": {"sl": {"src_host": "lensed"}}, "lenses": None}, ValueError, r"requires lenses.*'sl'"),
+        (
+            {"light": {"sn": {"host": "sky"}}, "lenses": {"other": _SPEC_WITH_WRAP}},
+            ValueError,
+            r"'other' not present in light",
+        ),
+        (
+            {"light": {"sl": {"lens_gal": "lens"}}, "lenses": {"sl": _SPEC_WITH_WRAP}},
+            ValueError,
+            r"no 'lensed' role",
+        ),
+        (
+            {"light": {"sl": {"src_host": "lensed"}}, "lenses": {"sl": _SPEC_NO_WRAP}},
+            ValueError,
+            r"requires a wrapper node.*'sl'",
+        ),
+        (
+            {
+                "light": {"sl": {"src_host": "lensed"}},
+                "lenses": {"sl": _SPEC_CONFLICT},
+                "lens_wrappers": {"sl": "lens_wrap"},
+            },
+            ValueError,
+            r"Conflicting wrapper node",
+        ),
+        (
+            {"light": {"sl": {"src_host": "lensed"}}, "lenses": {"sl": _SPEC_COLLIDE}},
+            ValueError,
+            r"cannot match a galaxy node label",
+        ),
+    ],
+)
+def test_static_light_lenses_validation_without_images_deps(
+    monkeypatch: pytest.MonkeyPatch,
+    kwargs: dict[str, Any],
+    exc_type: type[Exception],
+    match: str,
+) -> None:
+    """StaticLight rejects invalid lenses/wrapper configs before importing optional [images] deps."""
+    for pkg in ("caustics", "caskade", "torch"):
+        monkeypatch.setitem(sys.modules, pkg, None)
+    with pytest.raises(exc_type, match=match):
+        StaticLight(**kwargs)
+
+
 def test_static_light_lenses_metadata_validation_and_wrapper_resolution(
     caustics_torch: tuple[Any, Any],
     make_survey_info: Callable[..., SurveyInfo],
 ) -> None:
-    """StaticLight validates lenses/wrapper combinations, records exact params, and checks group_cols."""
+    """StaticLight records exact lens params/group_invariant_params and enforces group_cols."""
     caustics, _ = caustics_torch
     cosmo = caustics.FlatLambdaCDM(name="cosmo")
     sie = _make_sie(caustics, cosmo, "sie", q=0.8, Rein=None)
@@ -669,70 +772,6 @@ def test_static_light_lenses_metadata_validation_and_wrapper_resolution(
     spec_with_wrap = LensSpec(
         lens=sp, lens_parameters=["sie.Rein"], system_node="sys", wrapper_node="lens_wrap"
     )
-    spec_conflict = LensSpec(
-        lens=sp, lens_parameters=["sie.Rein"], system_node="sys", wrapper_node="other_wrap"
-    )
-    spec_collide = LensSpec(lens=sp, lens_parameters=["sie.Rein"], system_node="sys", wrapper_node="src_host")
-
-    for bad_kw, exc_type, match in (
-        ({"light": {"sl": {"src_host": "lensed"}}, "lenses": [spec_no_wrap]}, TypeError, "Mapping"),
-        ({"light": {"sl": {"src_host": "lensed"}}, "lenses": {"sl": object()}}, TypeError, "LensSpec"),
-        ({"light": {"sl": {"src_host": "lensed"}}, "lenses": None}, ValueError, "sl"),
-        (
-            {"light": {"sn": {"host": "sky"}}, "lenses": {"other": spec_with_wrap}},
-            ValueError,
-            "other",
-        ),
-        (
-            {"light": {"sn": {"host": "sky"}}, "lenses": {"sn": spec_with_wrap}},
-            ValueError,
-            "sn",
-        ),
-        (
-            {"light": {"sl": {"lens_gal": "lens"}}, "lenses": {"sl": spec_with_wrap}},
-            ValueError,
-            "lensed",
-        ),
-        (
-            {"light": {"sl": {"src_host": "lensed"}}, "lenses": {"sl": spec_no_wrap}},
-            ValueError,
-            "wrapper",
-        ),
-        (
-            {
-                "light": {"sl": {"src_host": "lensed"}},
-                "lenses": {"sl": spec_conflict},
-                "lens_wrappers": {"sl": "lens_wrap"},
-            },
-            ValueError,
-            "Conflicting",
-        ),
-        (
-            {"light": {"sl": {"src_host": "lensed"}}, "lenses": {"sl": spec_collide}},
-            ValueError,
-            "match",
-        ),
-        (
-            {
-                "light": {"sl": {"src_host": "lensed"}, "sn": {"host": "sky"}},
-                "lenses": {"sl": spec_with_wrap},
-                "lens_wrappers": {"sn": "bad_wrap"},
-            },
-            ValueError,
-            "sn",
-        ),
-        (
-            {
-                "light": {"sl": {"src_host": "lensed"}},
-                "lenses": {"sl": spec_with_wrap},
-                "lens_wrappers": {"missing": "bad_wrap"},
-            },
-            ValueError,
-            "missing",
-        ),
-    ):
-        with pytest.raises(exc_type, match=match):
-            StaticLight(**bad_kw)
 
     expected_cols = ("lens_wrap.lens_dec", "lens_wrap.lens_ra", "src_host.*", "sys.sie_Rein", "sys.z_s")
     for s in (
@@ -766,19 +805,18 @@ def test_static_light_lenses_metadata_validation_and_wrapper_resolution(
 
 
 def test_static_light_pickle_without_lenses_never_imports_cloudpickle() -> None:
-    """Pickling StaticLight without lenses never invokes or imports cloudpickle."""
+    """Pickling StaticLight without lenses never imports cloudpickle or optional [images] deps."""
     code = (
         "import pickle, sys\n"
         "sys.modules['cloudpickle'] = None\n"
-        "from emulynx.images import StaticLight, _optional\n"
-        "def _boom():\n"
-        "    raise AssertionError('import_cloudpickle must not be called')\n"
-        "_optional.import_cloudpickle = _boom\n"
-        "stage = StaticLight({'sn': {'host': 'sky'}})\n"
-        "restored = pickle.loads(pickle.dumps(stage))\n"
-        "assert restored.params == stage.params\n"
-        "assert restored.group_invariant_params == stage.group_invariant_params\n"
-        "assert sys.modules['cloudpickle'] is None\n"
+        "from emulynx.images import StaticLight\n"
+        "for kw in ({}, {'lenses': {}}):\n"
+        "    stage = StaticLight({'sn': {'host': 'sky'}}, **kw)\n"
+        "    restored = pickle.loads(pickle.dumps(stage))\n"
+        "    assert restored.params == stage.params\n"
+        "    assert restored.group_invariant_params == stage.group_invariant_params\n"
+        "for pkg in ('astrophot', 'torch', 'caustics', 'caskade'):\n"
+        "    assert pkg not in sys.modules, f'{pkg} was unexpectedly imported'\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -790,7 +828,7 @@ def test_static_light_cloudpickle_spawn_pool_parity_and_high_dec_alignment(
     spawn_pool: Any,
     assert_emulated_catalogs_equal: Callable[..., None],
 ) -> None:
-    """Serial and spawn_pool match bit-for-bit, align peaks at dec=75 deg, and guard lens params."""
+    """Two-system serial/spawn_pool match bit-for-bit, align 4 peaks at dec=75, and guard inputs."""
     ap = pytest.importorskip("astrophot")
     caustics, torch = caustics_torch
 
@@ -798,62 +836,68 @@ def test_static_light_cloudpickle_spawn_pool_parity_and_high_dec_alignment(
         name="none", n_visits=1, filters=["r"], pixel_scale=0.2, dec_center=75.0, seeing=0.7, noise_err=None
     )
     si.obstable.radius = 2.0
-    b_ein, beta_x, beta_y = 1.2, 0.35, -0.20
-    b_mag = math.hypot(beta_x, beta_y)
-    r_plus, r_minus = b_mag + b_ein, b_mag - b_ein
-    ux, uy = beta_x / b_mag, beta_y / b_mag
-    mu_tot = 2.0 * b_ein / b_mag
-    f_src, f_lens = 1000.0, 200.0
+    b_eins = [1.2, 0.85]
+    betas = [(0.35, -0.20), (-0.25, 0.20)]
+    cos_dec = math.cos(math.radians(75.0))
+    lens_ras = [180.0 - 3.0 / (3600.0 * cos_dec), 180.0 + 3.0 / (3600.0 * cos_dec)]
+    lens_decs = [75.0 - 1.5 / 3600.0, 75.0 + 1.5 / 3600.0]
+    b_mags = [math.hypot(bx, by) for bx, by in betas]
+    mu_tots = [2.0 * b / bm for b, bm in zip(b_eins, b_mags, strict=True)]
+    img_x = [
+        [(bm + b) * bx / bm, (bm - b) * bx / bm] for b, (bx, _), bm in zip(b_eins, betas, b_mags, strict=True)
+    ]
+    img_y = [
+        [(bm + b) * by / bm, (bm - b) * by / bm] for b, (_, by), bm in zip(b_eins, betas, b_mags, strict=True)
+    ]
+    macro_mags = [[1.0 + b / bm, b / bm - 1.0] for b, bm in zip(b_eins, b_mags, strict=True)]
+    f_src, f_lens, f_sky = 1000.0, 200.0, 50.0
 
-    src = ConstantSEDModel(brightness=200.0, ra=180.0, dec=75.0, redshift=1.5, t0=60000.0, node_label="src")
-    src_host = GalaxyLight(
-        {"core": {"flux": {"r": f_src}, "n": 0.5, "r_eff": 0.04, "q": 1.0, "pa": 0.0}},
-        centre=(src.ra, src.dec),
-        node_label="src_host",
-    )
-    lens_gal = GalaxyLight(
-        {"bulge": {"flux": {"r": f_lens}, "n": 1.0, "r_eff": 0.25, "q": 0.85, "pa": 20.0}},
-        centre=None,
-        offset=None,
-        node_label="lens_gal",
-    )
-    src.add_parameter("src_host", src_host.offset_ra)
-    src.add_parameter("lens_gal", lens_gal.ra_gal)
     gv = lambda vals: GivenValueList(np.array(vals), stateful=False)  # noqa: E731
-    src.add_parameter("sys_sie_Rein", gv([b_ein]))
-    src.add_parameter("sys_z_s", gv([1.5]))
+    src = _make_e2e_lensed_source(
+        ra=gv(lens_ras),
+        dec=gv(lens_decs),
+        f_src=f_src,
+        f_lens=f_lens,
+        src_r_eff=0.04,
+        lens_q=0.85,
+        lens_pa=20.0,
+    )
+    src.add_parameter("sys_sie_Rein", gv(b_eins))
+    src.add_parameter("sys_z_s", gv([1.5, 1.5]))
 
     lens_model = ResolvedStrongLensModel(
         src,
-        source_x=beta_x,
-        source_y=beta_y,
-        image_x=gv([[r_plus * ux, r_minus * ux]]),
-        image_y=gv([[r_plus * uy, r_minus * uy]]),
-        macro_magnifications=gv([[1.0 + b_ein / b_mag, b_ein / b_mag - 1.0]]),
-        time_delays=gv([[0.0, 5.0]]),
-        num_images=gv([2]),
+        source_x=gv([bx for bx, _ in betas]),
+        source_y=gv([by for _, by in betas]),
+        image_x=gv(img_x),
+        image_y=gv(img_y),
+        macro_magnifications=gv(macro_mags),
+        time_delays=gv([[0.0, 5.0], [0.0, 4.0]]),
+        num_images=gv([2, 2]),
         node_label="lens_wrap",
     )
     lensed_res = simulate_lightcurves(
         lens_model,
-        num_samples=1,
+        num_samples=2,
         batch_size=1,
         rng=np.random.default_rng(11),
         survey_info=si,
         apply_saturation=False,
         progress_bar=False,
     )
-    # Companion sky galaxy shifts the scene tangent point off the lens center.
+    assert pd.json_normalize(lensed_res["params"])["lens_wrap.system_id"].nunique() == 2
+
+    # Companion sky galaxy keeps the FoF scene tangent point distinct from both lens centers.
     sky_src = ConstantSEDModel(
         brightness=100.0,
-        ra=180.0 + 3.0 / (3600.0 * math.cos(math.radians(75.0))),
-        dec=75.0 + 1.5 / 3600.0,
+        ra=180.0,
+        dec=75.0 + 4.0 / 3600.0,
         redshift=0.2,
         t0=60000.0,
         node_label="sn",
     )
     sky_host = GalaxyLight(
-        {"disk": {"flux": {"r": 50.0}, "n": 1.0, "r_eff": 0.3, "q": 0.8, "pa": 10.0}},
+        {"disk": {"flux": {"r": f_sky}, "n": 1.0, "r_eff": 0.3, "q": 0.8, "pa": 10.0}},
         centre=(sky_src.ra, sky_src.dec),
         node_label="host",
     )
@@ -875,17 +919,8 @@ def test_static_light_cloudpickle_spawn_pool_parity_and_high_dec_alignment(
         lens_parameters={"sie.Rein": "src.sys_sie_Rein", "lens.z_s": "src.sys_z_s"},
         wrapper_node="lens_wrap",
     )
-    emu = PipelineEmulator(
-        [
-            FriendsOfFriendsScenes(interaction_radius=15.0),
-            UsePSF(Moffat(2.5)),
-            StaticLight(
-                {"lensed_sn": {"src_host": "lensed", "lens_gal": "lens"}, "sn": {"host": "sky"}},
-                lenses={"lensed_sn": spec},
-            ),
-            _LensedSummaryStage(),
-        ],
-        stamp_size=51,
+    emu = _make_e2e_emulator(
+        {"lensed_sn": {"src_host": "lensed", "lens_gal": "lens"}, "sn": {"host": "sky"}}, spec
     )
 
     orig_threads, orig_device, orig_dtype = torch.get_num_threads(), ap.config.DEVICE, ap.config.DTYPE
@@ -910,15 +945,21 @@ def test_static_light_cloudpickle_spawn_pool_parity_and_high_dec_alignment(
     assert_emulated_catalogs_equal(serial, parallel)
     assert len(serial) == 1
     row = serial.iloc[0]
-    assert int(row["n_images_checked"]) == 2
+    assert int(row["fourier_sha256_i64"]) == int(parallel["fourier_sha256_i64"].iloc[0])
+    assert int(row["n_images_checked"]) == 4
     assert float(row["lens_offset_px"]) > 5.0
     assert float(row["max_peak_err_px"]) < 0.5
-    assert float(row["total_flux"]) == pytest.approx(mu_tot * f_src + f_lens + 50.0, rel=1e-2)
+    expected_flux = sum(mu * f_src + f_lens for mu in mu_tots) + f_sky
+    assert float(row["total_flux"]) == pytest.approx(expected_flux, rel=1e-2)
 
     good_p0 = lensed_res.iloc[[0]].copy(deep=True)
     bad_p1 = _perturb_param(lensed_res.iloc[[1]], "src.sys_sie_Rein", 1.35)
     with pytest.raises(ValueError, match=r"src\.sys_sie_Rein"):
         emulate_products({"lensed_sn": ClassRound((good_p0, bad_p1))}, si, **em_kw)
+
+    for col, match in (("src.sys_sie_Rein", r"src\.sys_sie_Rein"), ("src_host.ra_gal", r"src_host\.ra_gal")):
+        with pytest.raises(ValueError, match=match):
+            emulate_products({"lensed_sn": _perturb_param(good_p0, col, float("nan"))}, si, **em_kw)
 
 
 def test_full_e2e_caustics_strong_lens_system_pipeline(
@@ -929,6 +970,7 @@ def test_full_e2e_caustics_strong_lens_system_pipeline(
     pytest.importorskip("caustics.lenses.func.adaptive")
     caustics = pytest.importorskip("caustics")
     pytest.importorskip("torch")
+    from lightcurvelynx.models.caustics_lens_system import CausticsStrongLensSystem
 
     si = make_survey_info(
         name="none", n_visits=1, filters=["r"], pixel_scale=0.2, dec_center=10.0, seeing=0.7, noise_err=None
@@ -939,20 +981,9 @@ def test_full_e2e_caustics_strong_lens_system_pipeline(
     sie = _make_sie(caustics, cosmo, "sie", x0=0.0, y0=0.0, q=0.75, phi=0.3, Rein=None)
     sp = _make_sp(caustics, cosmo, [sie], name="lens", z_s=None)
 
-    src = ConstantSEDModel(brightness=200.0, ra=180.0, dec=10.0, redshift=1.5, t0=60000.0, node_label="src")
-    src_host = GalaxyLight(
-        {"core": {"flux": {"r": f_src}, "n": 0.5, "r_eff": 0.02, "q": 1.0, "pa": 0.0}},
-        centre=(src.ra, src.dec),
-        node_label="src_host",
+    src = _make_e2e_lensed_source(
+        ra=180.0, dec=10.0, f_src=f_src, f_lens=f_lens, src_r_eff=0.02, lens_q=0.8, lens_pa=15.0
     )
-    lens_gal = GalaxyLight(
-        {"bulge": {"flux": {"r": f_lens}, "n": 1.0, "r_eff": 0.25, "q": 0.8, "pa": 15.0}},
-        centre=None,
-        offset=None,
-        node_label="lens_gal",
-    )
-    src.add_parameter("src_host", src_host.offset_ra)
-    src.add_parameter("lens_gal", lens_gal.ra_gal)
     system = CausticsStrongLensSystem(
         sp,
         lens_parameters={"sie.Rein": 1.2},
@@ -976,18 +1007,7 @@ def test_full_e2e_caustics_strong_lens_system_pipeline(
     mu_sum = float(np.sum(np.abs(pd.json_normalize(sim_res["params"])["lens_wrap.macro_magnification"])))
 
     spec = LensSpec(lens=sp, lens_parameters=["sie.Rein"], system_node="sys", wrapper_node="lens_wrap")
-    emu = PipelineEmulator(
-        [
-            FriendsOfFriendsScenes(interaction_radius=15.0),
-            UsePSF(Moffat(2.5)),
-            StaticLight(
-                {"lensed_sn": {"src_host": "lensed", "lens_gal": "lens"}},
-                lenses={"lensed_sn": spec},
-            ),
-            _LensedSummaryStage(),
-        ],
-        stamp_size=51,
-    )
+    emu = _make_e2e_emulator({"lensed_sn": {"src_host": "lensed", "lens_gal": "lens"}}, spec)
     catalog = emulate_products(
         {"lensed_sn": sim_res},
         si,

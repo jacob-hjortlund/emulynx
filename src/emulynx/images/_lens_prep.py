@@ -30,6 +30,8 @@ def _validate_token(val: Any, *, name: str, hint: str = "") -> str:
 def _validate_col_ref(val: Any, *, key: str, system_node: str | None) -> str:
     """Validate one mapping value as ``'<node>.<col>'`` or short ``'<col>'``."""
     col = _validate_token(val, name=f"LensSpec lens_parameters[{key!r}]", hint=_NO_DAG_HINT)
+    if "*" in col:
+        raise ValueError(f"Wildcard '*' is forbidden in lens_parameters[{key!r}], got {col!r}.")
     node_part, sep, col_part = col.partition(".")
     if sep:
         if not node_part or not col_part or "." in col_part:
