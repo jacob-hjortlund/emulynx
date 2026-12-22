@@ -462,7 +462,7 @@ class _SceneTemplateCache:
     accumulators: dict[str, _BandAccumulator] = field(default_factory=dict)
     selection_cache: dict[str, Any] = field(default_factory=dict)
     _band_var_zp: dict[str, _F64Pair] = field(default_factory=dict)
-    _band_astro: dict[tuple[str, float, int], _F64Pair] = field(default_factory=dict)
+    _band_astro: dict[str, _F64Pair] = field(default_factory=dict)
 
     @classmethod
     def from_workspace(cls, work: Workspace) -> _SceneTemplateCache:
@@ -521,8 +521,7 @@ class _SceneTemplateCache:
             self._band_var_zp[band] = var_zp
         if astrometric_error == 0.0:
             return var_zp[0], var_zp[1], None
-        key = (band, astrometric_error, cell_size_px)
-        err_pair = self._band_astro.get(key)
+        err_pair = self._band_astro.get(band)
         if err_pair is None:
             err_pair = cast(
                 _F64Pair,
@@ -536,7 +535,7 @@ class _SceneTemplateCache:
                     cell_size_px=cell_size_px,
                 ),
             )
-            self._band_astro[key] = err_pair
+            self._band_astro[band] = err_pair
         return var_zp[0], var_zp[1], err_pair
 
     def update_detected_history(self, history: SceneHistory) -> None:
@@ -660,8 +659,6 @@ def _accumulate_coadd_visits(
     native_scale = grid.native_pixel_scale
     if (
         prev is not None
-        and prev.template.astrometric_error == astrometric_error
-        and prev.template.cell_size_px == cell_size_px
         and selected_arr.size > prev.selected_obs_arr.size
         and np.array_equal(selected_arr[: prev.selected_obs_arr.size], prev.selected_obs_arr)
     ):
@@ -854,8 +851,9 @@ class CoaddTemplates(TemplatesStage):
             If ``work.visit`` is ``None`` or ``survey_info.obstable`` lacks valid grid
             metadata when ``static_light`` is ``None``.
         ValueError
-            If any selected visit has non-positive or non-finite background pixel variance
-            when invoked without prior :meth:`check_compatibility`.
+            If ``survey_info.obstable`` has invalid pixel-variance metadata for the
+            band's covering visits or any selected visit has non-positive or non-finite
+            background pixel variance when invoked without prior :meth:`check_compatibility`.
         """
         visit = work.visit
         if visit is None:
@@ -887,8 +885,6 @@ class CoaddTemplates(TemplatesStage):
         prev = cache.accumulators.get(band)
         if (
             prev is not None
-            and prev.template.astrometric_error == self.astrometric_error
-            and prev.template.cell_size_px == self.cell_size_px
             and selected_arr.size == prev.selected_obs_arr.size
             and np.array_equal(selected_arr, prev.selected_obs_arr)
         ):

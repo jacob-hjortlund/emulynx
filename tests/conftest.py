@@ -281,6 +281,7 @@ def make_workspace(
         obstable: ObsTable | None = _DEFAULT_OBSTABLE,
         extra_lifetimes: dict[str, Any] | None = None,
         stage_dir: Path | None = None,
+        stamp_size: int = 51,
         seed: int = 7,
     ) -> Workspace:
         if components is None:
@@ -316,7 +317,7 @@ def make_workspace(
             components=ct,
             survey_info=info,
             sampler=sampler,
-            stamp_size=51,
+            stamp_size=stamp_size,
             scene=SceneContext(scene_id=0, region=(0, 0)),
             product_lifetimes=lifetimes,
             stage_dir=stage_dir,
@@ -341,6 +342,72 @@ def _run_stage_in_workspace(work: Workspace, stage: Stage, stage_idx: int = 1) -
 def run_stage_in_workspace() -> Callable[..., None]:
     """Return a helper executing ``stage.run(work)`` inside its declared Workspace scope."""
     return _run_stage_in_workspace
+
+
+@pytest.fixture
+def make_template_runner(
+    make_workspace: Callable[..., Workspace], run_stage_in_workspace: Callable[..., None]
+) -> Callable[..., tuple[Workspace, Callable[..., Any]]]:
+    """Return a factory building a template-stage ``Workspace`` and ``run_visit`` helper."""
+
+    def _build(
+        survey_info: SurveyInfo,
+        *,
+        components: ComponentTable | None = None,
+        profile: Any = None,
+        static_light: Any = None,
+        stamp_size: int = 51,
+        seed: int = 7,
+    ) -> tuple[Workspace, Callable[..., Any]]:
+        from emulynx.images import Gaussian, UsePSF
+        from emulynx.images.templates import _COADD_CACHE_PRODUCT
+        from emulynx.stages import StaticLightStage
+
+        work = make_workspace(
+            components=components,
+            survey_info=survey_info,
+            extra_lifetimes={_COADD_CACHE_PRODUCT: "scene"},
+            stamp_size=stamp_size,
+            seed=seed,
+        )
+        run_stage_in_workspace(work, UsePSF(Gaussian() if profile is None else profile), stage_idx=0)
+        if static_light is None:
+            run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
+        else:
+            with work._stage_scope(
+                1, Stage(), reads=frozenset(), writes=frozenset({"static_light"}), nested_specs={}
+            ):
+                work["static_light"] = static_light
+        obs = survey_info.obstable
+
+        def _run_visit(stage: Stage, obs_idx: int, *, mjd: float | None = None) -> Any:
+            t = float(obs["time"].iloc[obs_idx]) if mjd is None else mjd
+            flt, raw_ps = obs["filter"], obs["pixel_scale"]
+            band = flt if isinstance(flt, str) else str(flt.iloc[obs_idx])
+            ps = (
+                float(raw_ps)
+                if isinstance(raw_ps, int | float | np.floating)
+                else float(raw_ps.iloc[obs_idx])
+            )
+            vc = VisitContext(
+                obs_idx=obs_idx,
+                mjd=t,
+                filter=band,
+                pixel_scale=ps,
+                rotation=0.0,
+                psf_sigma=None,
+                sigma_f=None,
+            )
+            work._set_visit(vc)
+            run_stage_in_workspace(work, stage, stage_idx=2)
+            with work._stage_scope(
+                3, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}
+            ):
+                return work["template"]
+
+        return work, _run_visit
+
+    return _build
 
 
 def _seed_batch_workspace(batch: BatchWorkspace, products: Mapping[str, Any]) -> None:

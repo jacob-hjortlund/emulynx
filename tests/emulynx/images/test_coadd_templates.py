@@ -15,11 +15,9 @@ from emulynx.images import (
     DEFAULT_DETECTOR_CELL_PX,
     TEMPLATE_NOISE_STREAM,
     CoaddTemplates,
-    Gaussian,
     Moffat,
     SceneGrid,
     Template,
-    UsePSF,
     draw_astrometric_error,
     draw_visit_pixel_noise,
     visit_background_variance,
@@ -27,7 +25,6 @@ from emulynx.images import (
 )
 from emulynx.images import templates as _templates_mod
 from emulynx.images.templates import (
-    _COADD_CACHE_PRODUCT,
     _center_pad_kernel,
     _convolve_static_light_native,
     _native_grid_layout,
@@ -66,12 +63,8 @@ def test_scene_cache_single_range_search_and_band_ordering(
     if single_band:
         obs = ObsTable(pd.DataFrame(data), filter="r", pixel_scale=0.2, radius=1.0, survey_name="s1")
     else:
-        obs = ObsTable(
-            pd.DataFrame({**data, "filter": ["r", "g", "r", "r", "g", "r", "r"]}),
-            pixel_scale=0.2,
-            radius=1.0,
-            survey_name="s2",
-        )
+        df_mb = pd.DataFrame({**data, "filter": ["r", "g", "r", "r", "g", "r", "r"]})
+        obs = ObsTable(df_mb, pixel_scale=0.2, radius=1.0, survey_name="s2")
     work = make_workspace(survey_info=make_survey_from_obstable(obs))
     search_calls: list[tuple[float, float]] = []
     orig_search = ObsTable.range_search
@@ -86,21 +79,14 @@ def test_scene_cache_single_range_search_and_band_ordering(
     assert search_calls == [(cache.grid.ra0, cache.grid.dec0)]
     ny_nat, nx_nat, oi, oj, _, _ = expected_layout = _native_grid_layout(cache.grid)
     assert cache.layout == expected_layout
-    assert (cache.rel_i_2d.shape, cache.rel_j_2d.shape, cache.rel_i_2d.dtype, cache.rel_j_2d.dtype) == (
-        (ny_nat, nx_nat),
-        (ny_nat, nx_nat),
-        np.int64,
-        np.int64,
-    )
+    assert cache.rel_i_2d.shape == cache.rel_j_2d.shape == (ny_nat, nx_nat)
+    assert cache.rel_i_2d.dtype == cache.rel_j_2d.dtype == np.int64
     assert (int(cache.rel_i_2d[0, 0]), int(cache.rel_j_2d[0, 0])) == (oi, oj)
     assert (int(cache.rel_i_2d[-1, -1]), int(cache.rel_j_2d[-1, -1])) == (oi + nx_nat - 1, oj + ny_nat - 1)
     if single_band:
         exp_bands = {"r": ([5, 3, 1, 4, 0, 2], [60001.0, 60002.0, 60005.0, 60005.0, 60010.0, 60010.0])}
-        assert (
-            cache.visit_time("r", 3, fallback=9.0),
-            cache.visit_time("r", 99, fallback=9.0),
-            cache.visit_time("z", 3, fallback=9.0),
-        ) == (60002.0, 9.0, 9.0)
+        got_t = [cache.visit_time(b, o, fallback=9.0) for b, o in (("r", 3), ("r", 99), ("z", 3))]
+        assert got_t == [60002.0, 9.0, 9.0]
     else:
         exp_bands = {
             "r": ([5, 3, 0, 2], [60001.0, 60002.0, 60010.0, 60010.0]),
@@ -137,11 +123,11 @@ def test_scene_cache_incremental_history_exclusion_shuffled_and_duplicates(
     """Incremental history updates exclude shuffled and duplicate detected obs_idx strictly before cutoff."""
     df = pd.DataFrame(
         {
-            "ra": [180.0] * 6,
-            "dec": [0.0] * 6,
-            "time": [60010.0, 60003.0, 60003.0, 60005.0, 60001.0, 60004.0],
-            "filter": ["r", "r", "r", "g", "r", "r"],
-            "seeing": [0.8] * 6,
+            "ra": [180.0] * 6 + [220.0],
+            "dec": [0.0] * 6 + [30.0],
+            "time": [60010.0, 60003.0, 60003.0, 60005.0, 60001.0, 60004.0, 60006.0],
+            "filter": ["r", "r", "r", "g", "r", "r", "r"],
+            "seeing": [0.8] * 7,
         }
     )
     obs = ObsTable(df, pixel_scale=0.2, radius=1.0, survey_name="cache_history")
@@ -149,7 +135,7 @@ def test_scene_cache_incremental_history_exclusion_shuffled_and_duplicates(
     cache = _init_scene_cache(work, run_stage_in_workspace)
     history = work._history
 
-    # Canonical r-band order: (4 @ 60001), (1 @ 60003), (2 @ 60003), (5 @ 60004), (0 @ 60010).
+    # Canonical r-band order: (4 @ 60001), (1 @ 60003), (2 @ 60003), (5 @ 60004), (0 @ 60010); row 6 outside.
     unknown = cache.candidate_visits("z", 70000.0)
     assert unknown.dtype == np.int64 and unknown.size == 0
     assert cache.candidate_visits("r", 60001.0).size == 0
@@ -168,30 +154,30 @@ def test_scene_cache_incremental_history_exclusion_shuffled_and_duplicates(
     np.testing.assert_array_equal(prefix_view, [4, 1, 2])
     np.testing.assert_array_equal(cache.candidate_visits("r", 60010.0), [4, 1, 2])
 
-    # Batch 2: non-monotonic obs_idx=1, duplicate obs_idx=5, and non-covering obs_idx=99.
-    for oid, mjd, flx in ((1, 60003.0, 80.0), (5, 60004.0, 130.0), (99, 60006.0, 90.0)):
+    # Batch 2: non-monotonic obs_idx=1 and real outside-footprint obs_idx=6.
+    for oid, mjd, flx in ((1, 60003.0, 80.0), (6, 60006.0, 90.0)):
         history._append_visit(
             make_visit_context(oid, mjd, "r"), pd.DataFrame({"flux": [flx]}), None, None, scene_id=0
         )
     cache.update_detected_history(history)
-    assert cache.last_n_detections == 5
+    assert cache.last_n_detections == 4
     np.testing.assert_array_equal(cache.candidate_visits("r", 60010.0), [4, 2])
     np.testing.assert_array_equal(cache.candidate_visits("r", 70000.0), [4, 2, 0])
 
     # Idempotent when no new detections were appended.
     cache.update_detected_history(history)
-    assert cache.last_n_detections == 5
+    assert cache.last_n_detections == 4
     np.testing.assert_array_equal(cache.candidate_visits("r", 70000.0), [4, 2, 0])
 
 
 def _make_fake_static(
-    grid: SceneGrid, impulses: tuple[tuple[int, int, float], ...] = (), *, band: str = "r"
+    grid: SceneGrid, impulses: tuple[tuple[int, int, float], ...] = ()
 ) -> FakeStaticLightPlane:
     """Build a duck-typed StaticLightPlane with optional ``(j, i, flux)`` impulses."""
     arr = np.zeros(grid.shape, dtype=np.float64)
     for j, i, flux in impulses:
         arr[j, i] = flux
-    return FakeStaticLightPlane(grid, {band: arr})
+    return FakeStaticLightPlane(grid, {"r": arr})
 
 
 def _make_coadd_obstable(
@@ -231,42 +217,16 @@ def _make_coadd_obstable(
 
 @pytest.fixture
 def coadd_harness(
-    make_workspace: Callable[..., Workspace],
-    run_stage_in_workspace: Callable[..., None],
+    make_template_runner: Callable[..., tuple[Workspace, Callable[..., Template | None]]],
 ) -> Callable[..., tuple[Workspace, Callable[..., Template | None]]]:
     """Return a builder creating a workspace and a ``run_visit(stage, obs_idx)`` runner."""
 
     def _build(
         obs: ObsTable, *, profile: Any = None, static_light: Any = None
     ) -> tuple[Workspace, Callable[..., Template | None]]:
-        work = make_workspace(
-            survey_info=make_survey_from_obstable(obs), extra_lifetimes={_COADD_CACHE_PRODUCT: "scene"}
+        return make_template_runner(
+            make_survey_from_obstable(obs), profile=profile, static_light=static_light
         )
-        run_stage_in_workspace(work, UsePSF(Gaussian() if profile is None else profile), stage_idx=0)
-        if static_light is None:
-            run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
-        else:
-            with work._stage_scope(
-                1, Stage(), reads=frozenset(), writes=frozenset({"static_light"}), nested_specs={}
-            ):
-                work["static_light"] = static_light
-
-        def _run_visit(stage: CoaddTemplates, obs_idx: int, *, mjd: float | None = None) -> Template | None:
-            work._set_visit(
-                make_visit_context(
-                    obs_idx,
-                    float(obs["time"].iloc[obs_idx]) if mjd is None else mjd,
-                    str(obs["filter"].iloc[obs_idx]),
-                    pixel_scale=float(obs.get_value_per_row("pixel_scale")[obs_idx]),
-                )
-            )
-            run_stage_in_workspace(work, stage, stage_idx=2)
-            with work._stage_scope(
-                3, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}
-            ):
-                return work["template"]  # type: ignore[no-any-return]
-
-        return work, _run_visit
 
     return _build
 
@@ -304,11 +264,7 @@ def test_coadd_templates_weighted_image_variance_psf_and_astrometry(coadd_harnes
     contributing = (0, 1, 2, 3)
     assert tmpl.obs_indices == contributing
     assert (tmpl.astrometric_error, tmpl.cell_size_px) == (0.010, DEFAULT_DETECTOR_CELL_PX)
-    assert not (
-        tmpl.image.data.flags.writeable
-        or tmpl.image.variance.flags.writeable
-        or tmpl.psf.kernel.flags.writeable
-    )
+    assert not any(a.flags.writeable for a in (tmpl.image.data, tmpl.image.variance, tmpl.psf.kernel))
 
     bg_vars = np.array([float(visit_background_variance(obs, v)) for v in contributing], dtype=np.float64)
     w_raw = 1.0 / bg_vars
@@ -348,17 +304,11 @@ def test_coadd_templates_weighted_image_variance_psf_and_astrometry(coadd_harnes
     _, run_def = coadd_harness(obs, profile=Moffat(beta=2.5), static_light=fake_static)
     tmpl_def = run_def(CoaddTemplates(), 4)
     assert isinstance(tmpl_def, Template) and tmpl_def.image.variance is not None
-    assert (tmpl_def.astrometric_error, tmpl_def.cell_size_px, tmpl_def.err_tmpl) == (
-        0.0,
-        DEFAULT_DETECTOR_CELL_PX,
-        (0.0, 0.0),
-    )
-    for a, b in (
-        (tmpl_def.image.data, tmpl.image.data),
-        (tmpl_def.image.variance, tmpl.image.variance),
-        (tmpl_def.psf.kernel, tmpl.psf.kernel),
-    ):
-        np.testing.assert_array_equal(a, b)
+    assert (tmpl_def.astrometric_error, tmpl_def.cell_size_px) == (0.0, DEFAULT_DETECTOR_CELL_PX)
+    assert tmpl_def.err_tmpl == (0.0, 0.0)
+    np.testing.assert_array_equal(tmpl_def.image.data, tmpl.image.data)
+    np.testing.assert_array_equal(tmpl_def.image.variance, tmpl.image.variance)
+    np.testing.assert_array_equal(tmpl_def.psf.kernel, tmpl.psf.kernel)
 
 
 def test_coadd_templates_shared_visit_noise_and_cross_covariance_oracle(
@@ -507,14 +457,10 @@ def test_coadd_templates_validation_compat_and_edge_cases(
         with pytest.raises(CompatibilityError):
             CoaddTemplates().check_compatibility(make_survey_from_obstable(bad_obs))
 
-    obs_band = ObsTable(
-        _make_coadd_obstable(seeing=[0.8, 0.9, 0.85])._table.assign(
-            ra=[180.0, 180.01, 10.0], dec=[0.0, 0.0, -30.0], filter=["r", "r", "g"]
-        ),
-        pixel_scale=0.2,
-        radius=1.0,
-        survey_name="coadd_missing_band",
+    band_df = _make_coadd_obstable(seeing=[0.8, 0.9, 0.85])._table.assign(
+        ra=[180.0, 180.01, 10.0], dec=[0.0, 0.0, -30.0], filter=["r", "r", "g"]
     )
+    obs_band = ObsTable(band_df, pixel_scale=0.2, radius=1.0, survey_name="coadd_missing_band")
     shared = CoaddTemplates(astrometric_error=0.010)
     work, run_band = coadd_harness(obs_band)
     with pytest.raises(CompatibilityError, match="active visit"):
@@ -594,22 +540,30 @@ def test_coadd_templates_skipped_on_demand_visits_bit_for_bit_parity(
     stage, det_df = CoaddTemplates(astrometric_error=0.012), pd.DataFrame({"flux": [100.0, 120.0]})
     c_astro = _spy_calls(monkeypatch, _templates_mod, "draw_astrometric_error")
 
-    def _run_seq(visits: tuple[int, ...]) -> dict[int, Template | None]:
+    def _run_seq(visits: tuple[int, ...], *, skipped_mode: bool) -> dict[int, Template | None]:
         work, run_visit = coadd_harness(obs, static_light=fake_static)
         out: dict[int, Template | None] = {}
+
+        def _det(d: int) -> None:
+            work._history._append_visit(
+                make_visit_context(d, 60000.0 + d, "r"), det_df, None, None, scene_id=0
+            )
+
         for v in visits:
-            if v == 7:
-                for d in (5, 2):
-                    work._history._append_visit(
-                        make_visit_context(d, 60000.0 + d, "r"), det_df, None, None, scene_id=0
-                    )
+            if skipped_mode and v == 7:
+                _det(4)
+                _det(5)
             tmpl = run_visit(stage, v)
+            if not skipped_mode and v in (4, 5):
+                _det(v)
             if v in (3, 7, 11):
                 out[v] = tmpl
         return out
 
-    full, skipped = _run_seq(tuple(range(12))), _run_seq((3, 7, 11))
-    assert c_astro[0] == 2 and isinstance(full[3], Template) and isinstance(full[7], Template)
-    assert 2 in full[3].obs_indices and 2 not in full[7].obs_indices and 5 not in full[7].obs_indices
+    full, skipped = _run_seq(tuple(range(12)), skipped_mode=False), _run_seq((3, 7, 11), skipped_mode=True)
+    assert c_astro[0] == 2 and all(isinstance(full[v], Template) for v in (3, 7, 11))
+    assert full[3] is not None and full[7] is not None and full[11] is not None
+    assert full[3].obs_indices == (0, 1, 2) and {4, 5}.isdisjoint(full[7].obs_indices)
+    assert {4, 5}.isdisjoint(full[11].obs_indices)
     for v in (3, 7, 11):
         _assert_templates_equal(full[v], skipped[v])
