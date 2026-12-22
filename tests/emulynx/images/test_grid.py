@@ -276,7 +276,7 @@ def test_build_scene_grid_geometry_fft_smoothness_and_uniform_scale(
         assert sign * p_fwd.dec0 > 89.985 and p_native < 2000
 
     empty_ct = build_component_table({"obj": make_nested_frame([])}, survey_idx=0)
-    with pytest.raises(ValueError, match="non-empty"):
+    with pytest.raises(ValueError, match="at least one"):
         build_scene_grid(empty_ct, info)
     with pytest.raises(TypeError):
         build_scene_grid(ct, info, stamp_size=False)

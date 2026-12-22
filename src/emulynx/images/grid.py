@@ -81,12 +81,10 @@ def _coerce_finite_pair(
 
 
 def _validate_unit_slice(slc: slice, length: int, *, name: str) -> tuple[int, int]:
-    """Validate a non-empty unit-step slice against axis ``length`` and return ``(start, stop)``."""
+    """Validate a unit-step slice against axis ``length`` and return ``(start, stop)``."""
     if slc.step not in (None, 1):
         raise ValueError(f"{name} must have unit step (None or 1), got step={slc.step!r}.")
     start, stop, _ = slc.indices(length)
-    if stop <= start:
-        raise ValueError(f"{name} must select at least one pixel, got {slc!r} for length {length}.")
     return start, stop
 
 
@@ -524,8 +522,6 @@ def build_scene_grid(
     CompatibilityError
         If ``survey_info.obstable`` lacks valid uniform ``pixel_scale`` or PSF metadata.
     """
-    if components.components.empty:
-        raise ValueError("build_scene_grid requires a non-empty ComponentTable.")
     resolved_stamp_size = (
         None if stamp_size is None else require_int(stamp_size, name="stamp_size", min_val=1)
     )

@@ -131,13 +131,6 @@ def _imported_module_names(node: ast.AST) -> list[str]:
     return []
 
 
-def _matches_any_package(mod_name: str, packages: tuple[str, ...]) -> str | None:
-    for pkg in packages:
-        if mod_name == pkg or mod_name.startswith(f"{pkg}."):
-            return pkg
-    return None
-
-
 def _iter_module_scope_nodes(stmts: list[ast.stmt]) -> list[ast.AST]:
     visited: list[ast.AST] = []
     stack: list[ast.AST] = list(stmts)
@@ -201,8 +194,8 @@ def test_images_optional_imports_isolated_and_deps_declared() -> None:
             scope = "Direct"
         for node in nodes:
             for mod_name in _imported_module_names(node):
-                matched = _matches_any_package(mod_name, _IMAGES_OPTIONAL_PACKAGES)
-                assert matched is None, f"{scope} {matched} import forbidden in {py_path}"
+                root = mod_name.partition(".")[0]
+                assert root not in _IMAGES_OPTIONAL_PACKAGES, f"{scope} {root} import forbidden in {py_path}"
 
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     deps = pyproject["project"]["dependencies"]
@@ -222,25 +215,14 @@ def test_images_optional_imports_isolated_and_deps_declared() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    ("helper_name", "pkg_name"),
-    [
-        ("import_astrophot", "astrophot"),
-        ("import_torch", "torch"),
-        ("import_caustics", "caustics"),
-        ("import_caskade", "caskade"),
-        ("import_cloudpickle", "cloudpickle"),
-    ],
-)
-def test_optional_import_error_messages(
-    monkeypatch: pytest.MonkeyPatch, helper_name: str, pkg_name: str
-) -> None:
+@pytest.mark.parametrize("pkg_name", _IMAGES_OPTIONAL_PACKAGES)
+def test_optional_import_error_messages(monkeypatch: pytest.MonkeyPatch, pkg_name: str) -> None:
     """Each lazy loader wraps missing top-level imports without masking transitive errors."""
     from emulynx.images import _optional
 
     monkeypatch.setitem(sys.modules, pkg_name, None)
     with pytest.raises(ImportError, match=r"pip install 'emulynx\[images\]'") as exc_info:
-        getattr(_optional, helper_name)()
+        getattr(_optional, f"import_{pkg_name}")()
     assert pkg_name in str(exc_info.value)
 
 
