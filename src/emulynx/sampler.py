@@ -406,6 +406,17 @@ def _read_obstable_mapping_floats(
     )
 
 
+def _check_obs_idx_bounds(
+    idx_arr: NDArray[np.int64],
+    n_obs: int,
+    *,
+    exc_type: type[Exception] = IndexError,
+) -> None:
+    """Raise ``exc_type`` if any index in ``idx_arr`` falls outside ``[0, n_obs)``."""
+    if idx_arr.size > 0 and (int(idx_arr.min()) < 0 or int(idx_arr.max()) >= n_obs):
+        raise exc_type(f"obs_idx values must lie in [0, {n_obs}).")
+
+
 @overload
 def _resolve_obstable_column_values(
     obstable: ObsTable,
@@ -415,7 +426,6 @@ def _resolve_obstable_column_values(
     min_val: float | None = ...,
     strict_min: bool = ...,
     default: float | None = ...,
-    validate_idx: bool = ...,
 ) -> NDArray[np.float64]: ...
 
 
@@ -428,7 +438,6 @@ def _resolve_obstable_column_values(
     min_val: float | None = ...,
     strict_min: bool = ...,
     default: float | None = ...,
-    validate_idx: bool = ...,
 ) -> float | NDArray[np.float64]: ...
 
 
@@ -440,17 +449,9 @@ def _resolve_obstable_column_values(
     min_val: float | None = None,
     strict_min: bool = False,
     default: float | None = None,
-    validate_idx: bool = True,
 ) -> float | NDArray[np.float64]:
     """Resolve validated ``float64`` values for ``col_name`` as a scalar (full table) or 1D array."""
     n_obs = len(obstable)
-    if (
-        idx_arr is not None
-        and validate_idx
-        and idx_arr.size > 0
-        and (int(idx_arr.min()) < 0 or int(idx_arr.max()) >= n_obs)
-    ):
-        raise IndexError(f"obs_idx values must lie in [0, {n_obs}).")
     if col_name not in obstable:
         if default is None:
             raise KeyError(col_name)
@@ -500,6 +501,7 @@ def _read_obstable_floats(
 ) -> NDArray[np.float64]:
     """Read and validate finite ``float64`` visit values for ``col_name``."""
     idx_arr = coerce_int64_array(idx, name="obs_idx", ndim=1)
+    _check_obs_idx_bounds(idx_arr, len(obstable))
     return _resolve_obstable_column_values(
         obstable, col_name, idx_arr, min_val=min_val, strict_min=strict_min, default=default
     )
@@ -514,19 +516,17 @@ def _read_obstable_positive_floats(
 
 def _compute_psf_sigma_validated(obstable: ObsTable, idx: NDArray[np.int64]) -> NDArray[np.float64]:
     """Compute Gaussian PSF width ``sigma`` [arcsec] for pre-validated 1D ``int64`` indices."""
-    n_obs = len(obstable)
-    if idx.size > 0 and (int(np.min(idx)) < 0 or int(np.max(idx)) >= n_obs):
-        raise ValueError(f"obs_idx values must lie in [0, {n_obs}).")
+    _check_obs_idx_bounds(idx, len(obstable), exc_type=ValueError)
     if "psf_footprint" in obstable:
         if "pixel_scale" not in obstable:
             raise ValueError(
                 "ObsTable has 'psf_footprint' but is missing 'pixel_scale' needed to compute PSF sigma."
             )
-        area = _read_obstable_positive_floats(obstable, "psf_footprint", idx)
-        scale = _read_obstable_positive_floats(obstable, "pixel_scale", idx)
+        area = _resolve_obstable_column_values(obstable, "psf_footprint", idx, min_val=0.0, strict_min=True)
+        scale = _resolve_obstable_column_values(obstable, "pixel_scale", idx, min_val=0.0, strict_min=True)
         return np.asarray(scale * np.sqrt(area / (4.0 * np.pi)), dtype=np.float64)
     if "seeing" in obstable:
-        fwhm = _read_obstable_positive_floats(obstable, "seeing", idx)
+        fwhm = _resolve_obstable_column_values(obstable, "seeing", idx, min_val=0.0, strict_min=True)
         return np.asarray(fwhm * FWHM_TO_SIGMA, dtype=np.float64)
     raise ValueError(
         "ObsTable must provide either ('psf_footprint' and 'pixel_scale') or 'seeing' to compute PSF sigma."

@@ -8,7 +8,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from .._validation import coerce_float64_array, coerce_int64_array, require_int
 from ..exceptions import CompatibilityError
-from ..sampler import _resolve_obstable_column_values
+from ..sampler import _check_obs_idx_bounds, _resolve_obstable_column_values
 
 __all__ = [
     "check_pixel_variance_compatibility",
@@ -22,54 +22,17 @@ def _exposure_count_col(obstable: ObsTable) -> str:
     return "nexposure" if "nexposure" in obstable else "exposure_count"
 
 
-def _resolve_compat_col(
-    obstable: ObsTable,
-    col_name: str,
-    *,
-    survey_name: str,
-    min_val: float,
-    strict_min: bool,
-    default: float | None = None,
-) -> float | NDArray[np.float64]:
-    """Resolve one full-table column or scalar for variance compatibility checks."""
-    try:
-        return _resolve_obstable_column_values(
-            obstable,
-            col_name,
-            None,
-            min_val=min_val,
-            strict_min=strict_min,
-            default=default,
-            validate_idx=False,
-        )
-    except (KeyError, ValueError, TypeError) as exc:
-        raise CompatibilityError(
-            f"Survey '{survey_name}' ObsTable invalid or missing column {col_name!r}: {exc}"
-        ) from exc
-
-
-def _visit_bg_variance_and_zp(
-    obstable: ObsTable, idx: NDArray[np.int64]
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Return ``(bg_var, zp)`` arrays [nJy^2, nJy/e-] for pre-validated 1D visit indices."""
-    n_obs = len(obstable)
-    if idx.size > 0 and (int(idx.min()) < 0 or int(idx.max()) >= n_obs):
-        raise IndexError(f"obs_idx values must lie in [0, {n_obs}).")
-    zp = _resolve_obstable_column_values(
-        obstable, "zp", idx, min_val=0.0, strict_min=True, validate_idx=False
-    )
-    sky_bg_e = _resolve_obstable_column_values(
-        obstable, "sky_bg_e", idx, min_val=0.0, strict_min=False, validate_idx=False
-    )
-    read_noise = _resolve_obstable_column_values(
-        obstable, "read_noise", idx, min_val=0.0, strict_min=False, validate_idx=False
-    )
+def _resolve_bg_var_and_zp(
+    obstable: ObsTable, idx: NDArray[np.int64] | None
+) -> tuple[float | NDArray[np.float64], float | NDArray[np.float64]]:
+    """Resolve ``(bg_var, zp)`` for full ``obstable`` (``None``) or pre-validated 1D indices."""
+    zp = _resolve_obstable_column_values(obstable, "zp", idx, min_val=0.0, strict_min=True)
+    sky_bg_e = _resolve_obstable_column_values(obstable, "sky_bg_e", idx, min_val=0.0, strict_min=False)
+    read_noise = _resolve_obstable_column_values(obstable, "read_noise", idx, min_val=0.0, strict_min=False)
     dark_current = _resolve_obstable_column_values(
-        obstable, "dark_current", idx, min_val=0.0, strict_min=False, validate_idx=False
+        obstable, "dark_current", idx, min_val=0.0, strict_min=False
     )
-    exptime = _resolve_obstable_column_values(
-        obstable, "exptime", idx, min_val=0.0, strict_min=False, validate_idx=False
-    )
+    exptime = _resolve_obstable_column_values(obstable, "exptime", idx, min_val=0.0, strict_min=False)
     n_exp = _resolve_obstable_column_values(
         obstable,
         _exposure_count_col(obstable),
@@ -77,13 +40,18 @@ def _visit_bg_variance_and_zp(
         min_val=0.0,
         strict_min=True,
         default=1.0,
-        validate_idx=False,
     )
-    bg_var = np.asarray(
-        (sky_bg_e + read_noise * read_noise * n_exp + dark_current * exptime) * (zp * zp),
-        dtype=np.float64,
-    )
+    bg_var = (sky_bg_e + read_noise * read_noise * n_exp + dark_current * exptime) * (zp * zp)
     return bg_var, zp
+
+
+def _visit_bg_variance_and_zp(
+    obstable: ObsTable, idx: NDArray[np.int64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return ``(bg_var, zp)`` arrays [nJy^2, nJy/e-] for pre-validated 1D visit indices."""
+    _check_obs_idx_bounds(idx, len(obstable))
+    bg_var, zp = _resolve_bg_var_and_zp(obstable, idx)
+    return np.asarray(bg_var, dtype=np.float64), np.asarray(zp, dtype=np.float64)
 
 
 def check_pixel_variance_compatibility(obstable: ObsTable, *, survey_name: str) -> None:
@@ -93,7 +61,7 @@ def check_pixel_variance_compatibility(obstable: ObsTable, *, survey_name: str) 
     non-negative ``sky_bg_e`` [e- / pixel], ``read_noise`` [e- / pixel / exposure],
     ``dark_current`` [e- / pixel / s], and ``exptime`` [s], optional strictly positive
     ``nexposure`` (or ``exposure_count`` fallback; default ``1.0``), and strictly positive
-    finite background pixel variance on every visit. Does not require ``noise_model``,
+    background pixel variance on every visit. Does not require ``noise_model``,
     ``psf_footprint``, or ``zp_err_mag``.
 
     Parameters
@@ -107,36 +75,22 @@ def check_pixel_variance_compatibility(obstable: ObsTable, *, survey_name: str) 
     ------
     CompatibilityError
         If ``obstable`` is empty, lacks any required metadata, has invalid values,
-        or yields non-positive or non-finite background variance for any visit.
+        or yields non-positive background variance for any visit.
     """
     if len(obstable) == 0:
         raise CompatibilityError(
             f"Survey '{survey_name}' ObsTable is empty; cannot validate pixel variance metadata."
         )
-    zp = _resolve_compat_col(obstable, "zp", survey_name=survey_name, min_val=0.0, strict_min=True)
-    sky_bg_e = _resolve_compat_col(
-        obstable, "sky_bg_e", survey_name=survey_name, min_val=0.0, strict_min=False
-    )
-    read_noise = _resolve_compat_col(
-        obstable, "read_noise", survey_name=survey_name, min_val=0.0, strict_min=False
-    )
-    dark_current = _resolve_compat_col(
-        obstable, "dark_current", survey_name=survey_name, min_val=0.0, strict_min=False
-    )
-    exptime = _resolve_compat_col(obstable, "exptime", survey_name=survey_name, min_val=0.0, strict_min=False)
-    n_exp = _resolve_compat_col(
-        obstable,
-        _exposure_count_col(obstable),
-        survey_name=survey_name,
-        min_val=0.0,
-        strict_min=True,
-        default=1.0,
-    )
-    with np.errstate(over="ignore", invalid="ignore"):
-        bg_var = (sky_bg_e + read_noise * read_noise * n_exp + dark_current * exptime) * (zp * zp)
-    if not (bool(np.all(np.isfinite(bg_var))) and bool(np.all(bg_var > 0.0))):
+    try:
+        bg_var, _ = _resolve_bg_var_and_zp(obstable, None)
+    except (KeyError, ValueError, TypeError) as exc:
+        detail = f"missing column {exc.args[0]!r}" if isinstance(exc, KeyError) and exc.args else str(exc)
         raise CompatibilityError(
-            f"Survey '{survey_name}' ObsTable yields non-positive or non-finite background pixel variance."
+            f"Survey '{survey_name}' ObsTable invalid or missing pixel variance metadata: {detail}"
+        ) from exc
+    if not bool(np.all(bg_var > 0.0)):
+        raise CompatibilityError(
+            f"Survey '{survey_name}' ObsTable yields non-positive background pixel variance."
         )
 
 

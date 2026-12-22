@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
-from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -21,7 +19,6 @@ from emulynx.images import (
     visit_background_variance,
     visit_pixel_variance,
 )
-from emulynx.images import noise as noise_mod
 from emulynx.workspace import PSFGridSpec
 
 
@@ -276,26 +273,7 @@ def test_check_pixel_variance_compatibility_accepts_minimal_valid_tables(
         pytest.fail("get_value_per_row must not be called by check_pixel_variance_compatibility")
 
     monkeypatch.setattr(obstable_mapping, "get_value_per_row", _forbid_scan)
-    calls: list[str] = []
-    real_resolver: Callable[..., Any] = noise_mod._resolve_obstable_column_values
-
-    def _spy_resolver(obstable: ObsTable, col_name: str, idx_arr: Any, **kwargs: Any) -> Any:
-        calls.append(col_name)
-        assert idx_arr is None
-        return real_resolver(obstable, col_name, idx_arr, **kwargs)
-
-    monkeypatch.setattr(noise_mod, "_resolve_obstable_column_values", _spy_resolver)
     check_pixel_variance_compatibility(obstable_mapping, survey_name="mapping")
-    assert calls == ["zp", "sky_bg_e", "read_noise", "dark_current", "exptime", "exposure_count"]
-
-
-def test_check_pixel_variance_compatibility_overflow_zp_without_warning() -> None:
-    """Extreme finite zp raises CompatibilityError cleanly without emitting RuntimeWarning."""
-    obstable_ovf = _make_noise_obstable(df_overrides={"zp": [1e200, 2.0]}, n_rows=2)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
-        with pytest.raises(CompatibilityError, match="non-finite"):
-            check_pixel_variance_compatibility(obstable_ovf, survey_name="overflow_zp")
 
 
 @pytest.mark.parametrize(

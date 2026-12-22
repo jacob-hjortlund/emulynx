@@ -798,21 +798,11 @@ def test_read_obstable_floats_vectorized_mapping_categorical_and_object(
             _read_obstable_floats(obs_na, "band_val", [0, 1])
 
     # Non-Series/non-str filter and unsupported column type raise TypeError (no fallback scan).
-    class _BadTypeTable:
-        def __len__(self) -> int:
-            return 2
-
-        def __contains__(self, key: str) -> bool:
-            return key in {"filter", "band_val", "weird_col"}
-
-        def __getitem__(self, key: str) -> object:
-            return {"filter": 123, "band_val": band_map, "weird_col": [1.0, 2.0]}[key]
-
-    bad_tbl = _BadTypeTable()
+    bad_tbl = ObsTable(base.iloc[:2], filter=123, band_val=band_map, weird_col=[1.0, 2.0])
     with pytest.raises(TypeError, match="filter"):
-        _read_obstable_floats(bad_tbl, "band_val", [0, 1])  # type: ignore[arg-type]
+        _read_obstable_floats(bad_tbl, "band_val", [0, 1])
     with pytest.raises(TypeError, match="weird_col"):
-        _read_obstable_floats(bad_tbl, "weird_col", [0, 1])  # type: ignore[arg-type]
+        _read_obstable_floats(bad_tbl, "weird_col", [0, 1])
 
 
 def test_hash_validated_coords_equal_shape_fast_path_parity() -> None:
