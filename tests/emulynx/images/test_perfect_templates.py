@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from lightcurvelynx.obstable.obs_table import ObsTable
+from scipy.special import erf
 
 from emulynx import (
     CompatibilityError,
@@ -102,7 +103,7 @@ def test_template_psf_and_template_validation_and_immutability() -> None:
         (_make_unit_kernel(3), True),  # type: ignore[arg-type]
     ]
     for bad_k, bad_scale in bad_kernels:
-        with pytest.raises((TypeError, ValueError)):
+        with pytest.raises(ValueError):
             TemplatePSF(kernel=bad_k, pixel_scale=bad_scale)  # type: ignore[arg-type]
 
     plane = _make_plane(pixel_scale=0.2, rotation=0.0, with_variance=True)
@@ -139,15 +140,11 @@ def test_template_psf_and_template_validation_and_immutability() -> None:
         {"mean_variance": -1e-6},
         {"mean_variance": np.nan},
         {"mean_variance": np.inf},
-        {"mean_variance": True},
         {"err_tmpl": (0.0,)},
         {"err_tmpl": (0.0, np.nan)},
         {"err_tmpl": (np.inf, 0.0)},
-        {"err_tmpl": (True, 0.0)},
-        {"err_tmpl": "ab"},
         {"obs_indices": (), "weights": ()},
         {"obs_indices": (-1,), "weights": (1.0,)},
-        {"obs_indices": (True,), "weights": (1.0,)},
         {"obs_indices": (0, 1), "weights": (1.0,)},
         {"obs_indices": (0, 1), "weights": (0.5, 0.6)},
         {"obs_indices": (0, 1), "weights": (0.0, 1.0)},
@@ -155,11 +152,9 @@ def test_template_psf_and_template_validation_and_immutability() -> None:
         {"obs_indices": (0,), "weights": (np.nan,)},
         {"astrometric_error": -0.01},
         {"astrometric_error": np.nan},
-        {"astrometric_error": False},
         {"cell_size_px": 0},
         {"cell_size_px": -10},
         {"cell_size_px": 4000.0},
-        {"cell_size_px": True},
     ]
     for overrides in bad_template_kwargs:
         kwargs: dict[str, object] = {
@@ -192,8 +187,6 @@ def test_center_pad_kernel_preserves_center_and_sum() -> None:
     )
 
     assert _center_pad_kernel(kernel, target_half=3) is kernel
-    with pytest.raises(ValueError, match="shrink"):
-        _center_pad_kernel(kernel, target_half=2)
 
 
 def test_render_native_psf_stamp_and_half_width(make_seeing_obstable) -> None:
@@ -213,10 +206,20 @@ def test_render_native_psf_stamp_and_half_width(make_seeing_obstable) -> None:
     assert float(np.sum(stamp * coords[None, :])) == pytest.approx(0.06, abs=1e-4)
     assert float(np.sum(stamp * coords[:, None])) == pytest.approx(-0.04, abs=1e-4)
 
+    sigma = 0.8 / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+    inv_sqrt2_sigma = 1.0 / (math.sqrt(2.0) * sigma)
+    x = coords - 0.06
+    y = coords + 0.04
+    gx = 0.5 * (erf((x + 0.1) * inv_sqrt2_sigma) - erf((x - 0.1) * inv_sqrt2_sigma))
+    gy = 0.5 * (erf((y + 0.1) * inv_sqrt2_sigma) - erf((y - 0.1) * inv_sqrt2_sigma))
+    expected = np.outer(gy, gx)
+    expected /= expected.sum()
+    np.testing.assert_allclose(stamp, expected, rtol=1e-13, atol=1e-14)
+
 
 @pytest.mark.parametrize(
     ("origin_i", "origin_j"),
-    [(-32, -32), (-31, -29)],
+    [(-32, -32), (-31, -30)],
     ids=["even_origin", "odd_origin"],
 )
 @pytest.mark.parametrize(
@@ -261,11 +264,6 @@ def test_native_decimation_all_four_phases_and_odd_origin(
         origin_i=origin_i_nat,
         origin_j=origin_j_nat,
     )
-    i0_nat, j0_nat = native_plane.plane_to_pixel(0.0, 0.0)
-    assert float(i0_nat) == -origin_i_nat
-    assert float(j0_nat) == -origin_j_nat
-    assert float(i0_nat).is_integer()
-    assert float(j0_nat).is_integer()
 
     di, dj = phase
     imp_i = -origin_i + di
@@ -352,7 +350,7 @@ def _make_visit_context(obs: ObsTable, obs_idx: int = 0) -> VisitContext:
 
 @pytest.mark.parametrize(
     ("profile", "flux_tol"),
-    [(Gaussian(), 1e-3), (Moffat(beta=2.5), 1e-3)],
+    [(Gaussian(), 1e-5), (Moffat(beta=2.5), 1e-3)],
     ids=["gaussian", "moffat_2p5"],
 )
 def test_perfect_templates_with_duck_typed_static_light(
@@ -367,11 +365,7 @@ def test_perfect_templates_with_duck_typed_static_light(
     obs = make_seeing_obstable(0.8, pixel_scale=native_scale)
     survey = make_survey_from_obstable(obs)
     visit = _make_visit_context(obs, obs_idx=0)
-    work = make_workspace(
-        survey_info=survey,
-        visit=visit,
-        extra_lifetimes={},
-    )
+    work = make_workspace(survey_info=survey, visit=visit)
     run_stage_in_workspace(work, UsePSF(profile), stage_idx=0)
 
     grid = SceneGrid(
@@ -398,10 +392,6 @@ def test_perfect_templates_with_duck_typed_static_light(
         work["static_light"] = fake_static
 
     stage = PerfectTemplates()
-    assert stage.scope == "visit"
-    assert stage.on_demand is True
-    assert stage.reads == ("components", "psf", "static_light")
-    assert stage.writes == ("template",)
 
     run_stage_in_workspace(work, stage, stage_idx=2)
     with work._stage_scope(

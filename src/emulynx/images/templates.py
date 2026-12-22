@@ -16,6 +16,7 @@ from ..exceptions import CompatibilityError
 from ..stages import StageScope, TemplatesStage
 from ..workspace import ProductSpec, PSFGridSpec, PSFModel, Workspace
 from .grid import (
+    _UNIFORM_SCALE_RTOL,
     PSF_SUPPORT_SIGMA_MULTIPLIER,
     ImagePlane,
     SceneGrid,
@@ -31,7 +32,6 @@ __all__ = [
 ]
 
 _SUM_TOL: float = 1e-9
-_PIXEL_SCALE_RTOL: float = 1e-12
 
 
 @dataclass(frozen=True, eq=False)
@@ -49,12 +49,10 @@ class TemplatePSF:
 
     Raises
     ------
-    TypeError
-        If ``pixel_scale`` is boolean or non-numeric.
     ValueError
         If ``kernel`` is not 2D square odd-sized, contains booleans or non-finite values,
-        does not sum to ``1.0`` within ``1e-9``, or if ``pixel_scale`` is non-positive
-        or non-finite.
+        does not sum to ``1.0`` within ``1e-9``, or if ``pixel_scale`` is boolean,
+        non-numeric, non-positive, or non-finite.
     """
 
     kernel: NDArray[np.float64]
@@ -63,12 +61,7 @@ class TemplatePSF:
     def __post_init__(self) -> None:
         _set = object.__setattr__
         kernel_arr = np.array(coerce_float64_array(self.kernel, name="kernel"), dtype=np.float64, copy=True)
-        if (
-            kernel_arr.ndim != 2
-            or kernel_arr.shape[0] != kernel_arr.shape[1]
-            or kernel_arr.shape[0] < 1
-            or kernel_arr.shape[0] % 2 == 0
-        ):
+        if kernel_arr.ndim != 2 or kernel_arr.shape[0] != kernel_arr.shape[1] or kernel_arr.shape[0] % 2 == 0:
             raise ValueError(f"TemplatePSF kernel must be 2D square odd-sized, got shape {kernel_arr.shape}.")
         if not bool(np.all(np.isfinite(kernel_arr))):
             raise ValueError("TemplatePSF kernel entries must be finite.")
@@ -148,7 +141,7 @@ class Template:
         if self.image.variance is None:
             raise ValueError("Template image must carry a non-None variance array.")
         if not math.isclose(
-            self.image.pixel_scale, self.psf.pixel_scale, rel_tol=_PIXEL_SCALE_RTOL, abs_tol=0.0
+            self.image.pixel_scale, self.psf.pixel_scale, rel_tol=_UNIFORM_SCALE_RTOL, abs_tol=0.0
         ):
             raise ValueError(
                 f"Template image pixel_scale ({self.image.pixel_scale}) does not match "
@@ -159,7 +152,7 @@ class Template:
             "mean_variance",
             require_float(self.mean_variance, name="mean_variance", min_val=0.0, strict_min=False),
         )
-        if isinstance(self.err_tmpl, str | bytes) or len(self.err_tmpl) != 2:
+        if len(self.err_tmpl) != 2:
             raise ValueError("err_tmpl must be a 2-tuple (d_east_arcsec, d_north_arcsec).")
         _set(
             self,
@@ -169,8 +162,6 @@ class Template:
                 require_float(self.err_tmpl[1], name="err_tmpl[1]"),
             ),
         )
-        if isinstance(self.obs_indices, str | bytes) or isinstance(self.weights, str | bytes):
-            raise ValueError("obs_indices and weights must be tuples of indices and positive floats.")
         obs_tuple = tuple(require_int(v, name="obs_indices element", min_val=0) for v in self.obs_indices)
         weight_tuple = tuple(
             require_float(w, name="weights element", min_val=0.0, strict_min=True) for w in self.weights
@@ -227,8 +218,6 @@ def _render_native_psf_stamp(
         dtype=np.float64,
     )
     total = float(stamp.sum())
-    if not math.isfinite(total) or total <= 0.0:
-        raise ValueError(f"Rendered PSF stamp for obs_idx={obs_idx} has invalid sum {total}.")
     return np.asarray(stamp / total, dtype=np.float64)
 
 
@@ -238,10 +227,6 @@ def _center_pad_kernel(kernel: NDArray[np.float64], target_half: int) -> NDArray
     cur_half = (cur_size - 1) // 2
     if target_half == cur_half:
         return kernel
-    if target_half < cur_half:
-        raise ValueError(
-            f"Cannot shrink kernel of half-width {cur_half} to smaller target_half {target_half}."
-        )
     target_size = 2 * target_half + 1
     out = np.zeros((target_size, target_size), dtype=np.float64)
     offset = target_half - cur_half
@@ -353,8 +338,6 @@ class PerfectTemplates(TemplatesStage):
         CompatibilityError
             If ``work.visit`` is ``None`` or ``survey_info.obstable`` lacks valid uniform
             grid metadata when ``static_light`` is ``None``.
-        ValueError
-            If the rendered native PSF stamp is non-finite or non-positive.
         """
         visit = work.visit
         if visit is None:
