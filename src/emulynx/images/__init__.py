@@ -11,6 +11,9 @@ if TYPE_CHECKING:
     from .grid import SceneGrid as SceneGrid
     from .grid import build_scene_grid as build_scene_grid
     from .grid import compute_scene_reference as compute_scene_reference
+    from .noise import check_pixel_variance_compatibility as check_pixel_variance_compatibility
+    from .noise import visit_background_variance as visit_background_variance
+    from .noise import visit_pixel_variance as visit_pixel_variance
     from .psf import Gaussian as Gaussian
     from .psf import Kolmogorov as Kolmogorov
     from .psf import Moffat as Moffat
@@ -36,8 +39,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "StaticLightPlane": ("._render", "StaticLightPlane"),
     "UsePSF": (".psf", "UsePSF"),
     "build_scene_grid": (".grid", "build_scene_grid"),
+    "check_pixel_variance_compatibility": (".noise", "check_pixel_variance_compatibility"),
     "compute_scene_reference": (".grid", "compute_scene_reference"),
     "psf_to_fourier": (".psf", "psf_to_fourier"),
+    "visit_background_variance": (".noise", "visit_background_variance"),
+    "visit_pixel_variance": (".noise", "visit_pixel_variance"),
 }
 
 __all__: list[str] = sorted(_LAZY_EXPORTS)
