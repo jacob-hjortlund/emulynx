@@ -11,7 +11,10 @@ if TYPE_CHECKING:
     from .grid import SceneGrid as SceneGrid
     from .grid import build_scene_grid as build_scene_grid
     from .grid import compute_scene_reference as compute_scene_reference
+    from .noise import SCIENCE_NOISE_STREAM as SCIENCE_NOISE_STREAM
+    from .noise import TEMPLATE_NOISE_STREAM as TEMPLATE_NOISE_STREAM
     from .noise import check_pixel_variance_compatibility as check_pixel_variance_compatibility
+    from .noise import draw_visit_pixel_noise as draw_visit_pixel_noise
     from .noise import visit_background_variance as visit_background_variance
     from .noise import visit_pixel_variance as visit_pixel_variance
     from .psf import Gaussian as Gaussian
@@ -34,13 +37,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "PSFProfile": (".psf", "PSFProfile"),
     "RadialPSF": (".psf", "RadialPSF"),
     "RadialPSFModel": (".psf", "RadialPSFModel"),
+    "SCIENCE_NOISE_STREAM": (".noise", "SCIENCE_NOISE_STREAM"),
     "SceneGrid": (".grid", "SceneGrid"),
     "StaticLight": (".static_light", "StaticLight"),
     "StaticLightPlane": ("._render", "StaticLightPlane"),
+    "TEMPLATE_NOISE_STREAM": (".noise", "TEMPLATE_NOISE_STREAM"),
     "UsePSF": (".psf", "UsePSF"),
     "build_scene_grid": (".grid", "build_scene_grid"),
     "check_pixel_variance_compatibility": (".noise", "check_pixel_variance_compatibility"),
     "compute_scene_reference": (".grid", "compute_scene_reference"),
+    "draw_visit_pixel_noise": (".noise", "draw_visit_pixel_noise"),
     "psf_to_fourier": (".psf", "psf_to_fourier"),
     "visit_background_variance": (".noise", "visit_background_variance"),
     "visit_pixel_variance": (".noise", "visit_pixel_variance"),

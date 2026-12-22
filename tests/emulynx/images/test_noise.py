@@ -14,11 +14,16 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 
 from emulynx.exceptions import CompatibilityError
 from emulynx.images import (
+    SCIENCE_NOISE_STREAM,
+    TEMPLATE_NOISE_STREAM,
     Gaussian,
+    ImagePlane,
     check_pixel_variance_compatibility,
+    draw_visit_pixel_noise,
     visit_background_variance,
     visit_pixel_variance,
 )
+from emulynx.sampler import KeyedSampler, rotate_tangent_to_frame
 from emulynx.workspace import PSFGridSpec
 
 
@@ -310,3 +315,160 @@ def test_check_pixel_variance_compatibility_rejects_invalid_tables(
     obstable = _make_noise_obstable(**kwargs)
     with pytest.raises(CompatibilityError, match=r".+"):
         check_pixel_variance_compatibility(obstable, survey_name=label)
+
+
+def _make_noise_plane(
+    *,
+    shape: tuple[int, int] = (64, 64),
+    ra0: float = 180.0,
+    dec0: float = 0.0,
+    rotation: float = 0.0,
+    pixel_scale: float = 0.2,
+    origin_i: int = 0,
+    origin_j: int = 0,
+) -> ImagePlane:
+    """Build a zero-filled ImagePlane for keyed visit pixel-noise tests."""
+    return ImagePlane(
+        data=np.zeros(shape, dtype=np.float64),
+        variance=None,
+        ra0=ra0,
+        dec0=dec0,
+        rotation=rotation,
+        pixel_scale=pixel_scale,
+        origin_i=origin_i,
+        origin_j=origin_j,
+    )
+
+
+def _make_noise_sampler(n_rows: int = 2, seed: int = 12345) -> KeyedSampler:
+    """Build a KeyedSampler backed by _make_noise_obstable."""
+    return KeyedSampler(seed=seed, survey_name="noise_test", obstable=_make_noise_obstable(n_rows=n_rows))
+
+
+@pytest.mark.parametrize("rotation", [0.0, 30.0, 45.0])
+def test_draw_visit_pixel_noise_white_and_collision_free(rotation: float) -> None:
+    """Keyed visit pixel noise is zero-mean unit-variance white noise with zero collisions."""
+    sampler = _make_noise_sampler(n_rows=2)
+    plane = _make_noise_plane(shape=(64, 64), ra0=180.01, dec0=0.005, rotation=rotation)
+
+    arr = draw_visit_pixel_noise(sampler, 0, plane)
+    assert arr.dtype == np.float64
+    assert arr.shape == (64, 64)
+    assert bool(np.all(np.isfinite(arr)))
+    assert abs(float(np.mean(arr))) < 0.08
+    assert abs(float(np.std(arr)) - 1.0) < 0.08
+    corr_x = float(np.corrcoef(arr[:, :-1].ravel(), arr[:, 1:].ravel())[0, 1])
+    corr_y = float(np.corrcoef(arr[:-1, :].ravel(), arr[1:, :].ravel())[0, 1])
+    assert abs(corr_x) < 0.08
+    assert abs(corr_y) < 0.08
+    assert np.unique(arr).size == arr.size
+
+
+@pytest.mark.parametrize("rotation", [0.0, 30.0])
+def test_draw_visit_pixel_noise_subplane_invariance(rotation: float) -> None:
+    """Subplane pixel noise is bit-for-bit identical to the matching slice of the full plane."""
+    sampler = _make_noise_sampler(n_rows=2)
+    plane = _make_noise_plane(
+        shape=(32, 32), ra0=180.01, dec0=-0.004, rotation=rotation, origin_i=-10, origin_j=-8
+    )
+    sub = plane.subplane(j_slice=slice(5, 21), i_slice=slice(7, 25))
+
+    full_noise = draw_visit_pixel_noise(sampler, 0, plane)
+    sub_noise = draw_visit_pixel_noise(sampler, 0, sub)
+    assert sub_noise.shape == (16, 18)
+    np.testing.assert_array_equal(sub_noise, full_noise[5:21, 7:25])
+
+
+@pytest.mark.parametrize("rotation", [30.0, 60.0])
+def test_draw_visit_pixel_noise_rotation_sign(rotation: float) -> None:
+    """Rotated lattice anchoring agrees with East-of-North rotate_tangent_to_frame."""
+    sampler = _make_noise_sampler(n_rows=1)
+    ra0, dec0, pixel_scale = 180.01, 0.006, 0.2
+    x_e, y_n = sampler.sky_to_tangent(ra0, dec0, 0)
+    x_p, y_p = rotate_tangent_to_frame(x_e, y_n, rotation)
+    base_i = int(np.floor(float(x_p) / pixel_scale + 0.5))
+    base_j = int(np.floor(float(y_p) / pixel_scale + 0.5))
+
+    shifted_plane = _make_noise_plane(
+        shape=(8, 8),
+        ra0=ra0,
+        dec0=dec0,
+        rotation=rotation,
+        pixel_scale=pixel_scale,
+        origin_i=-base_i,
+        origin_j=-base_j,
+    )
+    boresight_plane = _make_noise_plane(
+        shape=(8, 8), ra0=180.0, dec0=0.0, rotation=rotation, pixel_scale=pixel_scale
+    )
+    wrong_sign_plane = _make_noise_plane(
+        shape=(8, 8),
+        ra0=ra0,
+        dec0=dec0,
+        rotation=-rotation,
+        pixel_scale=pixel_scale,
+        origin_i=-base_i,
+        origin_j=-base_j,
+    )
+
+    np.testing.assert_array_equal(
+        draw_visit_pixel_noise(sampler, 0, shifted_plane),
+        draw_visit_pixel_noise(sampler, 0, boresight_plane),
+    )
+    assert not np.array_equal(
+        draw_visit_pixel_noise(sampler, 0, wrong_sign_plane),
+        draw_visit_pixel_noise(sampler, 0, boresight_plane),
+    )
+
+
+@pytest.mark.parametrize("rotation", [0.0, 30.0])
+def test_draw_visit_pixel_noise_stream_separation(rotation: float) -> None:
+    """Science and template streams are distinct reserved names with independent reproducible draws."""
+    assert SCIENCE_NOISE_STREAM != TEMPLATE_NOISE_STREAM
+    assert SCIENCE_NOISE_STREAM.startswith("emulynx.")
+    assert TEMPLATE_NOISE_STREAM.startswith("emulynx.")
+
+    sampler = _make_noise_sampler(n_rows=2)
+    plane = _make_noise_plane(shape=(64, 64), ra0=180.01, dec0=0.005, rotation=rotation)
+
+    sci_default = draw_visit_pixel_noise(sampler, 0, plane)
+    sci_explicit = draw_visit_pixel_noise(sampler, 0, plane, stream=SCIENCE_NOISE_STREAM)
+    tmpl = draw_visit_pixel_noise(sampler, 0, plane, stream=TEMPLATE_NOISE_STREAM)
+    tmpl_repeat = draw_visit_pixel_noise(sampler, 0, plane, stream=TEMPLATE_NOISE_STREAM)
+
+    np.testing.assert_array_equal(sci_default, sci_explicit)
+    np.testing.assert_array_equal(tmpl, tmpl_repeat)
+    corr = float(np.corrcoef(sci_default.ravel(), tmpl.ravel())[0, 1])
+    assert abs(corr) < 0.08
+
+
+def test_draw_visit_pixel_noise_scene_separation_and_bounds() -> None:
+    """Separated scenes are independent; out-of-range coords, bad streams, and bad obs_idx fail."""
+    sampler = _make_noise_sampler(n_rows=2)
+    plane_a = _make_noise_plane(shape=(64, 64), ra0=180.0, dec0=0.0, rotation=30.0)
+    plane_b = _make_noise_plane(shape=(64, 64), ra0=180.05, dec0=0.02, rotation=30.0)
+
+    noise_a = draw_visit_pixel_noise(sampler, 0, plane_a)
+    noise_b = draw_visit_pixel_noise(sampler, 0, plane_b)
+    assert abs(float(np.corrcoef(noise_a.ravel(), noise_b.ravel())[0, 1])) < 0.08
+    assert np.intersect1d(noise_a.ravel(), noise_b.ravel()).size == 0
+
+    far_plane = _make_noise_plane(shape=(4, 4), ra0=180.0, dec0=89.9999999999, pixel_scale=0.2)
+    with pytest.raises(ValueError, match="safe int64 range"):
+        draw_visit_pixel_noise(sampler, 0, far_plane)
+
+    for bad_stream in ("user_noise", "", "   "):
+        with pytest.raises(ValueError):
+            draw_visit_pixel_noise(sampler, 0, plane_a, stream=bad_stream)
+
+    for bad_bool in (True, np.bool_(False)):
+        with pytest.raises(TypeError):
+            draw_visit_pixel_noise(sampler, bad_bool, plane_a)  # type: ignore[arg-type]
+
+    for bad_oob in (-1, 2):
+        with pytest.raises(IndexError):
+            draw_visit_pixel_noise(sampler, bad_oob, plane_a)
+
+    no_obs_sampler = KeyedSampler(seed=1, survey_name="noise_test", obstable=None)
+    with pytest.raises(ValueError, match="ObsTable"):
+        draw_visit_pixel_noise(no_obs_sampler, 0, plane_a)

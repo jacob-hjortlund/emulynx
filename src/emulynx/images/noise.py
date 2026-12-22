@@ -1,20 +1,39 @@
-"""Shared ``ObsTable`` pixel-variance helpers for image-domain stages."""
+"""Shared ``ObsTable`` pixel-variance and keyed visit pixel-noise helpers."""
 
 from __future__ import annotations
+
+import math
 
 import numpy as np
 from lightcurvelynx.obstable.obs_table import ObsTable
 from numpy.typing import ArrayLike, NDArray
 
-from .._validation import coerce_float64_array, coerce_int64_array, require_int
+from .._validation import coerce_float64_array, coerce_int64_array, require_int, require_nonempty_str
 from ..exceptions import CompatibilityError
-from ..sampler import _check_obs_idx_bounds, _resolve_obstable_column_values
+from ..sampler import (
+    _MAX_LATTICE_COORD,
+    RESERVED_DRAW_NAME_PREFIXES,
+    KeyedSampler,
+    _check_obs_idx_bounds,
+    _resolve_obstable_column_values,
+    rotate_tangent_to_frame,
+)
+from .grid import ImagePlane
 
 __all__ = [
+    "SCIENCE_NOISE_STREAM",
+    "TEMPLATE_NOISE_STREAM",
     "check_pixel_variance_compatibility",
+    "draw_visit_pixel_noise",
     "visit_background_variance",
     "visit_pixel_variance",
 ]
+
+SCIENCE_NOISE_STREAM: str = "emulynx.science_visit_pixel_noise"
+"""Reserved keyed-sampler stream for science-visit pixel noise realizations."""
+
+TEMPLATE_NOISE_STREAM: str = "emulynx.template_visit_pixel_noise"
+"""Reserved keyed-sampler stream for template-visit pixel noise realizations."""
 
 
 def _exposure_count_col(obstable: ObsTable) -> str:
@@ -167,3 +186,106 @@ def visit_pixel_variance(
         raise ValueError("image_njy values must be finite.")
     bg_var, zp = _visit_bg_variance_and_zp(obstable, np.array([idx_scalar], dtype=np.int64))
     return np.asarray(float(bg_var[0]) + np.maximum(img, 0.0) * float(zp[0]), dtype=np.float64)
+
+
+def _draw_visit_unit_noise_grid(
+    sampler: KeyedSampler,
+    obs_idx: int,
+    *,
+    ra0: float,
+    dec0: float,
+    rotation: float,
+    pixel_scale: float,
+    rel_i_2d: NDArray[np.int64],
+    rel_j_2d: NDArray[np.int64],
+    stream: str,
+) -> NDArray[np.float64]:
+    """Draw keyed unit-normal visit pixel noise on a rotated integer pixel lattice."""
+    x_e, y_n = sampler.sky_to_tangent(ra0, dec0, obs_idx)
+    x_p, y_p = rotate_tangent_to_frame(x_e, y_n, rotation)
+    fx = float(x_p) / pixel_scale
+    fy = float(y_p) / pixel_scale
+    if not (
+        math.isfinite(fx)
+        and math.isfinite(fy)
+        and abs(fx) <= _MAX_LATTICE_COORD
+        and abs(fy) <= _MAX_LATTICE_COORD
+    ):
+        raise ValueError("Pixel-noise lattice coordinates exceed safe int64 range or are non-finite.")
+    base_i = math.floor(fx + 0.5)
+    base_j = math.floor(fy + 0.5)
+    return sampler._normal(stream, obs_idx, base_i + rel_i_2d, base_j + rel_j_2d)
+
+
+def draw_visit_pixel_noise(
+    sampler: KeyedSampler,
+    obs_idx: int,
+    plane: ImagePlane,
+    *,
+    stream: str = SCIENCE_NOISE_STREAM,
+) -> NDArray[np.float64]:
+    """Draw keyed unit-variance Gaussian pixel noise for one visit on ``plane``.
+
+    Each pixel is keyed deterministically by ``(stream, obs_idx, i_frame, j_frame)``,
+    where ``(i_frame, j_frame)`` are rounded boresight-anchored pixel lattice indices
+    in the plane's rotated East-of-North frame (via
+    :func:`emulynx.sampler.rotate_tangent_to_frame`). Sub-planes created with
+    :meth:`emulynx.images.ImagePlane.subplane` reproduce identical values to the
+    corresponding slice of the parent plane.
+
+    Parameters
+    ----------
+    sampler : KeyedSampler
+        Stateless keyed random sampler attached to the survey ``ObsTable``.
+    obs_idx : int
+        Single non-boolean visit row index into ``sampler.obstable``.
+    plane : ImagePlane
+        Target image plane defining shape ``(ny, nx)``, tangent point ``(ra0, dec0)``
+        [deg], East-of-North ``rotation`` [deg], ``pixel_scale`` [arcsec / pixel],
+        and integer pixel origins ``(origin_i, origin_j)``.
+    stream : str, optional
+        Reserved keyed-sampler stream name (default :data:`SCIENCE_NOISE_STREAM`).
+        Must be non-empty and begin with a prefix in ``RESERVED_DRAW_NAME_PREFIXES``.
+
+    Returns
+    -------
+    numpy.ndarray of float64
+        2D array of dimensionless ``Normal(0, 1)`` pixel noise draws with shape
+        ``plane.shape``.
+
+    Raises
+    ------
+    TypeError
+        If ``obs_idx`` is boolean or non-integer.
+    IndexError
+        If ``obs_idx`` is outside ``[0, len(sampler.obstable))``.
+    ValueError
+        If ``sampler.obstable`` is ``None``, ``stream`` is empty or not reserved, or
+        projected pixel lattice coordinates are non-finite or exceed ``_MAX_LATTICE_COORD``.
+    """
+    obstable = sampler._require_obstable()
+    idx_scalar = require_int(obs_idx, name="obs_idx")
+    n_obs = len(obstable)
+    if idx_scalar < 0 or idx_scalar >= n_obs:
+        raise IndexError(f"obs_idx must lie in [0, {n_obs}), got {idx_scalar}.")
+    require_nonempty_str(stream, name="stream")
+    if not stream.startswith(RESERVED_DRAW_NAME_PREFIXES):
+        raise ValueError(
+            f"Noise stream {stream!r} must start with one of the reserved prefixes "
+            f"{RESERVED_DRAW_NAME_PREFIXES}."
+        )
+    ny, nx = plane.shape
+    rel_i = plane.origin_i + np.arange(nx, dtype=np.int64)
+    rel_j = plane.origin_j + np.arange(ny, dtype=np.int64)
+    rel_i_2d, rel_j_2d = np.meshgrid(rel_i, rel_j, indexing="xy")
+    return _draw_visit_unit_noise_grid(
+        sampler,
+        idx_scalar,
+        ra0=plane.ra0,
+        dec0=plane.dec0,
+        rotation=plane.rotation,
+        pixel_scale=plane.pixel_scale,
+        rel_i_2d=rel_i_2d,
+        rel_j_2d=rel_j_2d,
+        stream=stream,
+    )
