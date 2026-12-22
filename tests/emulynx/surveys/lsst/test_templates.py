@@ -14,13 +14,16 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import ArrayLike
 
+import emulynx as elx
 from emulynx import Stage, StaticLightStage, VisitContext, Workspace
+from emulynx import images as img
 from emulynx.components import build_component_table
 from emulynx.exceptions import CompatibilityError
 from emulynx.images import Gaussian, Template, UsePSF
 from emulynx.images.astrometry import DEFAULT_ASTROMETRIC_ERROR_ARCSEC, DEFAULT_DETECTOR_CELL_PX
 from emulynx.images.templates import _COADD_CACHE_PRODUCT
 from emulynx.surveys.lsst.templates import LSST_DEFAULT_EXT_COEFF, Templates
+from emulynx.workspace import STANDARD_CORE_COLUMNS
 
 
 def _make_lsst_survey(
@@ -36,6 +39,7 @@ def _make_lsst_survey(
     radius: float = 1.75,
     survey_name: str = "lsst",
     survey_values: Mapping[str, Any] | None = None,
+    extra_cols: Mapping[str, ArrayLike] | None = None,
     make_passbands: Any,
 ) -> SurveyInfo:
     """Build a lightweight ``SurveyInfo`` carrying pixel-variance metadata for template tests."""
@@ -57,6 +61,8 @@ def _make_lsst_survey(
         data["ext_coeff"] = np.asarray(ext_coeff, dtype=np.float64)
     if eff_time_zp_scale is not None:
         data["effTimeZeroPointScale"] = np.asarray(eff_time_zp_scale, dtype=np.float64)
+    if extra_cols is not None:
+        data.update({k: np.asarray(v, dtype=np.float64) for k, v in extra_cols.items()})
 
     sv: dict[str, Any] = {
         "pixel_scale": pixel_scale,
@@ -644,3 +650,231 @@ def test_lsst_templates_active_release_o1_selection_cache(
     assert counts == {"filter": 2, "time_bounds": 1}
     assert tmpl_after is not None and tmpl_after.obs_indices == tuple(range(1, 13))
     assert tmpl_cached is not None and tmpl_cached.obs_indices == tuple(range(1, 13))
+
+
+_TMPL_COLS = ("tmpl_n_obs", "tmpl_flux_sum", "tmpl_mean_var", "tmpl_center_var", "tmpl_err_e", "tmpl_err_n")
+
+
+class _TemplateSummaryConsumer(Stage):
+    """Picklable consumer recording ``Template`` summaries into alerts and objects."""
+
+    scope, writes = "visit", ("detections", "objects")
+    provides_columns = {p: STANDARD_CORE_COLUMNS[p] for p in ("detections", "objects")}
+    columns = tuple(
+        elx.ColumnSpec(c, "detection", int if i == 0 else float) for i, c in enumerate(_TMPL_COLS)
+    )
+
+    def __init__(self, *, read_template: bool = True, alert_after_mjd: float = 60700.0) -> None:
+        self.read_template, self.alert_after_mjd = read_template, alert_after_mjd
+        self.reads = ("components", "history", "template") if read_template else ("components", "history")
+
+    def run(self, work: Workspace) -> None:
+        assert work.visit is not None
+        mjd = float(work.visit.mjd)
+        tmpl = work["template"] if self.read_template else None
+        if mjd < self.alert_after_mjd:
+            return
+        c0 = work["components"].components.iloc[0]
+        sid, ra, dec = work.scene.scene_id, float(c0["ra"]), float(c0["dec"])
+        vals: tuple[Any, ...] = (0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        if tmpl is not None:
+            assert tmpl.image.variance is not None
+            cv = float(tmpl.image.variance[-tmpl.image.origin_j, -tmpl.image.origin_i])
+            vals = (
+                len(tmpl.obs_indices),
+                float(tmpl.image.data.sum()),
+                float(tmpl.mean_variance),
+                cv,
+                *map(float, tmpl.err_tmpl),
+            )
+        det: dict[str, Any] = {c: [0.0] for c in STANDARD_CORE_COLUMNS["detections"][2:-1]}
+        det |= {
+            "scene_id": [sid],
+            "obs_idx": [work.visit.obs_idx],
+            "ra": [ra],
+            "dec": [dec],
+            "flux": [vals[1]],
+            "local_object_id": pd.Series([0], dtype="Int64"),
+        }
+        work["detections"] = pd.DataFrame(det | {k: [v] for k, v in zip(_TMPL_COLS, vals, strict=True)})
+        n_det = work["history"].n_detections + 1
+        obj_v = (sid, 0, ra, dec, 0.0, 0.0, n_det, mjd, mjd)
+        work["objects"] = pd.DataFrame(
+            {k: [v] for k, v in zip(STANDARD_CORE_COLUMNS["objects"], obj_v, strict=True)}
+        )
+
+
+def test_lsst_templates_dr1_to_dr2_shared_noise_and_covariance(
+    make_nested_frame: Any, comp_row: Any, obs_dict: Any, run_stage_in_workspace: Any, make_passbands: Any
+) -> None:
+    """DR1 subset of DR2 shares bit-identical visit noise and matches analytical cross-covariance."""
+    t0, y1, y2 = 60000.0, np.arange(10.0), np.arange(30.0)
+    times = np.r_[t0 + 10.0 * y1, t0 + 370.0 + 10.0 * y2, t0 + 740.0, t0 + 1100.0]
+    seeing = np.r_[0.60 + 0.01 * y1, 0.90 + 0.01 * y2, 0.80, 0.80]
+    extra = {
+        "sky_bg_e": np.r_[300.0 + 25.0 * y1, 400.0 + 15.0 * y2, 500.0, 500.0],
+        "zp": np.r_[1.0 + 0.03 * y1, 0.9 + 0.02 * y2, 1.0, 1.0],
+    }
+    info = _make_lsst_survey(
+        filters=("r",) * 42,
+        times=times,
+        seeing=seeing,
+        airmass=np.ones(42),
+        extra_cols=extra,
+        make_passbands=make_passbands,
+    )
+    obs = info.obstable
+    comp = build_component_table(
+        {"SNIa": make_nested_frame([comp_row(0, 180.0, 0.0, [obs_dict(40, float(times[40]), 0.0, "r")])])},
+        survey_idx=0,
+    )
+    sampler = elx.sampler.KeyedSampler(seed=7, survey_name="lsst", obstable=obs)
+    work = Workspace(
+        comp,
+        info,
+        sampler,
+        stamp_size=127,
+        scene=elx.SceneContext(0, (0, 0)),
+        product_lifetimes={_COADD_CACHE_PRODUCT: "scene"},
+    )
+    run_stage_in_workspace(work, UsePSF(img.Moffat(beta=2.5)), stage_idx=0)
+    run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
+    stage = Templates()
+
+    def _run(obs_idx: int) -> Template:
+        work._set_visit(VisitContext(obs_idx, float(times[obs_idx]), "r", 0.2, 0.0, None, None))
+        run_stage_in_workspace(work, stage, stage_idx=2)
+        with work._stage_scope(
+            3, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}
+        ):
+            assert isinstance(tmpl := work["template"], Template)
+            return tmpl
+
+    dr1 = _run(40)
+    snap1, dr2 = dr1.image.data.copy(), _run(41)
+    np.testing.assert_array_equal(dr1.image.data, snap1)
+    assert dr1.obs_indices == tuple(range(10)) and dr2.obs_indices == (*range(10), 10, 11, 12)
+    bg_v = np.array([float(img.visit_background_variance(obs, v)) for v in dr2.obs_indices])
+    w = 1.0 / bg_v
+    w1_sum, w2_sum = float(w[:10].sum()), float(w.sum())
+    extra_n = sum(
+        w[k]
+        * math.sqrt(bg_v[k])
+        * img.draw_visit_pixel_noise(sampler, v, dr2.image, stream=img.TEMPLATE_NOISE_STREAM)
+        for k, v in enumerate(dr2.obs_indices)
+        if v not in dr1.obs_indices
+    )
+    assert float(np.max(np.abs(w1_sum * dr1.image.data - w2_sum * dr2.image.data + extra_n))) < 1e-11
+    cov = np.cov(dr1.image.data.ravel(), dr2.image.data.ravel(), ddof=1)
+    exp_cov = float(np.sum((w[:10] / w1_sum) * (w[:10] / w2_sum) * bg_v[:10]))
+    pairs = (
+        (float(cov[0, 1]), exp_cov),
+        (float(cov[0, 0]), dr1.mean_variance),
+        (float(cov[1, 1]), dr2.mean_variance),
+    )
+    assert all(abs(g - e) / e <= 0.05 for g, e in pairs)
+
+
+def test_lsst_templates_pipeline_emulator_e2e_lazy_and_spawn_pool_invariance(
+    make_nested_frame: Any,
+    comp_row: Any,
+    obs_dict: Any,
+    make_passbands: Any,
+    spawn_pool: Any,
+    assert_emulated_catalogs_equal: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E2E PipelineEmulator checks on_demand laziness and bit-exact serial/spawn_pool/reorder parity."""
+    times = [60000.0, 60010.0, 60020.0, 60740.0] * 2
+    coords = {"ra": [180.0] * 4 + [190.0] * 4, "dec": [0.0] * 4 + [5.0] * 4}
+    info = _make_lsst_survey(
+        filters=("r",) * 8,
+        times=times,
+        seeing=np.full(8, 0.8),
+        airmass=np.ones(8),
+        extra_cols=coords,
+        make_passbands=make_passbands,
+    )
+    nf = make_nested_frame(
+        [
+            comp_row(0, 180.0, 0.0, [obs_dict(i, times[i], 0.0, "r") for i in range(4)]),
+            comp_row(1, 190.0, 5.0, [obs_dict(i, times[i], 0.0, "r") for i in range(4, 8)]),
+        ]
+    )
+    calls: list[int] = []
+    orig_run = Templates.run
+
+    def _spy_run(self: Templates, work: Workspace) -> None:
+        assert work.visit is not None
+        calls.append(work.visit.obs_idx)
+        orig_run(self, work)
+
+    monkeypatch.setattr(Templates, "run", _spy_run)
+    prefix = [elx.SceneStage(), UsePSF(img.Moffat(beta=2.5)), StaticLightStage(), Templates()]
+    em_kw: dict[str, Any] = {"rng": 11, "progress_bar": False}
+    emu_lazy = elx.PipelineEmulator([*prefix, _TemplateSummaryConsumer(read_template=False)], stamp_size=31)
+    cat_lazy = elx.emulate_products({"SNIa": nf}, info, emulators={"lsst": emu_lazy}, **em_kw)["lsst"]
+    assert calls == [] and int(cat_lazy["lightcurve"].iloc[0]["tmpl_n_obs"].max()) == 0
+    emu = elx.PipelineEmulator([*prefix, _TemplateSummaryConsumer(read_template=True)], stamp_size=31)
+    cat_ser = elx.emulate_products({"SNIa": nf}, info, emulators={"lsst": emu}, **em_kw)["lsst"]
+    assert len(calls) == 8 and all(
+        int(cat_ser["lightcurve"].iloc[k]["tmpl_n_obs"].iloc[0]) == 3
+        and float(cat_ser["lightcurve"].iloc[k]["tmpl_err_e"].iloc[0]) != 0.0
+        for k in (0, 1)
+    )
+    monkeypatch.undo()
+    assert_emulated_catalogs_equal(
+        elx.emulate_products({"SNIa": nf}, info, emulators={"lsst": emu}, executor=spawn_pool, **em_kw)[
+            "lsst"
+        ],
+        cat_ser,
+    )
+    nf_rev = nf.iloc[::-1].reset_index(drop=True)
+    assert_emulated_catalogs_equal(
+        elx.emulate_products({"SNIa": nf_rev}, info, emulators={"lsst": emu}, **em_kw)["lsst"],
+        cat_ser,
+        ignore_object_id_and_order=True,
+    )
+
+
+def test_lsst_templates_pipeline_emulator_with_astrophot_static_light(
+    make_nested_frame: Any, comp_row: Any, obs_dict: Any, make_passbands: Any
+) -> None:
+    """E2E with astrophot StaticLight verifies host flux, mean_variance, and core Poisson variance."""
+    pytest.importorskip("astrophot")
+    pytest.importorskip("torch")
+    times = [60000.0, 60010.0, 60020.0, 60740.0]
+    sv = {"zp": 0.25, "sky_bg_e": 10.0, "read_noise": 1.0}
+    info = _make_lsst_survey(
+        filters=("r",) * 4,
+        times=times,
+        seeing=(0.75, 0.85, 0.95, 0.80),
+        airmass=np.ones(4),
+        survey_values=sv,
+        make_passbands=make_passbands,
+    )
+    keys = ("disk_flux_r", "disk_n", "disk_r_eff", "disk_q", "disk_pa", "ra_gal", "dec_gal")
+    params = {f"host.{k}": [v] for k, v in zip(keys, (5000.0, 1.0, 0.4, 0.8, 25.0, 180.0, 0.0), strict=True)}
+    nf = make_nested_frame(
+        [comp_row(0, 180.0, 0.0, [obs_dict(i, times[i], 0.0, "r") for i in range(4)])], params=params
+    )
+    stages = [
+        elx.SceneStage(),
+        UsePSF(img.Moffat()),
+        img.StaticLight({"sn": {"host": "sky"}}),
+        Templates(),
+        _TemplateSummaryConsumer(),
+    ]
+    emu = elx.PipelineEmulator(stages, stamp_size=31)
+    row = (
+        elx.emulate_products({"sn": nf}, info, emulators={"lsst": emu}, rng=3, progress_bar=False)["lsst"][
+            "lightcurve"
+        ]
+        .iloc[0]
+        .iloc[0]
+    )
+    exp_mv = 1.0 / sum(1.0 / float(img.visit_background_variance(info.obstable, v)) for v in (0, 1, 2))
+    assert int(row["tmpl_n_obs"]) == 3 and float(row["tmpl_flux_sum"]) == pytest.approx(5000.0, rel=0.10)
+    assert float(row["tmpl_mean_var"]) == pytest.approx(exp_mv, rel=1e-12) and float(
+        row["tmpl_center_var"]
+    ) > float(row["tmpl_mean_var"])
