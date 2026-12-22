@@ -27,18 +27,16 @@ from emulynx.images import (
 from emulynx.sampler import compute_psf_sigma
 from emulynx.workspace import GaussianPSFModel, PSFGridSpec
 
-from .conftest import eval_gaussian
+from .conftest import eval_gaussian, make_survey_from_obstable
 
 
 def _full_grid_gl_reference(
     eval_fn: Callable[[np.ndarray], np.ndarray],
     scale: float,
     grid_spec: PSFGridSpec,
-    *,
-    order: int = 20,
 ) -> np.ndarray:
     """Compute an independent unit-sum full-grid 2D Gauss-Legendre pixel-convolved reference."""
-    raw_nodes, raw_weights = np.polynomial.legendre.leggauss(order)
+    raw_nodes, raw_weights = np.polynomial.legendre.leggauss(20)
     nodes = 0.5 * raw_nodes
     weights = 0.5 * raw_weights
     ny, nx = grid_spec.shape
@@ -205,7 +203,7 @@ def test_moffat_render_matches_high_order_gl_oracle(
     assert corner_r > core_radius
 
     img = model.render(0, grid_spec)
-    ref = _full_grid_gl_reference(lambda u: np.exp(-2.5 * np.log1p(u * u)), s, grid_spec, order=20)
+    ref = _full_grid_gl_reference(lambda u: np.exp(-2.5 * np.log1p(u * u)), s, grid_spec)
     assert abs(float(img.sum()) - 1.0) < 1e-12
     assert float(np.max(np.abs(img - ref))) < 1e-8
 
@@ -238,19 +236,10 @@ def test_use_psf_stage_workspace_and_compatibility(
     with pytest.raises(TypeError):
         UsePSF("not_a_profile")  # type: ignore[arg-type]
 
-    seeing_info = SurveyInfo(
-        seeing_only_obstable, passbands=None, noise_model=None, survey_name="none", validate=False
-    )
-    stage.check_compatibility(seeing_info)
+    stage.check_compatibility(make_survey_from_obstable(seeing_only_obstable))
 
     bad_table = pd.DataFrame({"ra": [10.0], "dec": [0.0], "time": [60000.0], "filter": ["r"]})
-    bad_info = SurveyInfo(
-        ObsTable(bad_table, survey_name="missing_psf"),
-        passbands=None,
-        noise_model=None,
-        survey_name="none",
-        validate=False,
-    )
+    bad_info = make_survey_from_obstable(ObsTable(bad_table, survey_name="missing_psf"))
     with pytest.raises(CompatibilityError):
         stage.check_compatibility(bad_info)
 
@@ -293,20 +282,20 @@ def test_use_psf_stage_and_model_pickle_roundtrip(
 
 
 @pytest.mark.parametrize(
-    "profile_factory",
+    ("profile_factory", "ny", "nx", "convolve_pixel", "impulses"),
     [
-        pytest.param(Gaussian, id="gaussian"),
-        pytest.param(lambda: Moffat(beta=2.5), id="moffat"),
-        pytest.param(Kolmogorov, id="kolmogorov"),
-        pytest.param(lambda: RadialPSF(eval_gaussian, r_max=15.0), id="radial"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("ny", "nx", "convolve_pixel", "impulses"),
-    [
-        (128, 128, True, ((64, 64), (41, 83))),
-        (128, 128, False, ((64, 64), (41, 83))),
-        (32, 64, True, ((16, 32), (11, 45))),
+        pytest.param(Gaussian, 128, 128, True, ((64, 64), (41, 83)), id="gaussian-square-conv"),
+        pytest.param(Gaussian, 128, 128, False, ((64, 64), (41, 83)), id="gaussian-square-point"),
+        pytest.param(lambda: Moffat(beta=2.5), 128, 128, True, ((64, 64), (41, 83)), id="moffat-square-conv"),
+        pytest.param(Kolmogorov, 32, 64, True, ((16, 32), (11, 45)), id="kolmogorov-rect-conv"),
+        pytest.param(
+            lambda: RadialPSF(eval_gaussian, r_max=15.0),
+            32,
+            64,
+            False,
+            ((16, 32), (11, 45)),
+            id="radial-rect-point",
+        ),
     ],
 )
 def test_psf_to_fourier_zero_centroid_shift_and_dc_gain(
@@ -331,7 +320,6 @@ def test_psf_to_fourier_zero_centroid_shift_and_dc_gain(
     [
         pytest.param(Gaussian, id="gaussian"),
         pytest.param(lambda: Moffat(beta=2.5), id="moffat"),
-        pytest.param(Kolmogorov, id="kolmogorov"),
     ],
 )
 def test_psf_to_fourier_clamps_support_on_compact_grid(

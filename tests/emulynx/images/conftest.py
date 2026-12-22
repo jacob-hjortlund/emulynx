@@ -3,13 +3,56 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
 from lightcurvelynx.obstable.obs_table import ObsTable
+from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx.images import SceneGrid
+
+
+def pa_diff_deg(a: float, b: float) -> float:
+    """Return smallest angular difference between two position angles modulo 180 deg."""
+    diff = abs(a - b) % 180.0
+    return min(diff, 180.0 - diff)
+
+
+def make_survey_from_obstable(obstable: ObsTable, *, survey_name: str = "none") -> SurveyInfo:
+    """Build a lightweight unvalidated ``SurveyInfo`` wrapping ``obstable``."""
+    return SurveyInfo(obstable, passbands=None, noise_model=None, survey_name=survey_name, validate=False)
+
+
+def make_diagnostic_objects_frame(
+    scene_id: int,
+    ra: float,
+    dec: float,
+    **extra: Any,
+) -> pd.DataFrame:
+    """Build a single-row diagnostic ``objects`` DataFrame with standard typed core columns."""
+    cols: dict[str, Any] = {
+        "scene_id": np.array([scene_id], dtype=np.int64),
+        "local_object_id": np.array([0], dtype=np.int64),
+        "ra": np.array([ra], dtype=np.float64),
+        "dec": np.array([dec], dtype=np.float64),
+        "ra_err": np.array([0.0], dtype=np.float64),
+        "dec_err": np.array([0.0], dtype=np.float64),
+        "n_detections": np.array([0], dtype=np.int64),
+        "first_mjd": np.array([60000.0], dtype=np.float64),
+        "last_mjd": np.array([60000.0], dtype=np.float64),
+    }
+    for name, val in extra.items():
+        if isinstance(val, str):
+            cols[name] = pd.Series([val], dtype=pd.StringDtype())
+        elif isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+            cols[name] = np.array([val], dtype=np.int64)
+        elif isinstance(val, (float, np.floating)):
+            cols[name] = np.array([val], dtype=np.float64)
+        else:
+            cols[name] = val
+    return pd.DataFrame(cols)
 
 
 def eval_gaussian(u: np.ndarray) -> np.ndarray:

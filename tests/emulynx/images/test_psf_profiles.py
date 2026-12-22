@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -13,6 +12,7 @@ from scipy import integrate, special
 
 from emulynx.images import Gaussian, Kolmogorov, Moffat, PSFProfile, RadialPSF, RadialPSFModel
 from emulynx.images._kolmogorov import KOLMOGOROV_C_A, _build_table, eval_kolmogorov, kolmogorov_u_hm
+from emulynx.images.psf import _TruncatedRadialEval
 from emulynx.sampler import FWHM_TO_SIGMA, compute_psf_sigma
 from emulynx.workspace import PSFGridSpec
 
@@ -162,12 +162,6 @@ def _ringed_profile(u: np.ndarray) -> np.ndarray:
     )
 
 
-def _hidden_negative_notch_profile(u: np.ndarray) -> np.ndarray:
-    """Return a negative value inside a narrow radial notch between construction probes."""
-    u_target = 0.158499790634
-    return np.asarray(np.where(np.abs(u - u_target) < 1e-5, -1e-3, np.exp(-0.5 * u * u)), dtype=np.float64)
-
-
 def _nonpositive_center_profile(u: np.ndarray) -> np.ndarray:
     """Return zero at u=0 and positive Gaussian values elsewhere."""
     return np.asarray(np.where(u == 0.0, 0.0, np.exp(-0.5 * u * u)), dtype=np.float64)
@@ -282,9 +276,7 @@ def test_radial_psf_r_max_truncation_consistency(simple_obstable: ObsTable) -> N
     np.testing.assert_array_equal(all_out, np.zeros((2, 2), dtype=np.float64))
 
 
-def test_radial_psf_multiscale_large_rmax_and_ringed_numerics(
-    make_seeing_obstable: Callable[..., ObsTable],
-) -> None:
+def test_radial_psf_multiscale_large_rmax_and_ringed_numerics() -> None:
     """RadialPSF solves u_hm, c_A, and c_M accurately on core+halo, large r_max, and ringed profiles."""
     # Multiscale core+halo at default r_max=25.0
     core_halo = RadialPSF(_core_halo_profile, r_max=25.0)
@@ -310,12 +302,40 @@ def test_radial_psf_multiscale_large_rmax_and_ringed_numerics(
     assert ringed_25._c_a == pytest.approx(ringed_5._c_a, rel=1e-8, abs=0.0)
     assert ringed_25._c_m == pytest.approx(ringed_5._c_m, rel=1e-8, abs=0.0)
 
-    # Render-time rejection of negative callable return hidden between construction probes
-    obstable = make_seeing_obstable(0.8, pixel_scale=0.2)
-    hidden_neg = RadialPSF(_hidden_negative_notch_profile, r_max=25.0).bind(obstable)
-    neg_spec = PSFGridSpec(shape=(15, 15), pixel_scale=0.2, oversampling=1, convolve_pixel=True)
-    with pytest.raises(ValueError, match="finite non-negative"):
-        hidden_neg.render(0, neg_spec)
+
+def test_truncated_radial_eval_masks_and_validates() -> None:
+    """_TruncatedRadialEval skips u > r_max and rejects negative or non-finite values inside r_max."""
+    seen: list[np.ndarray] = []
+
+    def _recording_profile(u: np.ndarray) -> np.ndarray:
+        seen.append(u.copy())
+        return np.asarray(2.0 * np.exp(-0.5 * u * u), dtype=np.float64)
+
+    evaluator = _TruncatedRadialEval(_recording_profile, f0=2.0, r_max=2.0)
+
+    mixed = np.array([[0.0, 2.0], [2.5, 4.0]], dtype=np.float64)
+    got_mixed = evaluator(mixed)
+    assert len(seen) == 1
+    np.testing.assert_array_equal(seen[0], np.array([0.0, 2.0], dtype=np.float64))
+    np.testing.assert_allclose(
+        got_mixed,
+        np.array([[1.0, math.exp(-2.0)], [0.0, 0.0]], dtype=np.float64),
+        rtol=0.0,
+        atol=1e-15,
+    )
+
+    outside = np.array([2.1, 3.0], dtype=np.float64)
+    np.testing.assert_array_equal(evaluator(outside), np.zeros(2, dtype=np.float64))
+    assert len(seen) == 1
+
+    for bad_value in (-1e-3, math.nan, math.inf):
+
+        def _bad_profile(u: np.ndarray, _v: float = bad_value) -> np.ndarray:
+            return np.full_like(u, _v, dtype=np.float64)
+
+        bad_eval = _TruncatedRadialEval(_bad_profile, f0=1.0, r_max=2.0)
+        with pytest.raises(ValueError, match="finite non-negative"):
+            bad_eval(np.array([0.5, 3.0], dtype=np.float64))
 
 
 def test_radial_psf_validation_errors() -> None:

@@ -46,31 +46,20 @@ _RADIAL_QUAD_STEP: float = 4.0
 def _radial_probe_grid(r_max: float) -> NDArray[np.float64]:
     """Build a sorted multi-scale probe grid on ``[0, r_max]`` with linear and log coverage."""
     u_lo = max(r_max * 1e-12, min(r_max * 1e-8, 1e-6))
-    parts = [np.linspace(0.0, r_max, _RADIAL_PROBE_LINEAR, dtype=np.float64)]
-    if 0.0 < u_lo < r_max:
-        n_geom = int(math.ceil(math.log10(r_max / u_lo) * _RADIAL_PROBE_PTS_PER_DECADE)) + 1
-        geom = np.geomspace(u_lo, r_max, n_geom, dtype=np.float64)
-        geom[-1] = r_max
-        parts.append(np.clip(geom, 0.0, r_max))
-    grid = np.unique(np.concatenate(parts))
-    grid[0] = 0.0
-    grid[-1] = r_max
-    return grid
+    n_geom = int(math.ceil(math.log10(r_max / u_lo) * _RADIAL_PROBE_PTS_PER_DECADE)) + 1
+    lin = np.linspace(0.0, r_max, _RADIAL_PROBE_LINEAR, dtype=np.float64)
+    geom = np.geomspace(u_lo, r_max, n_geom, dtype=np.float64)
+    return np.unique(np.concatenate([lin, geom]))
 
 
-def _geometric_breakpoints(
-    start: float,
-    stop: float,
-    *,
-    factor: float = _RADIAL_QUAD_STEP,
-) -> list[float]:
-    """Return strictly interior geometric breakpoints ``start * factor**k`` in ``(0, stop)``."""
+def _geometric_breakpoints(start: float, stop: float) -> list[float]:
+    """Return strictly interior geometric breakpoints ``start * _RADIAL_QUAD_STEP**k`` in ``(0, stop)``."""
     pts: list[float] = []
     limit_hi = stop * (1.0 - 1e-12)
     u = start
     while u > 0.0 and u < limit_hi:
         pts.append(u)
-        u *= factor
+        u *= _RADIAL_QUAD_STEP
     return pts
 
 
@@ -78,7 +67,7 @@ def _solve_radial_adaptive_moment(
     eval_scalar: Callable[[float], float],
     r_max: float,
     *,
-    init_c_m: float = 1.0,
+    init_c_m: float,
     u_hm: float | None = None,
 ) -> float:
     """Solve the Hirata & Seljak (2003) dimensionless adaptive moment ``c_M`` on ``[0, r_max]``."""
@@ -102,10 +91,8 @@ def _solve_radial_adaptive_moment(
 
         num, _ = integrate.quad(_num, 0.0, t_max, epsabs=0.0, epsrel=1e-12, limit=quad_limit, points=quad_pts)
         den, _ = integrate.quad(_den, 0.0, t_max, epsabs=0.0, epsrel=1e-12, limit=quad_limit, points=quad_pts)
-        if not math.isfinite(den) or den <= 0.0:
-            raise ValueError("Adaptive moment denominator integral must be finite and positive.")
-        if not math.isfinite(num) or num <= 0.0:
-            raise ValueError("Adaptive moment numerator integral must be finite and positive.")
+        if not (math.isfinite(den) and den > 0.0 and math.isfinite(num) and num > 0.0):
+            raise ValueError("Adaptive moment integrals must be finite and positive.")
         c_next = c_m * (num / den)
         if abs(c_next - c_m) < _ADAPTIVE_MOMENT_RTOL * abs(c_next):
             return c_next
@@ -181,6 +168,19 @@ def _kolmogorov_c_m() -> float:
     )
 
 
+def _evaluate_radial_profile(
+    profile_fn: Callable[[NDArray[np.float64]], ArrayLike],
+    u: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Evaluate ``profile_fn(u)`` and validate matching shape and finite non-negative values."""
+    vals = np.asarray(profile_fn(u), dtype=np.float64)
+    if vals.shape != u.shape:
+        raise ValueError(f"RadialPSF profile_fn must return shape {u.shape}, got {vals.shape}.")
+    if not bool(np.all(np.isfinite(vals))) or bool(np.any(vals < 0.0)):
+        raise ValueError("RadialPSF profile_fn must return finite non-negative values on [0, r_max].")
+    return vals
+
+
 class _TruncatedRadialEval:
     """Picklable radial evaluator normalized by ``f0`` and truncated to zero for ``u > r_max``."""
 
@@ -201,12 +201,7 @@ class _TruncatedRadialEval:
             return np.zeros(u_arr.shape, dtype=np.float64)
         all_inside = bool(np.all(inside))
         u_1d = u_arr.ravel() if all_inside else u_arr[inside]
-        raw = np.asarray(self._profile_fn(u_1d), dtype=np.float64)
-        if raw.shape != u_1d.shape:
-            raise ValueError(f"RadialPSF profile_fn must return shape {u_1d.shape}, got {raw.shape}.")
-        if not bool(np.all(np.isfinite(raw))) or bool(np.any(raw < 0.0)):
-            raise ValueError("RadialPSF profile_fn must return finite non-negative values on [0, r_max].")
-        norm = raw / self._f0
+        norm = _evaluate_radial_profile(self._profile_fn, u_1d) / self._f0
         if all_inside:
             return np.asarray(norm.reshape(u_arr.shape), dtype=np.float64)
         out = np.zeros(u_arr.shape, dtype=np.float64)
@@ -272,18 +267,14 @@ class RadialPSFModel(PSFModel):
     ) -> None:
         self._gaussian = GaussianPSFModel(obstable)
         self._eval_fn = eval_fn
-        self._c_a = require_float(c_a, name="c_a", min_val=0.0, strict_min=True)
+        c_a_val = require_float(c_a, name="c_a", min_val=0.0, strict_min=True)
         self._u_hm = require_float(u_hm, name="u_hm", min_val=0.0, strict_min=True)
         self._c_m = require_float(c_m, name="c_m", min_val=0.0, strict_min=True)
-        self._scale_factor = math.sqrt(4.0 * math.pi / self._c_a)
-
-    def _sigma(self, obs_idx: int) -> float:
-        """Return equal-effective-area Gaussian ``sigma_eq`` [arcsec] for ``obs_idx``."""
-        return self._gaussian._sigma(obs_idx)
+        self._scale_factor = math.sqrt(4.0 * math.pi / c_a_val)
 
     def _scale(self, obs_idx: int) -> float:
         """Return radial profile scale radius ``s`` [arcsec] for ``obs_idx``."""
-        return self._sigma(obs_idx) * self._scale_factor
+        return self._gaussian._sigma(obs_idx) * self._scale_factor
 
     def effective_area(self, obs_idx: int) -> float:
         """Return PSF effective area ``A_PSF`` [native pixel^2] for visit ``obs_idx``.
@@ -535,13 +526,7 @@ class RadialPSF(PSFProfile):
         r_max_val = require_float(r_max, name="r_max", min_val=0.0, strict_min=True)
 
         probe_u = _radial_probe_grid(r_max_val)
-        probe_vals = np.asarray(profile_fn(probe_u), dtype=np.float64)
-        if probe_vals.shape != probe_u.shape:
-            raise ValueError(
-                f"RadialPSF profile_fn must return shape {probe_u.shape}, got {probe_vals.shape}."
-            )
-        if not bool(np.all(np.isfinite(probe_vals))) or bool(np.any(probe_vals < 0.0)):
-            raise ValueError("RadialPSF profile_fn must return finite non-negative values on [0, r_max].")
+        probe_vals = _evaluate_radial_profile(profile_fn, probe_u)
 
         f0 = float(probe_vals[0])
         if f0 <= 0.0:
