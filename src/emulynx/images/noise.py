@@ -8,11 +8,10 @@ import numpy as np
 from lightcurvelynx.obstable.obs_table import ObsTable
 from numpy.typing import ArrayLike, NDArray
 
-from .._validation import coerce_float64_array, coerce_int64_array, require_int, require_nonempty_str
+from .._validation import coerce_float64_array, coerce_int64_array, require_int
 from ..exceptions import CompatibilityError
 from ..sampler import (
     _MAX_LATTICE_COORD,
-    RESERVED_DRAW_NAME_PREFIXES,
     KeyedSampler,
     _check_obs_idx_bounds,
     _resolve_obstable_column_values,
@@ -205,12 +204,7 @@ def _draw_visit_unit_noise_grid(
     x_p, y_p = rotate_tangent_to_frame(x_e, y_n, rotation)
     fx = float(x_p) / pixel_scale
     fy = float(y_p) / pixel_scale
-    if not (
-        math.isfinite(fx)
-        and math.isfinite(fy)
-        and abs(fx) <= _MAX_LATTICE_COORD
-        and abs(fy) <= _MAX_LATTICE_COORD
-    ):
+    if not (abs(fx) <= _MAX_LATTICE_COORD and abs(fy) <= _MAX_LATTICE_COORD):
         raise ValueError("Pixel-noise lattice coordinates exceed safe int64 range or are non-finite.")
     base_i = math.floor(fx + 0.5)
     base_j = math.floor(fy + 0.5)
@@ -268,12 +262,6 @@ def draw_visit_pixel_noise(
     n_obs = len(obstable)
     if idx_scalar < 0 or idx_scalar >= n_obs:
         raise IndexError(f"obs_idx must lie in [0, {n_obs}), got {idx_scalar}.")
-    require_nonempty_str(stream, name="stream")
-    if not stream.startswith(RESERVED_DRAW_NAME_PREFIXES):
-        raise ValueError(
-            f"Noise stream {stream!r} must start with one of the reserved prefixes "
-            f"{RESERVED_DRAW_NAME_PREFIXES}."
-        )
     ny, nx = plane.shape
     rel_i = plane.origin_i + np.arange(nx, dtype=np.int64)
     rel_j = plane.origin_j + np.arange(ny, dtype=np.int64)

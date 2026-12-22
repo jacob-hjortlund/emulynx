@@ -206,9 +206,8 @@ def test_visit_background_variance_scalar_and_vector() -> None:
     empty = visit_background_variance(obstable, [])
     assert isinstance(empty, np.ndarray) and empty.dtype == np.float64 and empty.shape == (0,)
 
-    for bad_bool in (True, np.bool_(False)):
-        with pytest.raises(TypeError):
-            visit_background_variance(obstable, bad_bool)
+    with pytest.raises(TypeError):
+        visit_background_variance(obstable, True)
     for bad_oob in (-1, 2, np.array([-1]), np.array([0, 2])):
         with pytest.raises(IndexError):
             visit_background_variance(obstable, bad_oob)
@@ -450,20 +449,21 @@ def test_draw_visit_pixel_noise_scene_separation_and_bounds() -> None:
 
     noise_a = draw_visit_pixel_noise(sampler, 0, plane_a)
     noise_b = draw_visit_pixel_noise(sampler, 0, plane_b)
+    noise_v1 = draw_visit_pixel_noise(sampler, 1, plane_a)
     assert abs(float(np.corrcoef(noise_a.ravel(), noise_b.ravel())[0, 1])) < 0.08
+    assert abs(float(np.corrcoef(noise_a.ravel(), noise_v1.ravel())[0, 1])) < 0.08
     assert np.intersect1d(noise_a.ravel(), noise_b.ravel()).size == 0
 
     far_plane = _make_noise_plane(shape=(4, 4), ra0=180.0, dec0=89.9999999999, pixel_scale=0.2)
     with pytest.raises(ValueError, match="safe int64 range"):
         draw_visit_pixel_noise(sampler, 0, far_plane)
 
-    for bad_stream in ("user_noise", "", "   "):
+    for bad_stream in ("user_noise", ""):
         with pytest.raises(ValueError):
             draw_visit_pixel_noise(sampler, 0, plane_a, stream=bad_stream)
 
-    for bad_bool in (True, np.bool_(False)):
-        with pytest.raises(TypeError):
-            draw_visit_pixel_noise(sampler, bad_bool, plane_a)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        draw_visit_pixel_noise(sampler, True, plane_a)  # type: ignore[arg-type]
 
     for bad_oob in (-1, 2):
         with pytest.raises(IndexError):

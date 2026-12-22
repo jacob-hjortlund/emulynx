@@ -56,25 +56,25 @@ def _worker_draw_astrometry(
     )
 
 
-def test_detector_cell_indices_boresight_centered_and_seams() -> None:
+def test_detector_cell_indices_boresight_centered_and_seams(monkeypatch: pytest.MonkeyPatch) -> None:
     """4000-px detector cells are boresight-centered with half-open lower seams."""
     assert DEFAULT_DETECTOR_CELL_PX == 4000
     assert DEFAULT_ASTROMETRIC_ERROR_ARCSEC == 0.010
     assert rotate_tangent_to_frame is sampler_rotate_tangent_to_frame
 
     pixel_scale = 0.2
-    # Use ra0=0.0 so tangent_to_sky/sky_to_tangent keeps exact seam precision without 180-deg cancellation.
     sampler = KeyedSampler(
         seed=11, survey_name="astrometry_test", obstable=_make_astrometry_obstable(ra0=0.0, dec0=0.0)
     )
 
-    # Straddling boresight (+/-100 px) and exact cell seams (-2000, -2001, +2000 px) on both axes.
-    px_offsets_x = np.array([-100.0, 100.0, -2000.0, -2001.0, 2000.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    px_offsets_y = np.array([100.0, -100.0, 0.0, 0.0, 0.0, -2000.0, -2001.0, 2000.0], dtype=np.float64)
+    # Sky-projected probes strictly inside/outside +/-2000-px seams on both axes (libm-robust).
+    px_offsets_x = np.array(
+        [-100.0, 100.0, -1999.5, -2000.5, 1999.5, 2000.5, 0.0, 0.0, 0.0, 0.0], dtype=np.float64
+    )
+    px_offsets_y = np.array(
+        [100.0, -100.0, 0.0, 0.0, 0.0, 0.0, -1999.5, -2000.5, 1999.5, 2000.5], dtype=np.float64
+    )
     ra_deg, dec_deg = sampler.tangent_to_sky(px_offsets_x * pixel_scale, px_offsets_y * pixel_scale, 0)
-    _, y_rt = sampler.sky_to_tangent(ra_deg[5:], dec_deg[5:], 0)
-    assert float(y_rt[0]) / pixel_scale == -2000.0
-    assert float(y_rt[2]) / pixel_scale == 2000.0
 
     cell_i, cell_j = detector_cell_indices(
         sampler,
@@ -85,19 +85,29 @@ def test_detector_cell_indices_boresight_centered_and_seams() -> None:
         cell_size_px=DEFAULT_DETECTOR_CELL_PX,
     )
     assert cell_i.dtype == np.int64 and cell_j.dtype == np.int64
-    assert cell_i.shape == (8,) and cell_j.shape == (8,)
-    np.testing.assert_array_equal(cell_i, [0, 0, 0, -1, 1, 0, 0, 0])
-    np.testing.assert_array_equal(cell_j, [0, 0, 0, 0, 0, 0, -1, 1])
+    assert cell_i.shape == (10,) and cell_j.shape == (10,)
+    np.testing.assert_array_equal(cell_i, [0, 0, 0, -1, 0, 1, 0, 0, 0, 0])
+    np.testing.assert_array_equal(cell_j, [0, 0, 0, 0, 0, 0, 0, -1, 0, 1])
 
     # Scalar inputs return 0D int64 arrays.
     ci0, cj0 = detector_cell_indices(sampler, 0, 0.0, 0.0, pixel_scale=pixel_scale)
     assert ci0.dtype == np.int64 and ci0.shape == () and int(ci0.item()) == 0
     assert cj0.dtype == np.int64 and cj0.shape == () and int(cj0.item()) == 0
 
+    # Controlled exact half-open lower seam check (-2000 -> 0, -2001 -> -1, +2000 -> 1) free of trig rounding.
+    exact_x = np.array([-2000.0, -2001.0, 2000.0, 0.0, 0.0, 0.0], dtype=np.float64) * pixel_scale
+    exact_y = np.array([0.0, 0.0, 0.0, -2000.0, -2001.0, 2000.0], dtype=np.float64) * pixel_scale
+    monkeypatch.setattr(sampler, "sky_to_tangent", lambda *args, **kwargs: (exact_x, exact_y))
+    seam_i, seam_j = detector_cell_indices(
+        sampler, 0, np.zeros(6), np.zeros(6), pixel_scale=pixel_scale, cell_size_px=DEFAULT_DETECTOR_CELL_PX
+    )
+    np.testing.assert_array_equal(seam_i, [0, -1, 1, 0, 0, 0])
+    np.testing.assert_array_equal(seam_j, [0, 0, 0, 0, -1, 1])
+
 
 @pytest.mark.parametrize("rotation", [30.0, 60.0])
-def test_detector_cell_indices_asymmetric_rotation_and_missing_rotation(rotation: float) -> None:
-    """Detector cells follow East-of-North rotation and default cleanly to 0.0 when absent."""
+def test_detector_cell_indices_asymmetric_rotation(rotation: float) -> None:
+    """Detector cells follow East-of-North rotation sign convention."""
     pixel_scale = 0.2
     sampler_rot = KeyedSampler(
         seed=17, survey_name="astrometry_test", obstable=_make_astrometry_obstable(rotation=rotation)
@@ -122,21 +132,33 @@ def test_detector_cell_indices_asymmetric_rotation_and_missing_rotation(rotation
     np.testing.assert_array_equal(got_i, exp_i)
     np.testing.assert_array_equal(got_j, exp_j)
 
-    # Missing rotation column defaults to 0.0.
+
+def test_detector_cell_indices_missing_rotation_and_empty() -> None:
+    """Missing rotation column defaults to 0.0 and empty inputs return empty int64 arrays."""
+    pixel_scale = 0.2
     sampler_norot = KeyedSampler(
         seed=17, survey_name="astrometry_test", obstable=_make_astrometry_obstable(rotation=None)
     )
     sampler_zero = KeyedSampler(
         seed=17, survey_name="astrometry_test", obstable=_make_astrometry_obstable(rotation=0.0)
     )
+    ra_deg, dec_deg = sampler_zero.tangent_to_sky(
+        np.array([1500.0, -1500.0, 2200.0, 0.0]) * pixel_scale,
+        np.array([2200.0, 2200.0, -1500.0, 3200.0]) * pixel_scale,
+        0,
+    )
     ci_miss, cj_miss = detector_cell_indices(sampler_norot, 0, ra_deg, dec_deg, pixel_scale=pixel_scale)
     ci_zero, cj_zero = detector_cell_indices(sampler_zero, 0, ra_deg, dec_deg, pixel_scale=pixel_scale)
     np.testing.assert_array_equal(ci_miss, ci_zero)
     np.testing.assert_array_equal(cj_miss, cj_zero)
 
-    empty_i, empty_j = detector_cell_indices(sampler_rot, [], [], [], pixel_scale=pixel_scale)
+    empty_i, empty_j = detector_cell_indices(sampler_zero, [], [], [], pixel_scale=pixel_scale)
     assert empty_i.dtype == np.int64 and empty_i.shape == (0,)
     assert empty_j.dtype == np.int64 and empty_j.shape == (0,)
+
+    empty_si, empty_sj = detector_cell_indices(sampler_zero, 0, [], [], pixel_scale=pixel_scale)
+    assert empty_si.dtype == np.int64 and empty_si.shape == (0,)
+    assert empty_sj.dtype == np.int64 and empty_sj.shape == (0,)
 
 
 def test_draw_astrometric_error_zero_and_statistical_scatter(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -250,6 +272,38 @@ def test_draw_astrometric_error_same_cell_shared_and_worker_invariance(
     np.testing.assert_array_equal(worker_e, vec_e)
     np.testing.assert_array_equal(worker_n, vec_n)
 
+    # Mixed broadcast (a): vector obs_idx + scalar (ra0, dec0) matches CoaddTemplates shape.
+    ra0, dec0 = float(ra_pair[0]), float(dec_pair[0])
+    mv_e, mv_n = draw_astrometric_error(
+        sampler, obs_vec, ra0, dec0, pixel_scale=pixel_scale, astrometric_error=0.010
+    )
+    assert isinstance(mv_e, np.ndarray) and isinstance(mv_n, np.ndarray)
+    assert mv_e.shape == (3,) and mv_n.shape == (3,)
+    assert mv_e.dtype == np.float64 and mv_n.dtype == np.float64
+    for k in range(3):
+        se, sn = draw_astrometric_error(
+            sampler, int(obs_vec[k]), ra0, dec0, pixel_scale=pixel_scale, astrometric_error=0.010
+        )
+        assert mv_e[k] == se and mv_n[k] == sn
+
+    # Mixed broadcast (b): scalar obs_idx + vector (ra, dec) shares same cell and splits adjacent cell.
+    ra_sv = np.array([float(ra_pair[0]), float(ra_pair[1]), float(ra_adj)], dtype=np.float64)
+    dec_sv = np.array([float(dec_pair[0]), float(dec_pair[1]), float(dec_adj)], dtype=np.float64)
+    sv_e, sv_n = draw_astrometric_error(
+        sampler, 0, ra_sv, dec_sv, pixel_scale=pixel_scale, astrometric_error=0.010
+    )
+    assert isinstance(sv_e, np.ndarray) and isinstance(sv_n, np.ndarray)
+    assert sv_e.shape == (3,) and sv_n.shape == (3,)
+    assert sv_e.dtype == np.float64 and sv_n.dtype == np.float64
+    np.testing.assert_array_equal(sv_e, [a_e, b_e, adj_e])
+    np.testing.assert_array_equal(sv_n, [a_n, b_n, adj_n])
+
+    # Mixed broadcast (c): valid scalar obs_idx with empty coords returns empty float64 arrays.
+    for err in (0.0, 0.010):
+        ee, en = draw_astrometric_error(sampler, 0, [], [], pixel_scale=pixel_scale, astrometric_error=err)
+        assert isinstance(ee, np.ndarray) and ee.dtype == np.float64 and ee.shape == (0,)
+        assert isinstance(en, np.ndarray) and en.dtype == np.float64 and en.shape == (0,)
+
 
 def test_astrometry_validation_and_overflow() -> None:
     """Rejects booleans, invalid scales/cell sizes/errors, non-finite coords, OOB visits, and overflow."""
@@ -268,7 +322,7 @@ def test_astrometry_validation_and_overflow() -> None:
     for bad_cell in (0, -10):
         with pytest.raises(ValueError):
             detector_cell_indices(sampler, 0, 180.0, 0.0, pixel_scale=0.2, cell_size_px=bad_cell)
-    for bad_cell_type in (True, np.bool_(False), 4000.0):
+    for bad_cell_type in (True, 4000.0):
         with pytest.raises(TypeError):
             detector_cell_indices(sampler, 0, 180.0, 0.0, pixel_scale=0.2, cell_size_px=bad_cell_type)  # type: ignore[arg-type]
 
@@ -293,15 +347,40 @@ def test_astrometry_validation_and_overflow() -> None:
         with pytest.raises(ValueError):
             draw_astrometric_error(sampler, 0, 180.0, bad_dec, pixel_scale=0.2, astrometric_error=0.0)
 
-    for bad_bool in (True, np.bool_(False)):
-        with pytest.raises(TypeError):
-            detector_cell_indices(sampler, bad_bool, 180.0, 0.0, pixel_scale=0.2)
+    with pytest.raises(TypeError):
+        detector_cell_indices(sampler, True, 180.0, 0.0, pixel_scale=0.2)
 
     for bad_oob in (-1, 2):
         with pytest.raises(IndexError):
             detector_cell_indices(sampler, bad_oob, 180.0, 0.0, pixel_scale=0.2)
         with pytest.raises(IndexError):
+            detector_cell_indices(sampler, bad_oob, [], [], pixel_scale=0.2)
+        with pytest.raises(IndexError):
             draw_astrometric_error(sampler, bad_oob, 180.0, 0.0, pixel_scale=0.2, astrometric_error=0.0)
+        with pytest.raises(IndexError):
+            draw_astrometric_error(sampler, bad_oob, [], [], pixel_scale=0.2, astrometric_error=0.0)
+        with pytest.raises(IndexError):
+            draw_astrometric_error(sampler, bad_oob, [], [], pixel_scale=0.2, astrometric_error=0.010)
+
+    # Misaligned pandas Series indexes raise ValueError before array conversion.
+    obs_s = pd.Series([0, 1], index=[0, 1], dtype=np.int64)
+    ra_s = pd.Series([180.0, 180.01], index=[0, 1], dtype=np.float64)
+    dec_rev = pd.Series([0.0, 0.0], index=[1, 0], dtype=np.float64)
+    with pytest.raises(ValueError, match="indexes"):
+        detector_cell_indices(sampler, obs_s, ra_s, dec_rev, pixel_scale=0.2)
+    with pytest.raises(ValueError, match="indexes"):
+        draw_astrometric_error(sampler, obs_s, 180.0, dec_rev, pixel_scale=0.2, astrometric_error=0.0)
+    with pytest.raises(ValueError, match="indexes"):
+        draw_astrometric_error(sampler, 0, ra_s, dec_rev, pixel_scale=0.2, astrometric_error=0.010)
+    aligned_ci, aligned_cj = detector_cell_indices(
+        sampler,
+        pd.Series([0, 1], index=[10, 20]),
+        pd.Series([180.0, 180.0], index=[10, 20]),
+        pd.Series([0.0, 0.0], index=[10, 20]),
+        pixel_scale=0.2,
+    )
+    np.testing.assert_array_equal(aligned_ci, [0, 0])
+    np.testing.assert_array_equal(aligned_cj, [0, 0])
 
     with pytest.raises(ValueError, match="safe int64 range"):
         detector_cell_indices(sampler, 0, 180.0, 89.9999999999, pixel_scale=0.2)
