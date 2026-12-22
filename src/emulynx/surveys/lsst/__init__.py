@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
+from typing import TYPE_CHECKING, Any
+
 from ...emulate import register_default_emulator
 from .association import BipartiteAssociation, NearestNeighbourAssociation
 from .extendedness import Extendedness
@@ -11,6 +14,13 @@ from .preset import LSSTAlertEmulator
 from .summaries import expand_object_state
 from .vetting import ReliabilityStep
 
+if TYPE_CHECKING:
+    from .templates import Templates as Templates
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "Templates": (".templates", "Templates"),
+}
+
 __all__ = [
     "BipartiteAssociation",
     "Extendedness",
@@ -19,7 +29,25 @@ __all__ = [
     "NearestNeighbourAssociation",
     "ObjectUpdate",
     "ReliabilityStep",
+    "Templates",
     "expand_object_state",
 ]
 
 register_default_emulator("lsst", LSSTAlertEmulator, overwrite=True)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily import and cache a public symbol from ``emulynx.surveys.lsst``."""
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_path, attr_name = target
+    module = importlib.import_module(module_path, __name__)
+    value = getattr(module, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    """Return module attributes including lazily exported public symbols."""
+    return sorted(set(globals()) | set(__all__))

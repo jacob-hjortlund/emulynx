@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 
@@ -14,8 +14,12 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import ArrayLike
 
+from emulynx import Stage, StaticLightStage, VisitContext, Workspace
+from emulynx.components import build_component_table
 from emulynx.exceptions import CompatibilityError
+from emulynx.images import Gaussian, Template, UsePSF
 from emulynx.images.astrometry import DEFAULT_ASTROMETRIC_ERROR_ARCSEC, DEFAULT_DETECTOR_CELL_PX
+from emulynx.images.templates import _COADD_CACHE_PRODUCT
 from emulynx.surveys.lsst.templates import LSST_DEFAULT_EXT_COEFF, Templates
 
 
@@ -421,3 +425,222 @@ def test_lsst_templates_transparency_cut_exact_and_four_tier_precedence(
     t2_stage._filter_quality_and_seeing(info_t2_map.obstable, np.array([0, 1], dtype=np.int64), "r")
     t3_stage._filter_quality_and_seeing(info_t3.obstable, np.array([0], dtype=np.int64), "u")
     assert filter_reads == []
+
+
+@pytest.fixture
+def lsst_template_runner(
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+    make_passbands: Any,
+) -> Callable[..., tuple[Workspace, Callable[..., Template | None]]]:
+    """Build a workspace and ``run_visit(stage, obs_idx)`` helper for ``lsst.Templates``."""
+
+    def _build(
+        times: Sequence[float],
+        seeing: ArrayLike | None = None,
+        *,
+        airmass: ArrayLike | None = None,
+    ) -> tuple[Workspace, Callable[..., Template | None]]:
+        n = len(times)
+        info = _make_lsst_survey(
+            filters=("r",) * n,
+            times=times,
+            seeing=np.full(n, 0.8) if seeing is None else seeing,
+            airmass=np.ones(n) if airmass is None else airmass,
+            make_passbands=make_passbands,
+        )
+        obs = info.obstable
+        comp = build_component_table(
+            {"SNIa": make_nested_frame([comp_row(0, 180.0, 0.0, [obs_dict(0, float(times[0]), 0.0, "r")])])},
+            survey_idx=0,
+        )
+        work = make_workspace(
+            components=comp, survey_info=info, extra_lifetimes={_COADD_CACHE_PRODUCT: "scene"}
+        )
+        run_stage_in_workspace(work, UsePSF(Gaussian()), stage_idx=0)
+        run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
+
+        def _run_visit(stage: Templates, obs_idx: int, *, mjd: float | None = None) -> Template | None:
+            work._set_visit(
+                VisitContext(
+                    obs_idx,
+                    float(obs["time"].iloc[obs_idx]) if mjd is None else mjd,
+                    str(obs["filter"].iloc[obs_idx]),
+                    0.2,
+                    0.0,
+                    None,
+                    None,
+                )
+            )
+            run_stage_in_workspace(work, stage, stage_idx=2)
+            with work._stage_scope(
+                3, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}
+            ):
+                return work["template"]  # type: ignore[no-any-return]
+
+        return work, _run_visit
+
+    return _build
+
+
+def test_lsst_templates_release_boundaries_exact_nextafter_and_non_dyadic(
+    lsst_template_runner: Callable[..., tuple[Workspace, Callable[..., Template | None]]],
+) -> None:
+    """Pin exact, ``nextafter``, non-dyadic (365.1, lag=0), and ``survey_start`` release boundaries."""
+    t0 = 60000.0
+    default_stage, nd_stage = Templates(), Templates(release_interval=365.1, release_lag=0.0)
+    assert default_stage._release_number(t0, t0) < 1 and (60365.1 - t0) / 365.1 < 1.0
+    for stage, interval, lag in ((default_stage, 365.25, 365.25), (nd_stage, 365.1, 0.0)):
+        for n in (1, 2, 3):
+            b = t0 + n * interval + lag
+            assert stage._release_number(np.nextafter(b, -np.inf), t0) == n - 1
+            assert stage._release_number(b, t0) == n
+            assert stage._release_number(np.nextafter(b, np.inf), t0) == n
+
+    # Full run(work) across DR1/DR2 exact and nextafter boundaries (including VisitContext mjd drift).
+    b1, b2 = t0 + 365.25 + 365.25, t0 + 2.0 * 365.25 + 365.25
+    _, run_visit = lsst_template_runner(
+        [
+            t0,
+            t0 + 500.0,
+            np.nextafter(b1, -np.inf),
+            b1,
+            np.nextafter(b1, np.inf),
+            np.nextafter(b2, -np.inf),
+            b2,
+        ]
+    )
+    for obs_idx, expected_obs in ((2, (0, 1)), (3, (0,)), (4, (0,)), (5, (0,)), (6, (0, 1, 2))):
+        tmpl = run_visit(default_stage, obs_idx)
+        assert tmpl is not None and tmpl.obs_indices == expected_obs
+    drifted = run_visit(default_stage, 3, mjd=float(np.nextafter(b1, -np.inf)))
+    assert drifted is not None and drifted.obs_indices == (0,)
+
+    # Non-dyadic release_interval=365.1, release_lag=0.0: active visit never enters its own template.
+    b1_nd = t0 + 365.1
+    _, run_nd = lsst_template_runner(
+        [t0, t0 + 200.0, np.nextafter(b1_nd, -np.inf), b1_nd, np.nextafter(b1_nd, np.inf)]
+    )
+    for obs_idx, expected_obs in ((2, (0, 1)), (3, (0, 1, 2)), (4, (0, 1, 2))):
+        tmpl = run_nd(nd_stage, obs_idx)
+        assert tmpl is not None and tmpl.obs_indices == expected_obs
+
+    # survey_start override prevents calendar shift on a trimmed ObsTable starting at t0 + 200.
+    _, run_trimmed = lsst_template_runner([t0 + 200.0, t0 + 500.0, b1])
+    shifted, anchored = run_trimmed(Templates(), 2), run_trimmed(Templates(survey_start=t0), 2)
+    assert shifted is not None and shifted.obs_indices == (0, 1)
+    assert anchored is not None and anchored.obs_indices == (0,)
+
+
+def test_lsst_templates_pre_release_and_active_release_quantile_selection(
+    lsst_template_runner: Callable[..., tuple[Workspace, Callable[..., Template | None]]],
+) -> None:
+    """Verify pre-release max=12 tie-breaking, active-release quantile counts, and empty/min_visits None."""
+    t0 = 60000.0
+    # Pre-release: 16 earlier visits (0/1 fail cuts), 14 pass with a 0.90" tie split at slot 12.
+    pre_seeing = [
+        1.45,
+        0.70,
+        0.90,
+        0.60,
+        0.90,
+        0.80,
+        0.90,
+        0.95,
+        0.85,
+        0.75,
+        0.65,
+        0.90,
+        0.90,
+        0.90,
+        0.55,
+        0.88,
+        0.80,
+    ]
+    pre_airmass = [1.0, 2.5, *([1.0] * 15)]  # idx 0 fails seeing (>1.4), idx 1 fails transparency.
+    _, run_pre = lsst_template_runner(
+        [t0 + 10.0 * i for i in range(16)] + [t0 + 600.0], pre_seeing, airmass=pre_airmass
+    )
+    tmpl_pre = run_pre(Templates(), 16)
+    expected_pre = tuple(sorted(sorted(range(2, 16), key=lambda i: (pre_seeing[i], i))[:12]))
+    assert 12 in expected_pre and 13 not in expected_pre
+    assert tmpl_pre is not None and len(tmpl_pre.obs_indices) == 12 and tmpl_pre.obs_indices == expected_pre
+
+    # Active release quantile counts across N = 5, 12, 36, 37, 38 -> 5, 12, 12, 12, 13.
+    stage = Templates()
+    for n_y1, expected_k in ((5, 5), (12, 12), (36, 12), (37, 12), (38, 13)):
+        y1_seeing = [0.60 + 0.02 * (i // 2) for i in range(n_y1)][::-1]
+        times = [*(t0 + 5.0 * i for i in range(n_y1)), t0 + 365.25, t0 + 500.0, t0 + 750.0]
+        _, run_q = lsst_template_runner(times, [*y1_seeing, 0.50, 0.50, 0.80])
+        tmpl_q = run_q(stage, len(times) - 1)
+        expected_q = tuple(sorted(sorted(range(n_y1), key=lambda i: (y1_seeing[i], i))[:expected_k]))
+        assert (
+            tmpl_q is not None and len(tmpl_q.obs_indices) == expected_k and tmpl_q.obs_indices == expected_q
+        )
+
+    # Empty active release (Y1 fail, Y2 pass) -> None (no pre-release fallback); < min_visits -> None.
+    _, run_empty = lsst_template_runner(
+        [t0, t0 + 50.0, t0 + 400.0, t0 + 450.0, t0 + 750.0], (1.60, 1.50, 0.70, 0.75, 0.80)
+    )
+    assert run_empty(stage, 4) is None
+    _, run_few = lsst_template_runner([t0, t0 + 10.0, t0 + 750.0], (0.80, 0.85, 0.80))
+    assert run_few(Templates(min_visits=3), 2) is None
+
+
+def test_lsst_templates_active_release_o1_selection_cache(
+    lsst_template_runner: Callable[..., tuple[Workspace, Callable[..., Template | None]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify O(1) active-release selection caching across 50 visits and < cutoff invalidation."""
+    t0, n_y1, n_dr1 = 60000.0, 20, 50
+    times = [t0 + 5.0 * i for i in range(n_y1)] + [t0 + 740.0 + float(j) for j in range(n_dr1 + 2)]
+    seeing = [0.60 + 0.03 * i for i in range(n_y1)] + [0.85] * (n_dr1 + 2)
+    work, run_visit = lsst_template_runner(times, seeing)
+
+    counts = {"filter": 0, "time_bounds": 0}
+    orig_filter, orig_tb = Templates._filter_quality_and_seeing, ObsTable.time_bounds
+
+    def _spy_filter(
+        self: Templates, obstable: ObsTable, obs_idx: np.ndarray, band: str
+    ) -> tuple[np.ndarray, np.ndarray]:
+        counts["filter"] += 1
+        return orig_filter(self, obstable, obs_idx, band)
+
+    def _spy_tb(self: ObsTable) -> tuple[float, float]:
+        counts["time_bounds"] += 1
+        return orig_tb(self)
+
+    monkeypatch.setattr(Templates, "_filter_quality_and_seeing", _spy_filter)
+    monkeypatch.setattr(ObsTable, "time_bounds", _spy_tb)
+
+    stage = Templates()
+    for j in range(n_dr1):
+        obs_idx = n_y1 + j
+        tmpl = run_visit(stage, obs_idx)
+        assert tmpl is not None and tmpl.obs_indices == tuple(range(12))
+        if j % 10 == 0:
+            work._history._append_visit(
+                VisitContext(obs_idx, times[obs_idx], "r", 0.2, 0.0, None, None),
+                pd.DataFrame({"flux": [100.0]}),
+                None,
+                None,
+                scene_id=0,
+            )
+    assert counts == {"filter": 1, "time_bounds": 1}
+
+    # Synthetic detection with mjd < cutoff_mjd invalidates cache, drops obs_idx=0, then re-caches.
+    work._history._append_visit(
+        VisitContext(0, times[0], "r", 0.2, 0.0, None, None),
+        pd.DataFrame({"flux": [100.0]}),
+        None,
+        None,
+        scene_id=0,
+    )
+    tmpl_after = run_visit(stage, n_y1 + n_dr1)
+    tmpl_cached = run_visit(stage, n_y1 + n_dr1 + 1)
+    assert counts == {"filter": 2, "time_bounds": 1}
+    assert tmpl_after is not None and tmpl_after.obs_indices == tuple(range(1, 13))
+    assert tmpl_cached is not None and tmpl_cached.obs_indices == tuple(range(1, 13))

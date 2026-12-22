@@ -15,9 +15,10 @@ from numpy.typing import NDArray
 from ..._validation import require_float, require_int, require_nonempty_str
 from ...exceptions import CompatibilityError
 from ...images.astrometry import DEFAULT_ASTROMETRIC_ERROR_ARCSEC, DEFAULT_DETECTOR_CELL_PX
-from ...images.templates import CoaddTemplates
+from ...images.templates import _COADD_CACHE_PRODUCT, CoaddTemplates, _SceneTemplateCache
 from ...sampler import _read_obstable_floats
 from ...stages import _unique_obstable_filters, _validate_obstable_float_col
+from ...workspace import Workspace
 
 __all__ = [
     "LSST_DEFAULT_EXT_COEFF",
@@ -39,6 +40,25 @@ _EMPTY_INT64: NDArray[np.int64] = np.empty(0, dtype=np.int64)
 _EMPTY_INT64.flags.writeable = False
 _EMPTY_FLOAT64: NDArray[np.float64] = np.empty(0, dtype=np.float64)
 _EMPTY_FLOAT64.flags.writeable = False
+_SelectionCacheEntry = tuple[
+    int,
+    float,
+    int,
+    NDArray[np.int64],
+    tuple[float, float, float, int, dict[str, float] | float | None],
+]
+
+
+def _select_sharpest(
+    obs_idx: NDArray[np.int64], seeing: NDArray[np.float64], limit: int
+) -> NDArray[np.int64]:
+    """Return up to ``limit`` sharpest visits ordered ascending by ``(seeing, obs_idx)``."""
+    if obs_idx.size == 0:
+        return _EMPTY_INT64
+    order = np.lexsort((obs_idx, seeing))
+    selected = np.asarray(obs_idx[order[:limit]], dtype=np.int64)
+    selected.flags.writeable = False
+    return selected
 
 
 def _normalize_ext_coeff(
@@ -56,11 +76,11 @@ def _normalize_ext_coeff(
 
 
 class Templates(CoaddTemplates):
-    """LSST DRP coadd template stage applying seeing, transparency, and release parameters.
+    """LSST DRP coadd template stage with seeing, transparency, and release-schedule selection.
 
     Subclasses :class:`~emulynx.images.CoaddTemplates` with LSSTCam DRP defaults for
     seeing and effective-time zeropoint-scale quality cuts, annual data-release
-    cadence parameters, and per-axis detector-cell astrometric error. Transparency
+    cadence selection, and per-axis detector-cell astrometric error. Transparency
     evaluation follows a strict four-tier precedence:
 
     0. Direct ``effTimeZeroPointScale`` column in ``ObsTable`` (bypasses ``airmass``
@@ -297,3 +317,63 @@ class Templates(CoaddTemplates):
 
         mask = (seeing <= self.max_seeing) & (eff_zp >= self.min_eff_time_zp_scale)
         return np.asarray(obs_idx[mask], dtype=np.int64), np.asarray(seeing[mask], dtype=np.float64)
+
+    def _release_number(self, visit_mjd: float, t0: float) -> int:
+        """Return active DRP release number (``0`` for pre-release, ``>= 1`` for DRn)."""
+        interval = self.release_interval
+        lag = self.release_lag
+        release_num = max(0, math.floor((visit_mjd - t0 - lag) / interval))
+        while visit_mjd >= t0 + (release_num + 1) * interval + lag:
+            release_num += 1
+        while release_num > 0 and visit_mjd < t0 + release_num * interval + lag:
+            release_num -= 1
+        return release_num
+
+    def _select_visits(self, candidate_obs_idx: NDArray[np.int64], work: Workspace) -> NDArray[np.int64]:
+        """Select quality-filtered sharpest visits using pre-release or cached active DRP rules."""
+        visit = work.visit
+        assert visit is not None
+        obstable, band = work.survey_info.obstable, visit.filter
+        cache: _SceneTemplateCache = work[_COADD_CACHE_PRODUCT]
+        t0 = self.survey_start
+        if t0 is None:
+            t0_cached = cache.selection_cache.get("_t0")
+            if t0_cached is None:
+                t0 = float(obstable.time_bounds()[0])
+                cache.selection_cache["_t0"] = t0
+            else:
+                t0 = float(t0_cached)
+
+        visit_time = cache.visit_time(band, visit.obs_idx, fallback=visit.mjd)
+        release_num = self._release_number(visit_time, t0)
+        if release_num < 1:
+            qual_obs, qual_seeing = self._filter_quality_and_seeing(obstable, candidate_obs_idx, band)
+            return _select_sharpest(qual_obs, qual_seeing, self.pre_release_max_visits)
+
+        eff_cutoff = min(t0 + release_num * self.release_interval, visit_time)
+        params = (
+            self.max_seeing,
+            self.min_eff_time_zp_scale,
+            self.quantile_max,
+            self.n_visits_min,
+            self.ext_coeff,
+        )
+        band_cache: dict[str, _SelectionCacheEntry] = cache.selection_cache.setdefault("_bands", {})
+        n_det = cache.last_n_detections
+        entry = band_cache.get(band)
+        if entry is not None and entry[0] == release_num and entry[1] == eff_cutoff and entry[4] == params:
+            cached_n_det, cached_sel = entry[2], entry[3]
+            if n_det == cached_n_det:
+                return cached_sel
+            if n_det > cached_n_det:
+                det_mjd, _ = work["history"].detection_column_arrays(("mjd",))["mjd"]
+                if bool(np.all(det_mjd[cached_n_det:n_det] >= eff_cutoff)):
+                    band_cache[band] = (release_num, eff_cutoff, n_det, cached_sel, params)
+                    return cached_sel
+
+        pool = cache.candidate_visits(band, eff_cutoff)
+        qual_obs, qual_seeing = self._filter_quality_and_seeing(obstable, pool, band)
+        limit = max(int(np.round(self.quantile_max * qual_obs.size)), self.n_visits_min)
+        selected = _select_sharpest(qual_obs, qual_seeing, limit)
+        band_cache[band] = (release_num, eff_cutoff, n_det, selected, params)
+        return selected
