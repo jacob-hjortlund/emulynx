@@ -3,11 +3,35 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
+import pandas as pd
 import pytest
+from lightcurvelynx.obstable.obs_table import ObsTable
 
-from emulynx.images import Gaussian, ImagePlane, Moffat, SceneGrid, Template, TemplatePSF
+from emulynx import (
+    CompatibilityError,
+    PipelineEmulator,
+    SceneStage,
+    Stage,
+    StaticLightStage,
+    VisitContext,
+    Workspace,
+    emulate_products,
+)
+from emulynx.images import (
+    Gaussian,
+    ImagePlane,
+    Moffat,
+    PerfectTemplates,
+    SceneGrid,
+    Template,
+    TemplatePSF,
+    UsePSF,
+    build_scene_grid,
+)
 from emulynx.images import templates as templates_mod
 from emulynx.images.grid import PSF_SUPPORT_SIGMA_MULTIPLIER
 from emulynx.images.templates import (
@@ -17,6 +41,8 @@ from emulynx.images.templates import (
     _psf_native_half_width,
     _render_native_psf_stamp,
 )
+
+from .conftest import make_survey_from_obstable
 
 
 def _make_unit_kernel(size: int = 5) -> np.ndarray:
@@ -298,3 +324,261 @@ def test_convolve_static_light_native_short_circuits_empty(
         assert out.shape == (ny_nat, nx_nat)
         assert out.dtype == np.float64
         np.testing.assert_array_equal(out, np.zeros((ny_nat, nx_nat), dtype=np.float64))
+
+
+class _FakeStaticLightPlane:
+    """Minimal duck-typed StaticLightPlane returning a fixed oversampled FFT without [images] deps."""
+
+    def __init__(self, grid: SceneGrid, image_by_band: dict[str, np.ndarray]) -> None:
+        self.grid = grid
+        self._fft_by_band = {band: np.fft.rfft2(arr) for band, arr in image_by_band.items()}
+
+    def fourier(self, band: str) -> np.ndarray:
+        return self._fft_by_band[band]
+
+
+def _make_visit_context(obs: ObsTable, obs_idx: int = 0) -> VisitContext:
+    """Construct a VisitContext for row ``obs_idx`` of ``obs``."""
+    return VisitContext(
+        obs_idx=obs_idx,
+        mjd=float(obs["time"].iloc[obs_idx]),
+        filter=str(obs["filter"].iloc[obs_idx]),
+        pixel_scale=float(obs.get_value_per_row("pixel_scale")[obs_idx]),
+        rotation=0.0,
+        psf_sigma=None,
+        sigma_f=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("profile", "flux_tol"),
+    [(Gaussian(), 1e-3), (Moffat(beta=2.5), 1e-3)],
+    ids=["gaussian", "moffat_2p5"],
+)
+def test_perfect_templates_with_duck_typed_static_light(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    profile: Any,
+    flux_tol: float,
+) -> None:
+    """PerfectTemplates produces noise-free native Template conserving flux and centroid."""
+    native_scale = 0.2
+    obs = make_seeing_obstable(0.8, pixel_scale=native_scale)
+    survey = make_survey_from_obstable(obs)
+    visit = _make_visit_context(obs, obs_idx=0)
+    work = make_workspace(
+        survey_info=survey,
+        visit=visit,
+        extra_lifetimes={},
+    )
+    run_stage_in_workspace(work, UsePSF(profile), stage_idx=0)
+
+    grid = SceneGrid(
+        ra0=180.0,
+        dec0=0.0,
+        native_pixel_scale=native_scale,
+        oversampling=2,
+        nx=64,
+        ny=64,
+        origin_i=-31,
+        origin_j=-29,
+        pad_native_px=0,
+    )
+    imp_i, imp_j = -grid.origin_i + 3, -grid.origin_j - 5
+    x_true, y_true = grid.pixel_to_plane(float(imp_i), float(imp_j))
+    total_flux_true = 250.0
+    oversampled = np.zeros(grid.shape, dtype=np.float64)
+    oversampled[imp_j, imp_i] = total_flux_true
+    fake_static = _FakeStaticLightPlane(grid, {visit.filter: oversampled})
+
+    with work._stage_scope(
+        1, Stage(), reads=frozenset(), writes=frozenset({"static_light"}), nested_specs={}
+    ):
+        work["static_light"] = fake_static
+
+    stage = PerfectTemplates()
+    assert stage.scope == "visit"
+    assert stage.on_demand is True
+    assert stage.reads == ("components", "psf", "static_light")
+    assert stage.writes == ("template",)
+
+    run_stage_in_workspace(work, stage, stage_idx=2)
+    with work._stage_scope(
+        3, Stage(), reads=frozenset({"template", "psf"}), writes=frozenset(), nested_specs={}
+    ):
+        tmpl = work["template"]
+        psf = work["psf"]
+
+    assert isinstance(tmpl, Template)
+    layout = _native_grid_layout(grid)
+    ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = layout
+    assert tmpl.image.shape == (ny_nat, nx_nat)
+    assert tmpl.image.origin_i == origin_i_nat
+    assert tmpl.image.origin_j == origin_j_nat
+    assert tmpl.image.pixel_scale == native_scale
+    assert tmpl.image.rotation == 0.0
+    assert not tmpl.image.data.flags.writeable
+    assert tmpl.image.variance is not None
+    assert not tmpl.image.variance.flags.writeable
+    np.testing.assert_array_equal(tmpl.image.variance, 0.0)
+    assert tmpl.mean_variance == 0.0
+    assert tmpl.err_tmpl == (0.0, 0.0)
+    assert tmpl.obs_indices == (visit.obs_idx,)
+    assert tmpl.weights == (1.0,)
+    assert tmpl.astrometric_error is None
+    assert tmpl.cell_size_px is None
+
+    assert tmpl.psf.pixel_scale == native_scale
+    assert not tmpl.psf.kernel.flags.writeable
+    expected_psf = _render_native_psf_stamp(psf, visit.obs_idx, native_scale)
+    np.testing.assert_allclose(tmpl.psf.kernel, expected_psf, rtol=1e-14, atol=1e-14)
+
+    flux_meas = float(tmpl.image.data.sum())
+    assert abs(flux_meas - total_flux_true) / total_flux_true < flux_tol
+    ii, jj = np.meshgrid(np.arange(nx_nat, dtype=np.float64), np.arange(ny_nat, dtype=np.float64))
+    i_cent = float(np.sum(tmpl.image.data * ii) / flux_meas)
+    j_cent = float(np.sum(tmpl.image.data * jj) / flux_meas)
+    x_cent, y_cent = tmpl.image.pixel_to_plane(i_cent, j_cent)
+    assert abs(float(x_cent) - float(x_true)) / native_scale < 1e-3
+    assert abs(float(y_cent) - float(y_true)) / native_scale < 1e-3
+
+
+def test_perfect_templates_static_light_none_point_source_pipeline(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+) -> None:
+    """With StaticLightStage() writing None, PerfectTemplates builds a zero-flux native Template."""
+    native_scale = 0.2
+    obs = make_seeing_obstable(0.8, pixel_scale=native_scale)
+    survey = make_survey_from_obstable(obs)
+    visit = _make_visit_context(obs, obs_idx=0)
+    work = make_workspace(survey_info=survey, visit=visit)
+
+    run_stage_in_workspace(work, UsePSF(Gaussian()), stage_idx=0)
+    run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
+    run_stage_in_workspace(work, PerfectTemplates(), stage_idx=2)
+
+    with work._stage_scope(
+        3,
+        Stage(),
+        reads=frozenset({"components", "psf", "static_light", "template"}),
+        writes=frozenset(),
+        nested_specs={},
+    ):
+        assert work["static_light"] is None
+        components = work["components"]
+        psf = work["psf"]
+        tmpl = work["template"]
+
+    expected_grid = build_scene_grid(components, survey, stamp_size=work.stamp_size)
+    ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = _native_grid_layout(expected_grid)
+    assert isinstance(tmpl, Template)
+    assert tmpl.image.shape == (ny_nat, nx_nat)
+    assert tmpl.image.origin_i == origin_i_nat
+    assert tmpl.image.origin_j == origin_j_nat
+    assert tmpl.image.pixel_scale == expected_grid.native_pixel_scale
+    assert tmpl.image.rotation == 0.0
+    np.testing.assert_array_equal(tmpl.image.data, 0.0)
+    assert tmpl.image.variance is not None
+    np.testing.assert_array_equal(tmpl.image.variance, 0.0)
+    assert tmpl.mean_variance == 0.0
+    assert tmpl.err_tmpl == (0.0, 0.0)
+    assert tmpl.obs_indices == (visit.obs_idx,)
+    assert tmpl.weights == (1.0,)
+    assert tmpl.astrometric_error is None
+    assert tmpl.cell_size_px is None
+    expected_psf = _render_native_psf_stamp(psf, visit.obs_idx, expected_grid.native_pixel_scale)
+    np.testing.assert_allclose(tmpl.psf.kernel, expected_psf, rtol=1e-14, atol=1e-14)
+
+
+def test_perfect_templates_check_compatibility_rejects_non_uniform_pixel_scale() -> None:
+    """check_compatibility raises CompatibilityError when ObsTable pixel_scale varies by row."""
+    table = pd.DataFrame(
+        {
+            "ra": [180.0, 180.01],
+            "dec": [0.0, 0.0],
+            "time": [60000.0, 60001.0],
+            "filter": ["r", "r"],
+            "seeing": [0.8, 0.9],
+            "pixel_scale": [0.2, 0.25],
+        }
+    )
+    survey = make_survey_from_obstable(ObsTable(table, survey_name="non_uniform"))
+    with pytest.raises(CompatibilityError, match="pixel_scale"):
+        PerfectTemplates().check_compatibility(survey)
+
+
+def test_perfect_templates_on_demand_laziness_in_pipeline_emulator(
+    monkeypatch: pytest.MonkeyPatch,
+    make_survey_info: Callable[..., Any],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+) -> None:
+    """PerfectTemplates stays idle unless a downstream stage reads 'template', then runs per visit."""
+    si = make_survey_info(
+        name="none",
+        n_visits=3,
+        filters=["r", "g", "r"],
+        pixel_scale=0.2,
+        seeing=[0.7, 0.9, 1.1],
+        times=[60000.0, 60001.0, 60002.0],
+    )
+    nf = make_nested_frame(
+        [
+            comp_row(
+                row_id=0,
+                ra=180.0,
+                dec=0.0,
+                lc=[
+                    obs_dict(obs_idx=0, mjd=60000.0, flux=100.0, band="r"),
+                    obs_dict(obs_idx=1, mjd=60001.0, flux=120.0, band="g"),
+                    obs_dict(obs_idx=2, mjd=60002.0, flux=140.0, band="r"),
+                ],
+            )
+        ]
+    )
+
+    calls: list[int] = []
+    orig_run = PerfectTemplates.run
+
+    def _spy_run(self: PerfectTemplates, work: Workspace) -> None:
+        assert work.visit is not None
+        calls.append(work.visit.obs_idx)
+        orig_run(self, work)
+
+    monkeypatch.setattr(PerfectTemplates, "run", _spy_run)
+
+    emu_unused = PipelineEmulator(
+        [SceneStage(), UsePSF(Gaussian()), StaticLightStage(), PerfectTemplates()],
+        stamp_size=31,
+    )
+    emulate_products({"sn": nf}, si, emulators={"none": emu_unused}, rng=5, progress_bar=False)
+    assert calls == []
+
+    seen_templates: list[tuple[int, Template]] = []
+
+    class _TemplateConsumer(Stage):
+        scope = "visit"
+        on_demand = False
+        reads = ("template",)
+        writes = ()
+
+        def run(self, work: Workspace) -> None:
+            assert work.visit is not None
+            seen_templates.append((work.visit.obs_idx, work["template"]))
+
+    emu_used = PipelineEmulator(
+        [SceneStage(), UsePSF(Gaussian()), StaticLightStage(), PerfectTemplates(), _TemplateConsumer()],
+        stamp_size=31,
+    )
+    emulate_products({"sn": nf}, si, emulators={"none": emu_used}, rng=5, progress_bar=False)
+    assert calls == [0, 1, 2]
+    assert [obs_idx for obs_idx, _ in seen_templates] == [0, 1, 2]
+    for obs_idx, tmpl in seen_templates:
+        assert isinstance(tmpl, Template)
+        assert tmpl.obs_indices == (obs_idx,)
+        assert tmpl.weights == (1.0,)
+        np.testing.assert_array_equal(tmpl.image.data, 0.0)

@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from .psf import UsePSF as UsePSF
     from .psf import psf_to_fourier as psf_to_fourier
     from .static_light import StaticLight as StaticLight
+    from .templates import PerfectTemplates as PerfectTemplates
     from .templates import Template as Template
     from .templates import TemplatePSF as TemplatePSF
 
@@ -44,6 +45,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "LensSpec": ("._lens_prep", "LensSpec"),
     "Moffat": (".psf", "Moffat"),
     "PSFProfile": (".psf", "PSFProfile"),
+    "PerfectTemplates": (".templates", "PerfectTemplates"),
     "RadialPSF": (".psf", "RadialPSF"),
     "RadialPSFModel": (".psf", "RadialPSFModel"),
     "SCIENCE_NOISE_STREAM": (".noise", "SCIENCE_NOISE_STREAM"),

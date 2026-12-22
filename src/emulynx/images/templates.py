@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
+from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 
 from .._validation import coerce_float64_array, require_float, require_int
-from ..workspace import PSFGridSpec, PSFModel
-from .grid import PSF_SUPPORT_SIGMA_MULTIPLIER, ImagePlane, SceneGrid
+from ..exceptions import CompatibilityError
+from ..stages import StageScope, TemplatesStage
+from ..workspace import ProductSpec, PSFGridSpec, PSFModel, Workspace
+from .grid import (
+    PSF_SUPPORT_SIGMA_MULTIPLIER,
+    ImagePlane,
+    SceneGrid,
+    _survey_grid_summary,
+    build_scene_grid,
+)
 from .psf import psf_to_fourier
 
 __all__ = [
+    "PerfectTemplates",
     "Template",
     "TemplatePSF",
 ]
@@ -264,3 +276,123 @@ def _convolve_static_light_native(
     psf_fft = psf_to_fourier(psf, obs_idx, grid, convolve_pixel=True)
     conv = np.fft.irfft2(static_fft * psf_fft, s=grid.shape)
     return np.asarray(conv[start_j::ov, start_i::ov] * (ov * ov), dtype=np.float64)
+
+
+class PerfectTemplates(TemplatesStage):
+    """Lazy per-visit stage producing noise-free native-scale north-up templates.
+
+    When ``work["static_light"]`` is a :class:`~emulynx.images.StaticLightPlane`, its
+    oversampled band FFT is convolved with the visit PSF (with native pixel boxcar
+    included) and decimated without sub-pixel shift to native pixel scale. When
+    ``work["static_light"]`` is ``None`` (point-source pipelines paired with
+    :class:`~emulynx.stages.StaticLightStage`), the stage constructs the scene grid via
+    :func:`~emulynx.images.build_scene_grid` and emits a zero-flux template carrying the
+    visit's native :class:`TemplatePSF`.
+
+    Attributes
+    ----------
+    scope : {'visit'}
+        Executes per visit.
+    on_demand : bool
+        ``True``; runs only when a downstream stage reads ``"template"``.
+    reads : tuple of str
+        ``("components", "psf", "static_light")``.
+    writes : tuple of str
+        ``("template",)``.
+    """
+
+    scope: StageScope = "visit"
+    on_demand: bool = True
+    reads: tuple[str, ...] = ("components", "psf", "static_light")
+    writes: tuple[str | ProductSpec, ...] = ("template",)
+
+    def check_compatibility(
+        self,
+        survey_info: SurveyInfo,
+        *,
+        stamp_size: int | None = None,
+        output_path: Path | None = None,
+        group_cols: Mapping[str, str] | None = None,
+        class_labels: Sequence[str] | None = None,
+    ) -> None:
+        """Verify that ``survey_info.obstable`` has uniform ``pixel_scale`` and valid PSF metadata.
+
+        Parameters
+        ----------
+        survey_info : SurveyInfo
+            Target survey metadata and observation table.
+        stamp_size : int, optional
+            Square cutout width in pixels [px] (unused).
+        output_path : pathlib.Path, optional
+            Output directory path (unused).
+        group_cols : mapping of str to str, optional
+            Resolved per-class group column mapping (unused).
+        class_labels : sequence of str, optional
+            Active class labels in the simulation (unused).
+
+        Raises
+        ------
+        CompatibilityError
+            If ``survey_info.obstable`` is empty, lacks valid uniform ``pixel_scale``
+            [arcsec / pixel], or has invalid PSF width metadata.
+        """
+        _ = (stamp_size, output_path, group_cols, class_labels)
+        _survey_grid_summary(survey_info.obstable, survey_name=survey_info.survey_name)
+
+    def run(self, work: Workspace) -> None:
+        """Build and store a noise-free native north-up :class:`Template` on ``work["template"]``.
+
+        Parameters
+        ----------
+        work : Workspace
+            Per-scene workspace with an active visit supplying ``components``, ``psf``,
+            ``static_light``, ``survey_info``, and ``stamp_size``.
+
+        Raises
+        ------
+        CompatibilityError
+            If ``work.visit`` is ``None`` or ``survey_info.obstable`` lacks valid uniform
+            grid metadata when ``static_light`` is ``None``.
+        ValueError
+            If the rendered native PSF stamp is non-finite or non-positive.
+        """
+        visit = work.visit
+        if visit is None:
+            raise CompatibilityError(
+                "PerfectTemplates requires an active visit context (work.visit is None)."
+            )
+        psf = work["psf"]
+        static_light = work["static_light"]
+        if static_light is None:
+            grid = build_scene_grid(work["components"], work.survey_info, stamp_size=work.stamp_size)
+            static_fft = None
+        else:
+            grid = static_light.grid
+            static_fft = static_light.fourier(visit.filter)
+
+        layout = _native_grid_layout(grid)
+        ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = layout
+        data = _convolve_static_light_native(static_fft, psf, visit.obs_idx, grid, layout)
+        variance = np.zeros((ny_nat, nx_nat), dtype=np.float64)
+        image = ImagePlane(
+            data=data,
+            variance=variance,
+            ra0=grid.ra0,
+            dec0=grid.dec0,
+            rotation=0.0,
+            pixel_scale=grid.native_pixel_scale,
+            origin_i=origin_i_nat,
+            origin_j=origin_j_nat,
+        )
+        psf_stamp = _render_native_psf_stamp(psf, visit.obs_idx, grid.native_pixel_scale)
+        template_psf = TemplatePSF(kernel=psf_stamp, pixel_scale=grid.native_pixel_scale)
+        work["template"] = Template(
+            image=image,
+            psf=template_psf,
+            mean_variance=0.0,
+            err_tmpl=(0.0, 0.0),
+            obs_indices=(visit.obs_idx,),
+            weights=(1.0,),
+            astrometric_error=None,
+            cell_size_px=None,
+        )
