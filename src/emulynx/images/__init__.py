@@ -6,6 +6,11 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ._lens_prep import LensSpec as LensSpec
     from ._render import StaticLightPlane as StaticLightPlane
+    from .astrometry import DEFAULT_ASTROMETRIC_ERROR_ARCSEC as DEFAULT_ASTROMETRIC_ERROR_ARCSEC
+    from .astrometry import DEFAULT_DETECTOR_CELL_PX as DEFAULT_DETECTOR_CELL_PX
+    from .astrometry import detector_cell_indices as detector_cell_indices
+    from .astrometry import draw_astrometric_error as draw_astrometric_error
+    from .astrometry import rotate_tangent_to_frame as rotate_tangent_to_frame
     from .galaxy_light import GalaxyLight as GalaxyLight
     from .grid import ImagePlane as ImagePlane
     from .grid import SceneGrid as SceneGrid
@@ -28,6 +33,8 @@ if TYPE_CHECKING:
     from .static_light import StaticLight as StaticLight
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_ASTROMETRIC_ERROR_ARCSEC": (".astrometry", "DEFAULT_ASTROMETRIC_ERROR_ARCSEC"),
+    "DEFAULT_DETECTOR_CELL_PX": (".astrometry", "DEFAULT_DETECTOR_CELL_PX"),
     "GalaxyLight": (".galaxy_light", "GalaxyLight"),
     "Gaussian": (".psf", "Gaussian"),
     "ImagePlane": (".grid", "ImagePlane"),
@@ -46,8 +53,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_scene_grid": (".grid", "build_scene_grid"),
     "check_pixel_variance_compatibility": (".noise", "check_pixel_variance_compatibility"),
     "compute_scene_reference": (".grid", "compute_scene_reference"),
+    "detector_cell_indices": (".astrometry", "detector_cell_indices"),
+    "draw_astrometric_error": (".astrometry", "draw_astrometric_error"),
     "draw_visit_pixel_noise": (".noise", "draw_visit_pixel_noise"),
     "psf_to_fourier": (".psf", "psf_to_fourier"),
+    "rotate_tangent_to_frame": (".astrometry", "rotate_tangent_to_frame"),
     "visit_background_variance": (".noise", "visit_background_variance"),
     "visit_pixel_variance": (".noise", "visit_pixel_variance"),
 }
