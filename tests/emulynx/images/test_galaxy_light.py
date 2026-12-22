@@ -23,6 +23,7 @@ from scipy.integrate import quad
 from scipy.special import gammainc
 from scipy.stats import kstest
 
+from emulynx.images import GalaxyLight
 from emulynx.images._sersic import (
     ParsedComponentSchema,
     ParsedGalaxySchema,
@@ -33,6 +34,8 @@ from emulynx.images._sersic import (
     validate_galaxy_identifier,
 )
 from emulynx.sampler import sky_to_tangent
+
+from .conftest import pa_diff_deg
 
 _POS_FIELDS = ("ra_gal", "dec_gal", "offset_ra", "offset_dec")
 
@@ -185,16 +188,9 @@ def _d(flux: dict[str, Any] | None = None, **kw: Any) -> dict[str, dict[str, Any
     return {"disk": _comp(flux, **kw)}
 
 
-def _pa_diff_deg(a_deg: float, b_deg: float) -> float:
-    """Return shortest unsigned angular difference modulo 180 degrees."""
-    return abs(((a_deg - b_deg + 90.0) % 180.0) - 90.0)
-
-
 @pytest.mark.parametrize("num_samples", [1, 32])
 def test_galaxy_light_all_four_modes_scalar_and_vectorized(num_samples: int) -> None:
     """Verify all 4 positioning modes at scalar and vectorized GraphState sizes."""
-    from emulynx.images import GalaxyLight
-
     ra0, dec0, dx, dy = 180.0, -25.0, 0.4, -0.3
     nodes = {
         "follow": GalaxyLight(
@@ -235,8 +231,6 @@ def test_galaxy_light_all_four_modes_scalar_and_vectorized(num_samples: int) -> 
 
 def test_galaxy_light_node_linked_band_varying_and_survey_disambiguated() -> None:
     """Support linked upstream/RNG inputs, band-varying morphology, and <survey>_<band> keys."""
-    from emulynx.images import GalaxyLight
-
     up = ParameterizedNode(node_label="cat")
     up.add_parameter("flux_r", 250.0)
     up.add_parameter("r_eff_r", 0.08)
@@ -272,8 +266,6 @@ def test_galaxy_light_node_linked_band_varying_and_survey_disambiguated() -> Non
 
 def test_galaxy_light_init_validation_and_mode_exclusivity() -> None:
     """Reject invalid schemas, duplicate/bare bands, and conflicting positioning modes."""
-    from emulynx.images import GalaxyLight
-
     d, c = _d(), {"centre": (0.0, 0.0)}
     fl = {"ra": 1.0, "dec": 2.0, "offset": "follow_light"}
     bad_init: list[tuple[dict[str, Any], dict[str, Any]]] = [
@@ -303,8 +295,6 @@ def test_galaxy_light_init_validation_and_mode_exclusivity() -> None:
 
 def test_galaxy_light_rejects_grammar_collisions() -> None:
     """Reject '_flux'/'flux_' identifiers and cross-component parameter key collisions."""
-    from emulynx.images import GalaxyLight
-
     with pytest.raises(ValueError, match="_flux"):
         GalaxyLight({"disk_flux": _comp()}, centre=(0.0, 0.0), node_label="host")
     with pytest.raises(ValueError, match="flux_"):
@@ -323,8 +313,6 @@ def test_galaxy_light_rejects_grammar_collisions() -> None:
 @pytest.mark.parametrize("num_samples", [1, 3])
 def test_galaxy_light_arrow_float64_contract_with_int_inputs(num_samples: int) -> None:
     """Emit native Arrow float64 for positional fields even when given integer constants or nodes."""
-    from emulynx.images import GalaxyLight
-
     up = ParameterizedNode(node_label="int_src")
     for k, v in (("ra_i", 180), ("dec_i", 0), ("dx_i", 0), ("dy_i", 0)):
         up.add_parameter(k, v)
@@ -347,8 +335,6 @@ def test_galaxy_light_arrow_float64_contract_with_int_inputs(num_samples: int) -
 
 def test_galaxy_light_pickle_round_trip() -> None:
     """Stdlib pickle round-trip reproduces identical sample_parameters across all four modes."""
-    from emulynx.images import GalaxyLight
-
     nodes = [
         GalaxyLight(_d(), ra=180.0, dec=-25.0, offset="follow_light", offset_band="r", node_label="host"),
         GalaxyLight(_d(), ra=180.0, dec=-25.0, offset=(0.4, -0.3), node_label="host"),
@@ -364,8 +350,6 @@ def test_galaxy_light_pickle_round_trip() -> None:
 
 def test_galaxy_light_compute_bounds_validation() -> None:
     """Reject out-of-bounds morphology, negative/bool fluxes, zero offset_band flux, and invalid dec."""
-    from emulynx.images import GalaxyLight
-
     c = {"centre": (0.0, 0.0)}
     bad_compute: list[tuple[dict[str, Any], dict[str, Any]]] = [
         (_d(n=None), c),
@@ -398,8 +382,6 @@ def test_galaxy_light_compute_bounds_validation() -> None:
 
 def test_galaxy_light_follow_light_ks_radial_flux_share_and_pa_oracle() -> None:
     """Verify follow_light component share, KS elliptical Sersic CDF, and sky-frame PA moments."""
-    from emulynx.images import GalaxyLight
-
     n_draws = 8000
     fl_kw: dict[str, Any] = dict(ra=120.0, dec=-10.0, offset="follow_light", offset_band="r")
     mix_comps = {
@@ -432,15 +414,13 @@ def test_galaxy_light_follow_light_ks_radial_flux_share_and_pa_oracle() -> None:
             core = r_ell <= np.quantile(r_ell, 0.90)
             cxx, cyy = float(np.mean(dx[core] ** 2)), float(np.mean(dy[core] ** 2))
             cxy = float(np.mean(dx[core] * dy[core]))
-            assert _pa_diff_deg(math.degrees(0.5 * math.atan2(2.0 * cxy, cyy - cxx)) % 180.0, pa_deg) < 3.0
+            assert pa_diff_deg(math.degrees(0.5 * math.atan2(2.0 * cxy, cyy - cxx)) % 180.0, pa_deg) < 3.0
 
 
 def test_galaxy_light_lightcurvelynx_resolved_strong_lens_and_arrow(
     tmp_path: Path, make_survey_info: Callable[..., SurveyInfo]
 ) -> None:
     """Verify cycle-free DAG, 0/1/multi-image expansion, and native Arrow float64 round-trip."""
-    from emulynx.images import GalaxyLight
-
     si = make_survey_info(name="none", n_visits=1, filters=["r"], seeing=0.7, noise_err=None)
     si.obstable.radius = 1.75
     sim_kw = dict(survey_info=si, apply_saturation=False, progress_bar=False)
