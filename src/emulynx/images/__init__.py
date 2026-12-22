@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from .psf import psf_native_half_width as psf_native_half_width
     from .psf import psf_to_fourier as psf_to_fourier
     from .psf import render_native_psf_stamp as render_native_psf_stamp
+    from .psf import rotate_psf_kernel as rotate_psf_kernel
     from .static_light import StaticLight as StaticLight
     from .templates import CoaddTemplates as CoaddTemplates
     from .templates import PerfectTemplates as PerfectTemplates
@@ -69,6 +70,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "psf_native_half_width": (".psf", "psf_native_half_width"),
     "psf_to_fourier": (".psf", "psf_to_fourier"),
     "render_native_psf_stamp": (".psf", "render_native_psf_stamp"),
+    "rotate_psf_kernel": (".psf", "rotate_psf_kernel"),
     "rotate_tangent_to_frame": (".astrometry", "rotate_tangent_to_frame"),
     "visit_background_variance": (".noise", "visit_background_variance"),
     "visit_pixel_variance": (".noise", "visit_pixel_variance"),

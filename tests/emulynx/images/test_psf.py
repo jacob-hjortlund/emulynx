@@ -25,6 +25,7 @@ from emulynx.images import (
     psf_native_half_width,
     psf_to_fourier,
     render_native_psf_stamp,
+    rotate_psf_kernel,
 )
 from emulynx.sampler import compute_psf_sigma
 from emulynx.workspace import GaussianPSFModel, PSFGridSpec
@@ -533,3 +534,132 @@ def test_render_native_psf_stamp_forwards_rotation_offset_and_preserves_negative
 
     with pytest.raises(ValueError, match="total weight"):
         render_native_psf_stamp(ZeroDipolePSF(obstable), 0, 0.2)
+
+
+@pytest.mark.parametrize(
+    ("rotation_deg", "k_rot90"),
+    [
+        (0.0, 0),
+        (360.0, 0),
+        (-360.0, 0),
+        (90.0, -1),
+        (180.0, 2),
+        (270.0, 1),
+        (-90.0, 1),
+    ],
+)
+def test_rotate_psf_kernel_exact_90_fast_paths(rotation_deg: float, k_rot90: int) -> None:
+    """Exact 90-degree multiples return distinct read-only bit-identical rotated copies."""
+    dip = DipolePSFModel(_make_rotated_obstable(0.0))
+    sky_stamp = dip.render(0, PSFGridSpec(shape=(25, 25), pixel_scale=0.2, convolve_pixel=True, rotation=0.0))
+    out = rotate_psf_kernel(sky_stamp, rotation_deg)
+    expected = sky_stamp if k_rot90 == 0 else np.rot90(sky_stamp, k=k_rot90)
+
+    assert out.dtype == np.float64
+    assert out.shape == sky_stamp.shape
+    assert not out.flags.writeable
+    assert sky_stamp.flags.writeable
+    assert not np.shares_memory(out, sky_stamp)
+    np.testing.assert_array_equal(out, expected)
+    assert float(out.min()) < 0.0
+    assert float(out.sum()) == pytest.approx(1.0, abs=1e-14)
+
+    if rotation_deg == 90.0:
+        c25 = (np.arange(25, dtype=np.float64) - 12.0) * 0.2
+        assert float(np.sum(sky_stamp * c25[:, None])) > 0.05
+        assert abs(float(np.sum(sky_stamp * c25[None, :]))) < 1e-12
+        # rotate_tangent_to_frame(0, +1, +90 deg) = (-1, 0): +y_north rotates to -x_sci.
+        assert float(np.sum(out * c25[None, :])) < -0.05
+        assert abs(float(np.sum(out * c25[:, None]))) < 1e-12
+
+    unit_in = np.array([[1.0]], dtype=np.float64)
+    unit_out = rotate_psf_kernel(unit_in, rotation_deg)
+    assert unit_in.flags.writeable
+    assert not unit_out.flags.writeable
+    assert not np.shares_memory(unit_out, unit_in)
+    np.testing.assert_array_equal(unit_out, unit_in)
+
+
+@pytest.mark.parametrize("theta_v", [0.0, 30.0, 45.0, 90.0, 180.0, 270.0, -30.0])
+def test_rotate_psf_kernel_matches_dipole_frame_render(theta_v: float) -> None:
+    """Rotating a sky-frame DipolePSFModel stamp by +theta_v matches direct detector-frame render."""
+    dip = DipolePSFModel(_make_rotated_obstable(theta_v))
+    sky_stamp = dip.render(0, PSFGridSpec(shape=(25, 25), pixel_scale=0.2, convolve_pixel=True, rotation=0.0))
+    rotated = rotate_psf_kernel(sky_stamp, theta_v)
+    det_stamp = dip.render(
+        0, PSFGridSpec(shape=rotated.shape, pixel_scale=0.2, convolve_pixel=True, rotation=theta_v)
+    )
+
+    assert not rotated.flags.writeable
+    assert float(rotated.min()) < 0.0
+    assert float(rotated.sum()) == pytest.approx(1.0, abs=1e-12)
+
+    half = rotated.shape[0] // 2
+    coords = (np.arange(rotated.shape[0], dtype=np.float64) - half) * 0.2
+    cx_rot = float(np.sum(rotated * coords[None, :]))
+    cy_rot = float(np.sum(rotated * coords[:, None]))
+    cx_det = float(np.sum(det_stamp * coords[None, :]))
+    cy_det = float(np.sum(det_stamp * coords[:, None]))
+
+    if theta_v % 90.0 == 0.0:
+        assert rotated.shape == (25, 25)
+        np.testing.assert_allclose(rotated, det_stamp, rtol=0.0, atol=1e-14)
+    else:
+        assert abs(cx_rot - cx_det) < 1e-3
+        assert abs(cy_rot - cy_det) < 1e-3
+        assert float(np.max(np.abs(rotated - det_stamp))) < 2e-3
+
+
+def test_rotate_psf_kernel_expands_odd_bbox_at_45_deg_and_retains_corners() -> None:
+    """45-degree rotation expands a 25x25 kernel to 41x41, keeping corner flux and signed wings."""
+    kernel = np.zeros((25, 25), dtype=np.float64)
+    kernel[12, 12] = 0.6
+    kernel[0, 24] = 0.4  # Offset (u=+12, v=-12) rotates by +45 deg to (u=+12*sqrt(2), v=0).
+
+    out = rotate_psf_kernel(kernel, 45.0)
+    expected_half = math.ceil(12.0 * math.sqrt(2.0)) + 3
+    assert expected_half == 20
+    assert out.shape == (41, 41)
+    assert not out.flags.writeable
+    assert float(out.min()) < 0.0
+    assert float(out.sum()) == pytest.approx(1.0, abs=1e-12)
+
+    corner_region = out[17:24, 34:41]
+    assert float(corner_region.sum()) == pytest.approx(0.4, abs=1e-2)
+    coords = np.arange(-expected_half, expected_half + 1, dtype=np.float64)
+    u_peak = float(np.sum(out[:, 34:41] * coords[None, 34:41]) / np.sum(out[:, 34:41]))
+    assert u_peak == pytest.approx(12.0 * math.sqrt(2.0), abs=0.05)
+
+
+@pytest.mark.parametrize(
+    "bad_kernel",
+    [
+        pytest.param(np.ones((5,), dtype=np.float64), id="1d"),
+        pytest.param(np.ones((1, 5, 5), dtype=np.float64), id="3d"),
+        pytest.param(np.ones((5, 7), dtype=np.float64), id="non-square"),
+        pytest.param(np.ones((4, 4), dtype=np.float64), id="even"),
+        pytest.param(np.array([[0.0, 0.0, 0.0], [0.0, np.nan, 0.0], [0.0, 0.0, 0.0]]), id="nan"),
+        pytest.param(np.array([[0.0, 0.0, 0.0], [0.0, np.inf, 0.0], [0.0, 0.0, 0.0]]), id="inf"),
+    ],
+)
+def test_rotate_psf_kernel_rejects_invalid_kernel(bad_kernel: np.ndarray) -> None:
+    """rotate_psf_kernel rejects non-2D, non-square, even-sized, and non-finite kernels."""
+    with pytest.raises(ValueError):
+        rotate_psf_kernel(bad_kernel, 30.0)
+
+
+@pytest.mark.parametrize(
+    "bad_angle", [float("nan"), float("inf"), float("-inf"), True, False, np.bool_(True)]
+)
+def test_rotate_psf_kernel_rejects_invalid_rotation_deg(bad_angle: Any) -> None:
+    """rotate_psf_kernel rejects non-finite and boolean rotation_deg."""
+    kernel = np.array([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
+    with pytest.raises(ValueError):
+        rotate_psf_kernel(kernel, bad_angle)
+
+
+def test_rotate_psf_kernel_rejects_nonpositive_total_weight() -> None:
+    """rotate_psf_kernel raises ValueError when the rotated kernel has non-positive total weight."""
+    zeros = np.zeros((5, 5), dtype=np.float64)
+    with pytest.raises(ValueError, match="total weight"):
+        rotate_psf_kernel(zeros, 30.0)

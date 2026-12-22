@@ -17,10 +17,11 @@ from scipy import integrate, optimize
 
 from .._validation import require_float, require_int
 from ..exceptions import CompatibilityError
-from ..sampler import check_psf_sigma_compatibility
+from ..sampler import check_psf_sigma_compatibility, rotate_tangent_to_frame
 from ..stages import PSFStage
 from ..workspace import GaussianPSFModel, PSFGridSpec, PSFModel, Workspace
 from ._kolmogorov import KOLMOGOROV_C_A, eval_kolmogorov, kolmogorov_u_hm
+from ._resample import LANCZOS3_BORDER_PX, lanczos3_resample
 from .grid import PSF_SUPPORT_SIGMA_MULTIPLIER, SceneGrid
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "psf_native_half_width",
     "psf_to_fourier",
     "render_native_psf_stamp",
+    "rotate_psf_kernel",
 ]
 
 _ADAPTIVE_MOMENT_RTOL: float = 1e-11
@@ -806,6 +808,77 @@ def render_native_psf_stamp(
     if not math.isfinite(total) or total <= 0.0:
         raise ValueError(f"Rendered native PSF stamp must have finite positive total weight, got {total}.")
     out = np.asarray(stamp / total, dtype=np.float64)
+    out.flags.writeable = False
+    return out
+
+
+def rotate_psf_kernel(kernel: NDArray[np.float64], rotation_deg: float) -> NDArray[np.float64]:
+    """Rotate a north-up odd square PSF kernel East of North using Lanczos3 resampling.
+
+    Exact multiples of ``90`` degrees take zero-blur bit-identical copy/``np.rot90`` fast
+    paths matching :func:`~emulynx.sampler.rotate_tangent_to_frame` in ``(row=y, col=x)``
+    indexing (``+90`` deg maps ``+y_north`` to ``-x_frame`` via ``np.rot90(..., k=-1)``).
+    General angles expand the odd output bounding box to
+    ``ceil(in_half * (|cos(rot)| + |sin(rot)|)) + LANCZOS3_BORDER_PX``, inverse-map
+    output offsets via ``rotate_tangent_to_frame(u, v, -rot)``, resample with
+    zero-padded separable Lanczos3 interpolation, preserve signed negative wings without
+    clipping, and renormalize to unit sum.
+
+    Parameters
+    ----------
+    kernel : numpy.ndarray of float64
+        Finite 2D square odd PSF kernel of shape ``(2 * H + 1, 2 * H + 1)`` in the
+        north-up sky frame.
+    rotation_deg : float
+        East-of-North rotation angle [deg] (finite, non-boolean).
+
+    Returns
+    -------
+    numpy.ndarray of float64
+        Read-only rotated PSF kernel. Exact multiples of ``90`` degrees preserve input
+        shape and values bit-identically; general angles return a unit-sum odd square
+        array of shape ``(2 * out_half + 1, 2 * out_half + 1)`` with signed wings
+        preserved.
+
+    Raises
+    ------
+    ValueError
+        If ``rotation_deg`` is non-finite or boolean; if ``kernel`` is not 2D, square,
+        odd-sized, or finite; or if a general-angle rotated kernel has non-finite or
+        non-positive total weight.
+    """
+    rot = require_float(rotation_deg, name="rotation_deg", allow_inf=False)
+    arr = np.asarray(kernel, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected a 2D square odd PSF kernel, got shape {arr.shape}.")
+    ny, nx = arr.shape
+    if ny != nx or ny % 2 == 0:
+        raise ValueError(f"Expected a square odd PSF kernel, got shape {arr.shape}.")
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError("PSF kernel must contain only finite values.")
+
+    angle = rot % 360.0
+    if angle == 0.0:
+        out = arr.copy()
+        out.flags.writeable = False
+        return out
+    if angle in (90.0, 180.0, 270.0):
+        k = -1 if angle == 90.0 else (2 if angle == 180.0 else 1)
+        out = np.array(np.rot90(arr, k=k), dtype=np.float64, order="C", copy=True)
+        out.flags.writeable = False
+        return out
+
+    in_half = ny // 2
+    rad = math.radians(rot)
+    out_half = math.ceil(in_half * (abs(math.cos(rad)) + abs(math.sin(rad)))) + LANCZOS3_BORDER_PX
+    coords = np.arange(-out_half, out_half + 1, dtype=np.float64)
+    u, v = np.meshgrid(coords, coords)
+    x_sky, y_sky = rotate_tangent_to_frame(u, v, -rot)
+    out_raw = lanczos3_resample(arr, y_sky + in_half, x_sky + in_half)
+    total = float(np.sum(out_raw))
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError(f"Rotated PSF kernel must have finite positive total weight, got {total}.")
+    out = np.asarray(out_raw / total, dtype=np.float64)
     out.flags.writeable = False
     return out
 
