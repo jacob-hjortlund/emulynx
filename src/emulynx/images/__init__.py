@@ -31,11 +31,13 @@ if TYPE_CHECKING:
     from .psf import UsePSF as UsePSF
     from .psf import psf_to_fourier as psf_to_fourier
     from .static_light import StaticLight as StaticLight
+    from .templates import CoaddTemplates as CoaddTemplates
     from .templates import PerfectTemplates as PerfectTemplates
     from .templates import Template as Template
     from .templates import TemplatePSF as TemplatePSF
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CoaddTemplates": (".templates", "CoaddTemplates"),
     "DEFAULT_ASTROMETRIC_ERROR_ARCSEC": (".astrometry", "DEFAULT_ASTROMETRIC_ERROR_ARCSEC"),
     "DEFAULT_DETECTOR_CELL_PX": (".astrometry", "DEFAULT_DETECTOR_CELL_PX"),
     "GalaxyLight": (".galaxy_light", "GalaxyLight"),

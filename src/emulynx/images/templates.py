@@ -15,8 +15,9 @@ from numpy.typing import NDArray
 
 from .._validation import _not_in_sorted_int64, coerce_float64_array, require_float, require_int
 from ..exceptions import CompatibilityError
-from ..stages import StageScope, TemplatesStage
+from ..stages import StageScope, TemplatesStage, _unique_obstable_filters, _validate_obstable_float_col
 from ..workspace import ProductSpec, PSFGridSpec, PSFModel, SceneHistory, Workspace
+from .astrometry import DEFAULT_DETECTOR_CELL_PX, draw_astrometric_error
 from .grid import (
     _UNIFORM_SCALE_RTOL,
     PSF_SUPPORT_SIGMA_MULTIPLIER,
@@ -25,9 +26,16 @@ from .grid import (
     _survey_grid_summary,
     build_scene_grid,
 )
+from .noise import (
+    TEMPLATE_NOISE_STREAM,
+    _draw_visit_unit_noise_grid,
+    _visit_bg_variance_and_zp,
+    check_pixel_variance_compatibility,
+)
 from .psf import psf_to_fourier
 
 __all__ = [
+    "CoaddTemplates",
     "PerfectTemplates",
     "Template",
     "TemplatePSF",
@@ -491,3 +499,358 @@ class _SceneTemplateCache:
         if self.detected_obs_sorted.size == 0:
             return candidates.copy()
         return candidates[_not_in_sorted_int64(candidates, self.detected_obs_sorted)]
+
+
+def _add_weighted_psf(
+    sum_w_psf: NDArray[np.float64] | None,
+    psf_half: int,
+    canon_psf: NDArray[np.float64],
+    half_v: int,
+    weight: float,
+) -> tuple[NDArray[np.float64], int]:
+    """Add ``weight * canon_psf`` into ``sum_w_psf``, center-padding whichever side is smaller."""
+    if sum_w_psf is None:
+        return weight * canon_psf, half_v
+    if half_v > psf_half:
+        sum_w_psf = _center_pad_kernel(sum_w_psf, half_v)
+        psf_half = half_v
+    elif half_v < psf_half:
+        canon_psf = _center_pad_kernel(canon_psf, psf_half)
+    sum_w_psf += weight * canon_psf
+    return sum_w_psf, psf_half
+
+
+def _finalize_band_accumulator(
+    grid: SceneGrid,
+    layout: tuple[int, int, int, int, int, int],
+    *,
+    selected_obs_chrono: tuple[int, ...],
+    w_sum: float,
+    weights_raw: tuple[float, ...],
+    sum_w_img: NDArray[np.float64],
+    sum_w2_var: NDArray[np.float64],
+    sum_w_psf: NDArray[np.float64],
+    psf_half: int,
+    sum_w_err_e: float,
+    sum_w_err_n: float,
+    astrometric_error: float,
+    cell_size_px: int,
+) -> _BandAccumulator:
+    """Normalize running coadd sums into a frozen ``Template`` and wrap in ``_BandAccumulator``."""
+    _, _, origin_i_nat, origin_j_nat, _, _ = layout
+    data = np.asarray(sum_w_img / w_sum, dtype=np.float64)
+    variance = np.asarray(sum_w2_var / (w_sum * w_sum), dtype=np.float64)
+    image = ImagePlane(
+        data=data,
+        variance=variance,
+        ra0=grid.ra0,
+        dec0=grid.dec0,
+        rotation=0.0,
+        pixel_scale=grid.native_pixel_scale,
+        origin_i=origin_i_nat,
+        origin_j=origin_j_nat,
+    )
+    psf_kernel = np.asarray(sum_w_psf / float(sum_w_psf.sum()), dtype=np.float64)
+    template = Template(
+        image=image,
+        psf=TemplatePSF(kernel=psf_kernel, pixel_scale=grid.native_pixel_scale),
+        mean_variance=1.0 / w_sum,
+        err_tmpl=(sum_w_err_e / w_sum, sum_w_err_n / w_sum),
+        obs_indices=selected_obs_chrono,
+        weights=tuple(w / w_sum for w in weights_raw),
+        astrometric_error=astrometric_error,
+        cell_size_px=cell_size_px,
+    )
+    return _BandAccumulator(
+        selected_obs_chrono=selected_obs_chrono,
+        selected_set=frozenset(selected_obs_chrono),
+        w_sum=w_sum,
+        weights_raw=weights_raw,
+        sum_w_img=sum_w_img,
+        sum_w2_var=sum_w2_var,
+        sum_w_psf=sum_w_psf,
+        psf_half=psf_half,
+        sum_w_err_e=sum_w_err_e,
+        sum_w_err_n=sum_w_err_n,
+        template=template,
+    )
+
+
+def _batch_visit_coadd_metadata(
+    work: Workspace,
+    grid: SceneGrid,
+    delta: tuple[int, ...],
+    *,
+    astrometric_error: float,
+    cell_size_px: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Batch-fetch validated ``(bg_vars, zps, err_e, err_n)`` for ``delta`` visits."""
+    delta_arr = np.asarray(delta, dtype=np.int64)
+    bg_vars, zps = _visit_bg_variance_and_zp(work.survey_info.obstable, delta_arr)
+    if not (bool(np.all(np.isfinite(bg_vars))) and bool(np.all(bg_vars > 0.0))):
+        raise ValueError("CoaddTemplates requires strictly positive finite visit background variance.")
+    err_e_raw, err_n_raw = draw_astrometric_error(
+        work.sampler,
+        delta_arr,
+        grid.ra0,
+        grid.dec0,
+        pixel_scale=grid.native_pixel_scale,
+        astrometric_error=astrometric_error,
+        cell_size_px=cell_size_px,
+    )
+    return bg_vars, zps, np.atleast_1d(err_e_raw), np.atleast_1d(err_n_raw)
+
+
+def _accumulate_coadd_visits(
+    work: Workspace,
+    cache: _SceneTemplateCache,
+    band: str,
+    psf: PSFModel,
+    static_light: Any,
+    selected_chrono: tuple[int, ...],
+    prev: _BandAccumulator | None,
+    *,
+    astrometric_error: float,
+    cell_size_px: int,
+) -> _BandAccumulator:
+    """Extend a strict-prefix ``_BandAccumulator`` or rebuild from scratch for ``selected_chrono``."""
+    grid = cache.grid
+    layout = cache.layout
+    ny_nat, nx_nat = layout[0], layout[1]
+    native_scale = grid.native_pixel_scale
+    is_prefix = (
+        prev is not None
+        and len(selected_chrono) > len(prev.selected_obs_chrono)
+        and selected_chrono[: len(prev.selected_obs_chrono)] == prev.selected_obs_chrono
+    )
+    if is_prefix and prev is not None:
+        delta = selected_chrono[len(prev.selected_obs_chrono) :]
+        w_sum, weights_raw_list = prev.w_sum, list(prev.weights_raw)
+        sum_w_img, sum_w2_var = prev.sum_w_img, prev.sum_w2_var
+        sum_w_psf: NDArray[np.float64] | None = prev.sum_w_psf
+        psf_half, sum_w_err_e, sum_w_err_n = prev.psf_half, prev.sum_w_err_e, prev.sum_w_err_n
+    else:
+        delta = selected_chrono
+        w_sum, weights_raw_list = 0.0, []
+        sum_w_img = np.zeros((ny_nat, nx_nat), dtype=np.float64)
+        sum_w2_var = np.zeros((ny_nat, nx_nat), dtype=np.float64)
+        sum_w_psf, psf_half, sum_w_err_e, sum_w_err_n = None, 0, 0.0, 0.0
+
+    bg_vars, zps, err_e, err_n = _batch_visit_coadd_metadata(
+        work, grid, delta, astrometric_error=astrometric_error, cell_size_px=cell_size_px
+    )
+    static_fft = None if static_light is None else static_light.fourier(band)
+
+    for k, obs_idx in enumerate(delta):
+        bg_v, zp_v = float(bg_vars[k]), float(zps[k])
+        w_v = 1.0 / bg_v
+        img_v = _convolve_static_light_native(static_fft, psf, obs_idx, grid, layout)
+        var_v = bg_v + np.maximum(img_v, 0.0) * zp_v
+        z_v = _draw_visit_unit_noise_grid(
+            work.sampler,
+            obs_idx,
+            ra0=grid.ra0,
+            dec0=grid.dec0,
+            rotation=0.0,
+            pixel_scale=native_scale,
+            rel_i_2d=cache.rel_i_2d,
+            rel_j_2d=cache.rel_j_2d,
+            stream=TEMPLATE_NOISE_STREAM,
+        )
+        half_v = _psf_native_half_width(psf, obs_idx)
+        canon_psf_v = _render_native_psf_stamp(psf, obs_idx, native_scale, half_width=half_v)
+
+        w_sum += w_v
+        weights_raw_list.append(w_v)
+        sum_w_img += w_v * (img_v + np.sqrt(var_v) * z_v)
+        sum_w2_var += (w_v * w_v) * var_v
+        sum_w_psf, psf_half = _add_weighted_psf(sum_w_psf, psf_half, canon_psf_v, half_v, w_v)
+        sum_w_err_e += w_v * float(err_e[k])
+        sum_w_err_n += w_v * float(err_n[k])
+
+    assert sum_w_psf is not None
+    return _finalize_band_accumulator(
+        grid,
+        layout,
+        selected_obs_chrono=selected_chrono,
+        w_sum=w_sum,
+        weights_raw=tuple(weights_raw_list),
+        sum_w_img=sum_w_img,
+        sum_w2_var=sum_w2_var,
+        sum_w_psf=sum_w_psf,
+        psf_half=psf_half,
+        sum_w_err_e=sum_w_err_e,
+        sum_w_err_n=sum_w_err_n,
+        astrometric_error=astrometric_error,
+        cell_size_px=cell_size_px,
+    )
+
+
+class CoaddTemplates(TemplatesStage):
+    """Lazy per-visit stage building inverse-variance-weighted coadd templates.
+
+    Selects undetected visits covering the scene strictly earlier than the active
+    visit epoch, accumulates each visit's expected native image plus keyed visit
+    noise weighted by inverse background variance ``w_v = 1 / bg_var_v``, and
+    caches running unnormalized sums per band in a private ``scene``-lifetime
+    workspace product for :math:`O(V)` incremental updates.
+
+    Survey-specific subclasses override ``_select_visits(candidate_obs_idx, work)``
+    to apply seeing, transparency, or release-calendar cuts while inheriting the
+    same scene cache, noise keying, and incremental accumulator.
+
+    Parameters
+    ----------
+    min_visits : int, default 1
+        Minimum number of selected visits required to emit a :class:`Template`;
+        fewer visits cause ``work["template"]`` to be set to ``None``. Must be
+        a non-boolean integer ``>= 1``.
+    astrometric_error : float, default 0.0
+        Per-axis RMS astrometric error [arcsec] drawn per visit and detector cell
+        when accumulating ``Template.err_tmpl``. Defaults to ``0.0`` (survey-neutral);
+        must be finite and ``>= 0.0``.
+    cell_size_px : int, default 4000
+        Square boresight-centered detector-cell width [pixels] used for keyed
+        astrometric error draws. Must be a non-boolean integer ``>= 1``.
+
+    Attributes
+    ----------
+    scope : {'visit'}
+        Executes per visit.
+    on_demand : bool
+        ``True``; runs only when a downstream stage reads ``"template"``.
+    reads : tuple of str
+        ``("components", "psf", "static_light", "history", "_coadd_template_cache")``.
+    writes : tuple of (str or ProductSpec)
+        ``("template", ProductSpec("_coadd_template_cache", lifetime="scene"))``.
+    """
+
+    scope: StageScope = "visit"
+    on_demand: bool = True
+    reads: tuple[str, ...] = ("components", "psf", "static_light", "history", _COADD_CACHE_PRODUCT)
+    writes: tuple[str | ProductSpec, ...] = (
+        "template",
+        ProductSpec(_COADD_CACHE_PRODUCT, lifetime="scene"),
+    )
+
+    def __init__(
+        self,
+        *,
+        min_visits: int = 1,
+        astrometric_error: float = 0.0,
+        cell_size_px: int = DEFAULT_DETECTOR_CELL_PX,
+    ) -> None:
+        self.min_visits: int = require_int(min_visits, name="min_visits", min_val=1)
+        self.astrometric_error: float = require_float(
+            astrometric_error, name="astrometric_error", min_val=0.0, strict_min=False
+        )
+        self.cell_size_px: int = require_int(cell_size_px, name="cell_size_px", min_val=1)
+
+    def check_compatibility(
+        self,
+        survey_info: SurveyInfo,
+        *,
+        stamp_size: int | None = None,
+        output_path: Path | None = None,
+        group_cols: Mapping[str, str] | None = None,
+        class_labels: Sequence[str] | None = None,
+    ) -> None:
+        """Validate that ``survey_info.obstable`` supports coadd template assembly.
+
+        Parameters
+        ----------
+        survey_info : SurveyInfo
+            Target survey metadata and observation table.
+        stamp_size : int, optional
+            Square cutout width in pixels [px] (unused).
+        output_path : pathlib.Path, optional
+            Output directory path (unused).
+        group_cols : mapping of str to str, optional
+            Resolved per-class group column mapping (unused).
+        class_labels : sequence of str, optional
+            Active class labels in the simulation (unused).
+
+        Raises
+        ------
+        CompatibilityError
+            If ``survey_info.obstable`` is empty, lacks uniform ``pixel_scale`` or valid
+            PSF width metadata, lacks valid ``filter`` or finite ``time`` columns, lacks a
+            finite strictly positive ``radius`` [deg], or fails pixel-variance validation.
+        """
+        _ = (stamp_size, output_path, group_cols, class_labels)
+        obstable = survey_info.obstable
+        survey_name = survey_info.survey_name
+        _survey_grid_summary(obstable, survey_name=survey_name)
+        _unique_obstable_filters(obstable, survey_name=survey_name)
+        _validate_obstable_float_col(obstable, "time", survey_name=survey_name, required=True)
+        require_float(
+            obstable.radius,
+            name=f"Survey '{survey_name}' ObsTable 'radius'",
+            min_val=0.0,
+            strict_min=True,
+            exc_type=CompatibilityError,
+        )
+        check_pixel_variance_compatibility(obstable, survey_name=survey_name)
+
+    def _select_visits(self, candidate_obs_idx: NDArray[np.int64], work: Workspace) -> NDArray[np.int64]:
+        """Select template visit indices from chronological undetected ``candidate_obs_idx``."""
+        _ = work
+        return candidate_obs_idx
+
+    def run(self, work: Workspace) -> None:
+        """Build or incrementally extend the band's coadd :class:`Template` on ``work["template"]``.
+
+        Parameters
+        ----------
+        work : Workspace
+            Per-scene workspace with an active visit supplying ``components``, ``psf``,
+            ``static_light``, ``history``, ``survey_info``, ``sampler``, and ``stamp_size``.
+
+        Raises
+        ------
+        CompatibilityError
+            If ``work.visit`` is ``None`` or ``survey_info.obstable`` lacks valid grid
+            metadata when ``static_light`` is ``None``.
+        ValueError
+            If any selected visit has non-positive or non-finite background pixel variance
+            when invoked without prior :meth:`check_compatibility`.
+        """
+        visit = work.visit
+        if visit is None:
+            raise CompatibilityError("CoaddTemplates requires an active visit context (work.visit is None).")
+        cache = work[_COADD_CACHE_PRODUCT]
+        if cache is None:
+            cache = _SceneTemplateCache.from_workspace(work)
+            work[_COADD_CACHE_PRODUCT] = cache
+
+        cache.update_detected_history(work["history"])
+        candidates = cache.candidate_visits(visit.filter, visit.mjd)
+        selected = self._select_visits(candidates, work)
+        if len(selected) < self.min_visits:
+            work["template"] = None
+            return
+
+        order_map = cache.obs_order_by_band[visit.filter]
+        selected_chrono = tuple(sorted({int(v) for v in selected}, key=order_map.__getitem__))
+        if len(selected_chrono) < self.min_visits:
+            work["template"] = None
+            return
+
+        prev = cache.accumulators.get(visit.filter)
+        if prev is not None and selected_chrono == prev.selected_obs_chrono:
+            work["template"] = prev.template
+            return
+
+        acc = _accumulate_coadd_visits(
+            work,
+            cache,
+            visit.filter,
+            work["psf"],
+            work["static_light"],
+            selected_chrono,
+            prev,
+            astrometric_error=self.astrometric_error,
+            cell_size_px=self.cell_size_px,
+        )
+        cache.accumulators[visit.filter] = acc
+        work["template"] = acc.template
