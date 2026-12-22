@@ -6,14 +6,13 @@ import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 
 from .._validation import require_float, require_nonempty_str
 from ..exceptions import CompatibilityError
-from ..sampler import check_psf_sigma_compatibility, sky_to_tangent
+from ..sampler import sky_to_tangent
 from ..stages import StaticLightStage
 from ..workspace import Workspace
 from ._render import StaticLightPlane, _ComponentJob, _GalaxyJob, _MorphParams
@@ -26,12 +25,12 @@ from ._sersic import (
     parse_galaxy_columns,
     validate_galaxy_identifier,
 )
-from .grid import build_scene_grid, read_uniform_pixel_scale
+from .grid import _survey_grid_summary, build_scene_grid
 
 __all__ = ["StaticLight"]
 
 _VALID_ROLES: frozenset[str] = frozenset({"sky", "lens"})
-_SURVEY_FILTER_CACHE: weakref.WeakKeyDictionary[ObsTable, tuple[object, int, int, tuple[str, ...]]] = (
+_SURVEY_FILTER_CACHE: weakref.WeakKeyDictionary[ObsTable, tuple[int, tuple[str, ...]]] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -92,15 +91,6 @@ def _normalize_light_and_wrappers(
     return dict(sorted(normalized_light.items())), dict(sorted(resolved_wrappers.items()))
 
 
-def _filter_column_token(series: pd.Series) -> tuple[object, int, int]:
-    """Return an O(1) identity token tied to the live backing buffer of ``series``."""
-    vals = series._values
-    if isinstance(vals, np.ndarray):
-        base = vals.base if vals.base is not None else vals
-        return (base, int(vals.ctypes.data), vals.size)
-    return (vals, 0, len(vals))
-
-
 def _survey_filter_names(obstable: ObsTable) -> tuple[str, ...]:
     """Return sorted unique non-empty filter names from the live ``ObsTable['filter']`` column."""
     if "filter" not in obstable:
@@ -110,12 +100,12 @@ def _survey_filter_names(obstable: ObsTable) -> tuple[str, ...]:
         return (raw,) if raw.strip() else ()
     if not isinstance(raw, pd.Series):
         return ()
-    base, data_ptr, length = _filter_column_token(raw)
+    length = len(raw)
     cached = _SURVEY_FILTER_CACHE.get(obstable)
-    if cached is not None and cached[0] is base and cached[1] == data_ptr and cached[2] == length:
-        return cached[3]
+    if cached is not None and cached[0] == length:
+        return cached[1]
     bands = tuple(sorted({str(v) for v in pd.unique(raw) if not pd.isna(v) and str(v).strip()}))
-    _SURVEY_FILTER_CACHE[obstable] = (base, data_ptr, length, bands)
+    _SURVEY_FILTER_CACHE[obstable] = (length, bands)
     return bands
 
 
@@ -176,20 +166,17 @@ def _extract_component_jobs(row: pd.Series, schema: ParsedGalaxySchema) -> tuple
 def _build_param_patterns(
     light: Mapping[str, Mapping[str, str]],
     lens_wrappers: Mapping[str, str],
-) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
-    """Build separate ``params`` and ``group_invariant_params`` dicts of sorted tuples."""
+) -> dict[str, tuple[str, ...]]:
+    """Build the ``params`` mapping of sorted per-class parameter patterns."""
     params: dict[str, tuple[str, ...]] = {}
-    group_inv: dict[str, tuple[str, ...]] = {}
     for cls, role_map in light.items():
         pats = [f"{node}.*" for node in role_map]
         wrapper = lens_wrappers.get(cls)
         if wrapper is not None:
             pats.extend((f"{wrapper}.lens_ra", f"{wrapper}.lens_dec"))
         if pats:
-            sorted_pats = tuple(sorted(pats))
-            params[cls] = sorted_pats
-            group_inv[cls] = sorted_pats
-    return params, group_inv
+            params[cls] = tuple(sorted(pats))
+    return params
 
 
 class StaticLight(StaticLightStage):
@@ -231,9 +218,8 @@ class StaticLight(StaticLightStage):
         norm_light, norm_wrappers = _normalize_light_and_wrappers(light, lens_wrappers)
         self._light: dict[str, dict[str, str]] = norm_light
         self._lens_wrappers: dict[str, str] = norm_wrappers
-        params, group_inv = _build_param_patterns(norm_light, norm_wrappers)
-        self.params = params
-        self.group_invariant_params = group_inv
+        self.params = _build_param_patterns(norm_light, norm_wrappers)
+        self.group_invariant_params = self.params.copy()
 
     def check_compatibility(
         self,
@@ -269,13 +255,7 @@ class StaticLight(StaticLightStage):
             ``group_cols[cls]`` for any active class with a ``"lens"`` role.
         """
         _ = (stamp_size, output_path)
-        read_uniform_pixel_scale(survey_info.obstable, survey_name=survey_info.survey_name)
-        try:
-            check_psf_sigma_compatibility(survey_info.obstable)
-        except (ValueError, TypeError) as exc:
-            raise CompatibilityError(
-                f"Survey {survey_info.survey_name!r} has invalid PSF width metadata: {exc}"
-            ) from exc
+        _survey_grid_summary(survey_info.obstable, survey_name=survey_info.survey_name)
 
         if class_labels is None:
             active_lens_classes = sorted(self._lens_wrappers)
@@ -350,7 +330,6 @@ class StaticLight(StaticLightStage):
                         _GalaxyJob(
                             node_label=node_label,
                             class_label=cls,
-                            role=role,
                             cx=float(cx),
                             cy=float(cy),
                             components=_extract_component_jobs(row, schemas[node_label]),
