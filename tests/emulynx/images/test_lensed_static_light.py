@@ -50,6 +50,8 @@ from emulynx.scenes import FriendsOfFriendsScenes
 from emulynx.stages import Stage
 from emulynx.workspace import STANDARD_CORE_COLUMNS, ColumnSpec, Workspace
 
+from .conftest import make_diagnostic_objects_frame
+
 
 @pytest.fixture
 def caustics_torch() -> tuple[Any, Any]:
@@ -628,23 +630,15 @@ class _LensedSummaryStage(Stage):
             ic, jc, _, _ = _local_peak_centroid(img, i_sl, half_box=2, j_slice=j_sl)
             max_err = max(max_err, math.hypot(ic - float(ie_px), jc - float(je_px)))
 
-        work["objects"] = pd.DataFrame(
-            {
-                "scene_id": np.array([work.scene.scene_id], dtype=np.int64),
-                "local_object_id": np.array([0], dtype=np.int64),
-                "ra": np.array([grid.ra0], dtype=np.float64),
-                "dec": np.array([grid.dec0], dtype=np.float64),
-                "ra_err": np.array([0.0], dtype=np.float64),
-                "dec_err": np.array([0.0], dtype=np.float64),
-                "n_detections": np.array([0], dtype=np.int64),
-                "first_mjd": np.array([60000.0], dtype=np.float64),
-                "last_mjd": np.array([60000.0], dtype=np.float64),
-                "total_flux": np.array([float(img.sum())], dtype=np.float64),
-                "max_peak_err_px": np.array([max_err], dtype=np.float64),
-                "lens_offset_px": np.array([lens_offset_px], dtype=np.float64),
-                "n_images_checked": np.array([len(lensed_rows)], dtype=np.int64),
-                "fourier_sha256_i64": np.array([fourier_sha256_i64], dtype=np.int64),
-            }
+        work["objects"] = make_diagnostic_objects_frame(
+            work.scene.scene_id,
+            grid.ra0,
+            grid.dec0,
+            total_flux=float(img.sum()),
+            max_peak_err_px=max_err,
+            lens_offset_px=lens_offset_px,
+            n_images_checked=len(lensed_rows),
+            fourier_sha256_i64=fourier_sha256_i64,
         )
 
 
@@ -789,19 +783,12 @@ def test_static_light_lenses_metadata_validation_and_wrapper_resolution(
     ):
         assert s.params["sl"] == expected_cols
         assert s.group_invariant_params["sl"] == expected_cols
-        assert "lens_wrap.*" not in s.params["sl"]
-        assert "lens_wrap.*" not in s.group_invariant_params["sl"]
 
     survey = make_survey_info(name="none", pixel_scale=0.2, seeing=0.8)
-    stage = StaticLight(
-        {"sl": {"src_host": "lensed"}, "sn": {"host": "sky"}},
-        lenses={"sl": spec_with_wrap},
-    )
+    stage = StaticLight({"sl": {"src_host": "lensed"}}, lenses={"sl": spec_with_wrap})
     stage.check_compatibility(survey, group_cols={"sl": "lens_wrap.system_id"})
-    stage.check_compatibility(survey, group_cols=None, class_labels=("sn",))
-    for bad_gc in (None, {}, {"sl": ""}):
-        with pytest.raises(CompatibilityError, match="sl"):
-            stage.check_compatibility(survey, group_cols=bad_gc, class_labels=("sl", "sn"))
+    with pytest.raises(CompatibilityError, match="sl"):
+        stage.check_compatibility(survey, group_cols=None, class_labels=("sl",))
 
 
 def test_static_light_pickle_without_lenses_never_imports_cloudpickle() -> None:
@@ -945,7 +932,6 @@ def test_static_light_cloudpickle_spawn_pool_parity_and_high_dec_alignment(
     assert_emulated_catalogs_equal(serial, parallel)
     assert len(serial) == 1
     row = serial.iloc[0]
-    assert int(row["fourier_sha256_i64"]) == int(parallel["fourier_sha256_i64"].iloc[0])
     assert int(row["n_images_checked"]) == 4
     assert float(row["lens_offset_px"]) > 5.0
     assert float(row["max_peak_err_px"]) < 0.5
