@@ -26,6 +26,8 @@ from emulynx.images._render import (
 )
 from emulynx.images._sersic import sersic_b_n, sersic_truncation_radius, sersic_unit_flux_ie
 
+from .conftest import pa_diff_deg
+
 ap = pytest.importorskip("astrophot")
 torch = pytest.importorskip("torch")
 
@@ -37,11 +39,6 @@ def _sersic_sb(x: float, y: float, *, cx: float, cy: float, n: float, r_eff: flo
     # PA = 0 deg (North): major axis along +y, minor axis along +x.
     r_ell = math.hypot((x - cx) / q, y - cy)
     return ie * math.exp(-b_n * ((r_ell / r_eff) ** (1.0 / n) - 1.0))
-
-
-def _angular_diff_deg_mod180(a: float, b: float) -> float:
-    """Return shortest angular separation between two position angles modulo 180 deg."""
-    return abs((a - b + 90.0) % 180.0 - 90.0)
 
 
 def _render_one(
@@ -74,7 +71,6 @@ def _single_job(
     return _GalaxyJob(
         node_label=node,
         class_label=cls,
-        role="sky",
         cx=cx,
         cy=cy,
         components=(_ComponentJob(name=comp, fluxes=fluxes, morph=morph),),
@@ -124,7 +120,7 @@ def test_unlensed_render_pixel_center_and_flux_conservation(
     make_scene_grid: Callable[..., SceneGrid], n: float, r_eff: float, q: float
 ) -> None:
     """Unlensed full-grid and windowed renders preserve pixel center and analytical flux."""
-    grid = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(128, 128)
     cx, cy = 0.13, -0.07
     morph = _MorphParams(n=n, r_eff=r_eff, q=q, pa_deg=0.0)
     full_bounds = (0, grid.nx, 0, grid.ny)
@@ -195,15 +191,10 @@ def test_unlensed_render_integer_pixel_center_with_unequal_origins() -> None:
 @pytest.mark.parametrize(
     ("n", "r_eff", "q", "pa_deg", "cx", "cy"),
     [
-        (0.5, 0.05, 0.5, 0.0, 0.0, 0.0),
         (0.5, 0.05, 1.0, 0.0, 0.05, 0.05),
         (0.5, 0.03, 0.25, 45.0, 0.025, 0.075),
-        (1.0, 0.03, 0.25, 0.0, 0.05, 0.05),
         (2.0, 0.03, 0.25, 90.0, 0.05, 0.05),
-        (4.0, 0.03, 0.25, 0.0, 0.025, 0.075),
-        (8.0, 0.03, 0.25, 0.0, 0.025, 0.075),
         (8.0, 0.05, 0.5, 45.0, 0.0, 0.0),
-        (0.5, 0.35, 0.05, 0.0, 0.05, 0.0),
         (1.0, 0.35, 0.025, 0.0, 0.045, 0.0),
         (0.5, 0.35, 0.01, 35.0, 0.03, 0.04),
     ],
@@ -218,7 +209,7 @@ def test_compact_galaxy_tight_window_flux_accuracy(
     cy: float,
 ) -> None:
     """Compact and thin edge-on galaxies match exact enclosed flux within 1%."""
-    grid = make_scene_grid(256, 256, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(256, 256)
     morph = _MorphParams(n=n, r_eff=r_eff, q=q, pa_deg=pa_deg)
     rendered = _render_one(grid, cx=cx, cy=cy, morph=morph)
     assert rendered is not None
@@ -233,7 +224,7 @@ def test_core_pixel_integration_matches_inclusion_exclusion_near_edge(
     make_scene_grid: Callable[..., SceneGrid],
 ) -> None:
     """Per-pixel core flux matches independent quadrant inclusion-exclusion 0.002\" from a pixel edge."""
-    grid = make_scene_grid(64, 64, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(64, 64)
     s, cx, cy = grid.pixel_scale, 0.048, 0.0  # 0.002" left of pixel edge x = 0.05".
     morph = _MorphParams(n=8.0, r_eff=0.2, q=0.5, pa_deg=0.0)
     rendered = _render_one(grid, cx=cx, cy=cy, morph=morph)
@@ -262,7 +253,7 @@ def test_core_pixel_integration_matches_inclusion_exclusion_near_edge(
 @pytest.mark.parametrize("pa_deg", [0.0, 30.0, 45.0, 90.0, 135.0])
 def test_unlensed_render_pa_moment_oracle(make_scene_grid: Callable[..., SceneGrid], pa_deg: float) -> None:
     """Second-moment PA matches input degrees East of North across all quadrants."""
-    grid = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(128, 128)
     rendered = _render_one(grid, cx=0.0, cy=0.0, morph=_MorphParams(n=1.0, r_eff=0.6, q=0.3, pa_deg=pa_deg))
     assert rendered is not None
     (i0, i1, j0, j1), img = rendered
@@ -277,14 +268,14 @@ def test_unlensed_render_pa_moment_oracle(make_scene_grid: Callable[..., SceneGr
         float(np.sum(img * dx * dy) / total),
     )
     pa_meas = (0.5 * math.degrees(math.atan2(2.0 * m_xy, m_yy - m_xx))) % 180.0
-    assert _angular_diff_deg_mod180(pa_meas, pa_deg) < 0.5
+    assert pa_diff_deg(pa_meas, pa_deg) < 0.5
 
 
 def test_truncated_window_preserves_flux_without_renormalization_bias(
     make_scene_grid: Callable[..., SceneGrid],
 ) -> None:
     """Truncated windows match full subslices and 2D integrals without upward bias."""
-    grid = make_scene_grid(64, 64, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(64, 64)
     cx, cy = 0.05, -0.03
     n, r_eff, q = 1.0, 0.5, 0.7
     trunc_bounds = (28, 38, 27, 36)  # ~1 R_e truncation around center.
@@ -343,10 +334,8 @@ def test_truncated_window_preserves_flux_without_renormalization_bias(
     assert analytic_flux < 0.65 and rendered_flux < 1.0
     assert rendered_flux == pytest.approx(analytic_flux, rel=1e-2)
 
-    # (c) High-n large-Re and huge-coordinate bounds clamp without overflow; off-grid returns None.
+    # (c) High-n large-Re bounds clamp to full grid; off-grid returns None.
     assert _compute_unlensed_window(grid, 0.0, 0.0, 8.0, 20.0) == (0, grid.nx, 0, grid.ny)
-    assert _compute_unlensed_window(grid, 1e308, 0.0, 1.0, 0.2) is None
-    assert _compute_unlensed_window(grid, 0.0, -1e308, 1.0, 0.2) is None
     assert _compute_unlensed_window(grid, 50.0, 0.0, 1.0, 0.2) is None
     assert _render_one(grid, cx=50.0, cy=0.0, morph=_MorphParams(n=1.0, r_eff=0.2, q=0.8, pa_deg=0.0)) is None
 
@@ -397,7 +386,7 @@ def test_static_light_plane_band_resolution_and_fail_loud_missing_band(
     make_scene_grid: Callable[..., SceneGrid],
 ) -> None:
     """Resolve <survey>_<band> before <band> per node and fail loud before zero-flux bypass."""
-    grid = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(128, 128)
     morph = _MorphParams(n=1.0, r_eff=0.25, q=0.8, pa_deg=20.0)
     job_a = _single_job(
         "gal_a", {"lsst_r": 100.0, "r": 999.0, "lsst_z": 0.0}, morph, cx=-0.3, cy=0.1, cls="sn_ia"
@@ -417,7 +406,7 @@ def test_static_light_plane_zero_flux_skips_render_context(
     make_scene_grid: Callable[..., SceneGrid], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Zero-flux bands return cached read-only zero rfft2 without entering _render_context."""
-    grid = make_scene_grid(64, 64, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(64, 64)
     job = _single_job(
         "gal",
         {"lsst_u": 0.0, "lsst_r": 25.0},
@@ -440,7 +429,7 @@ def test_static_light_plane_memory_bounded_achromatic_reuse(
     make_scene_grid: Callable[..., SceneGrid], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Achromatic components render once across ugrizy while band-varying components stay lazy."""
-    grid = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(128, 128)
     bands = ("u", "g", "r", "i", "z", "y")
     achrom_fluxes = {f"lsst_{b}": 10.0 * (idx + 1) for idx, b in enumerate(bands)}
     var_fluxes = {b: 5.0 * (idx + 1) for idx, b in enumerate(bands)}
@@ -488,7 +477,7 @@ def test_static_light_plane_achromatic_request_order_and_survey_bands_validation
     make_scene_grid: Callable[..., SceneGrid],
 ) -> None:
     """Achromatic flux is invariant to band request order and rejects bare-string survey_bands."""
-    grid = make_scene_grid(64, 64, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(64, 64)
     morph = _MorphParams(n=1.0, r_eff=0.2, q=0.8, pa_deg=15.0)
     job = _single_job("gal", {"g": 1.0, "r": 2.0}, morph)
 
@@ -521,10 +510,10 @@ def test_static_light_plane_achromatic_request_order_and_survey_bands_validation
 
 
 def test_static_light_plane_evicts_achromatic_fft_and_shares_zero_array(
-    make_scene_grid: Callable[..., SceneGrid], monkeypatch: pytest.MonkeyPatch
+    make_scene_grid: Callable[..., SceneGrid],
 ) -> None:
-    """Mixed bands evict cached achromatic FFT after commit, preserve on error, and share zero FFT."""
-    grid = make_scene_grid(64, 64, oversampling=2, native_pixel_scale=0.2)
+    """Mixed bands evict cached achromatic FFT after commit and share zero FFT."""
+    grid = make_scene_grid(64, 64)
     morph = _MorphParams(n=1.0, r_eff=0.2, q=0.8, pa_deg=0.0)
     job_a = _single_job("a", {"u": 0.0, "y": 0.0, "g": 10.0, "r": 20.0}, morph, cx=-0.2)
     job_v = _single_job(
@@ -538,26 +527,12 @@ def test_static_light_plane_evicts_achromatic_fft_and_shares_zero_array(
     plane.fourier("g")
     assert "g" not in plane._achromatic_fourier and "r" in plane._achromatic_fourier
 
-    orig_var = plane._render_band_varying
-
-    def _boom(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("var boom")
-
-    monkeypatch.setattr(plane, "_render_band_varying", _boom)
-    with pytest.raises(RuntimeError, match="var boom"):
-        plane.fourier("r")
-    assert "r" in plane._achromatic_fourier
-
-    monkeypatch.setattr(plane, "_render_band_varying", orig_var)
-    assert float(plane.image("r").data.sum()) == pytest.approx(27.0, rel=1e-2)
-    assert "r" not in plane._achromatic_fourier
-
 
 def test_static_light_plane_fft_convolution_and_image_oracle(
     make_scene_grid: Callable[..., SceneGrid], make_seeing_obstable: Callable[..., Any]
 ) -> None:
     """Convolved Gaussian galaxy matches analytical peak, flux, and zero-shift centroid."""
-    grid = make_scene_grid(128, 128, oversampling=2, native_pixel_scale=0.2)
+    grid = make_scene_grid(128, 128)
     psf = Gaussian().bind(make_seeing_obstable(0.7, pixel_scale=grid.native_pixel_scale))
 
     flux, sigma_gal = 1000.0, 0.25

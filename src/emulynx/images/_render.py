@@ -64,7 +64,6 @@ class _GalaxyJob:
 
     node_label: str
     class_label: str
-    role: str
     cx: float
     cy: float
     components: tuple[_ComponentJob, ...]
@@ -137,8 +136,6 @@ def _core_pixel_bounds(
     s = grid.pixel_scale
     ic = cx / s - grid.origin_i
     jc = cy / s - grid.origin_j
-    if not (i0 - 2.0 <= ic <= i1 + 1.0 and j0 - 2.0 <= jc <= j1 + 1.0):
-        return None
     ci0, ci1 = max(i0, math.floor(ic) - 1), min(i1, math.ceil(ic) + 2)
     cj0, cj1 = max(j0, math.floor(jc) - 1), min(j1, math.ceil(jc) + 2)
     if ci1 <= ci0 or cj1 <= cj0:
@@ -248,8 +245,6 @@ def _render_unlensed_component(
         **_AP_SERSIC_KWARGS,
     )
     stamp = np.asarray(model().data, dtype=np.float64)
-    if not stamp.flags.writeable:
-        stamp = stamp.copy()
     if ridge_mask is not None:
         rj, ri = np.nonzero(ridge_mask)
         if rj.size > 0:
@@ -296,26 +291,12 @@ def _select_achromatic_targets(
     achromatic: Sequence[tuple[_GalaxyJob, _ComponentJob, _MorphParams, str]],
     survey_name: str,
     band: str,
-    survey_bands: tuple[str, ...] | None,
+    survey_bands: tuple[str, ...],
     excluded: set[str],
 ) -> list[tuple[str, list[str]]]:
     """Return uncovered resolvable target bands paired with per-component resolved flux keys."""
-    if survey_bands is not None:
-        candidates = list(dict.fromkeys((*survey_bands, band)))
-    else:
-        prefix = f"{survey_name}_"
-        inferred: list[str] = []
-        for _, comp, _, _ in achromatic:
-            for key in comp.fluxes:
-                if key.startswith(prefix) and len(key) > len(prefix):
-                    inferred.append(key[len(prefix) :])
-                else:
-                    inferred.append(key)
-        inferred.append(band)
-        candidates = list(dict.fromkeys(inferred))
-
     targets: list[tuple[str, list[str]]] = []
-    for cand in candidates:
+    for cand in dict.fromkeys((*survey_bands, band)):
         if cand != band and cand in excluded:
             continue
         if cand == band:
@@ -325,13 +306,6 @@ def _select_achromatic_targets(
         if all(k is not None for k in keys):
             targets.append((cand, [k for k in keys if k is not None]))
     return targets
-
-
-def _make_readonly_rfft2(plane: NDArray[np.float64]) -> NDArray[np.complex128]:
-    """Compute a read-only ``complex128`` ``rfft2`` transform of a 2D real array."""
-    arr: NDArray[np.complex128] = np.fft.rfft2(plane)
-    arr.flags.writeable = False
-    return arr
 
 
 class StaticLightPlane:
@@ -351,15 +325,13 @@ class StaticLightPlane:
         Prepared rendering specifications for galaxies in the scene.
     survey_name : str
         Survey prefix used when resolving ``<survey_name>_<band>`` keys before ``<band>``.
-    survey_bands : sequence of str or None, optional
-        Optional survey bands to accumulate together during achromatic rendering.
-        When ``None``, candidate bands are inferred across achromatic components and
-        filtered to those resolvable on every achromatic component.
+    survey_bands : sequence of str, optional
+        Survey bands to accumulate together during achromatic rendering (default ``()``).
 
     Raises
     ------
     ValueError
-        If ``survey_bands`` is not ``None`` and is a bare string or contains invalid entries.
+        If ``survey_bands`` is a bare string or contains invalid entries.
     """
 
     def __init__(
@@ -368,15 +340,13 @@ class StaticLightPlane:
         jobs: Sequence[_GalaxyJob],
         *,
         survey_name: str,
-        survey_bands: Sequence[str] | None = None,
+        survey_bands: Sequence[str] = (),
     ) -> None:
         self._grid = grid
         self._jobs: tuple[_GalaxyJob, ...] = tuple(jobs)
         self._survey_name = survey_name
-        self._survey_bands: tuple[str, ...] | None = (
-            None
-            if survey_bands is None
-            else normalize_str_tuple(survey_bands, name="survey_bands", deduplicate=True)
+        self._survey_bands: tuple[str, ...] = normalize_str_tuple(
+            survey_bands, name="survey_bands", deduplicate=True
         )
         self._fourier_cache: dict[str, NDArray[np.complex128]] = {}
         self._achromatic_fourier: dict[str, NDArray[np.complex128]] = {}
@@ -402,50 +372,41 @@ class StaticLightPlane:
         band: str,
     ) -> None:
         """Render each active achromatic component once and cache read-only per-band ``rfft2`` planes."""
-        excluded = self._achromatic_covered | self._fourier_cache.keys()
         target_specs = _select_achromatic_targets(
-            achromatic, self._survey_name, band, self._survey_bands, excluded
+            achromatic, self._survey_name, band, self._survey_bands, self._achromatic_covered
         )
-        target_bands = [tb for tb, _ in target_specs]
-        per_comp: list[tuple[_GalaxyJob, _MorphParams, list[tuple[str, float]]]] = []
-        active_bands: set[str] = set()
+        accum: dict[str, NDArray[np.float64]] = {}
         for comp_idx, (job, comp, morph, _) in enumerate(achromatic):
-            flux_entries: list[tuple[str, float]] = []
-            for tb, keys in target_specs:
-                flux = comp.fluxes[keys[comp_idx]]
-                if flux != 0.0:
-                    flux_entries.append((tb, flux))
-                    active_bands.add(tb)
-            if flux_entries:
-                per_comp.append((job, morph, flux_entries))
-
-        accum: dict[str, NDArray[np.float64]] = {
-            tb: np.zeros(self._grid.shape, dtype=np.float64) for tb in target_bands if tb in active_bands
-        }
-        for job, morph, flux_entries in per_comp:
+            flux_entries = [(tb, f) for tb, keys in target_specs if (f := comp.fluxes[keys[comp_idx]]) != 0.0]
+            if not flux_entries:
+                continue
             rendered = _render_unlensed_component(ap, target, self._grid, cx=job.cx, cy=job.cy, morph=morph)
             if rendered is None:
                 continue
             (i0, i1, j0, j1), stamp = rendered
             for tb, flux in flux_entries:
-                accum[tb][j0:j1, i0:i1] += flux * stamp
+                plane = accum.get(tb)
+                if plane is None:
+                    plane = np.zeros(self._grid.shape, dtype=np.float64)
+                    accum[tb] = plane
+                plane[j0:j1, i0:i1] += flux * stamp
             del stamp, rendered
 
         while accum:
             tb, plane = accum.popitem()
-            if np.any(plane):
-                self._achromatic_fourier[tb] = _make_readonly_rfft2(plane)
-        self._achromatic_covered.update(target_bands)
+            arr: NDArray[np.complex128] = np.fft.rfft2(plane)
+            arr.flags.writeable = False
+            self._achromatic_fourier[tb] = arr
+        self._achromatic_covered.update(tb for tb, _ in target_specs)
 
     def _render_band_varying(
         self,
         ap: Any,
         target: Any,
         active_varying: Sequence[tuple[_GalaxyJob, _MorphParams, float]],
-    ) -> NDArray[np.complex128] | None:
+    ) -> NDArray[np.complex128]:
         """Render active band-varying components into one real-space sum and return its ``rfft2``."""
         band_accum = np.zeros(self._grid.shape, dtype=np.float64)
-        rendered_any = False
         for job, morph, flux in active_varying:
             rendered = _render_unlensed_component(ap, target, self._grid, cx=job.cx, cy=job.cy, morph=morph)
             if rendered is None:
@@ -453,9 +414,6 @@ class StaticLightPlane:
             (i0, i1, j0, j1), stamp = rendered
             band_accum[j0:j1, i0:i1] += flux * stamp
             del stamp, rendered
-            rendered_any = True
-        if not rendered_any:
-            return None
         return np.fft.rfft2(band_accum)
 
     def _cache_zero(self, band: str) -> NDArray[np.complex128]:
@@ -495,7 +453,6 @@ class StaticLightPlane:
 
         achromatic: list[tuple[_GalaxyJob, _ComponentJob, _MorphParams, str]] = []
         active_varying: list[tuple[_GalaxyJob, _MorphParams, float]] = []
-        has_nonzero = False
         has_nonzero_achrom = False
         for job in self._jobs:
             for comp in job.components:
@@ -503,8 +460,6 @@ class StaticLightPlane:
                     comp, self._survey_name, band, node_label=job.node_label, class_label=job.class_label
                 )
                 flux = comp.fluxes[key]
-                if flux != 0.0:
-                    has_nonzero = True
                 if isinstance(comp.morph, _MorphParams):
                     if flux != 0.0:
                         has_nonzero_achrom = True
@@ -512,10 +467,11 @@ class StaticLightPlane:
                 elif flux != 0.0:
                     active_varying.append((job, comp.morph[key], flux))
 
-        if not has_nonzero:
+        if not (has_nonzero_achrom or active_varying):
             return self._cache_zero(band)
 
         need_achromatic = (band not in self._achromatic_covered) and has_nonzero_achrom
+        var_fft: NDArray[np.complex128] | None = None
         if need_achromatic or active_varying:
             with _render_context() as (ap, _):
                 target = _make_target_image(ap, self._grid)
@@ -523,15 +479,14 @@ class StaticLightPlane:
                     self._render_achromatic(ap, target, achromatic, band)
                 if active_varying:
                     var_fft = self._render_band_varying(ap, target, active_varying)
-                    if var_fft is not None:
-                        achrom_fft = self._achromatic_fourier.pop(band, None)
-                        if achrom_fft is not None:
-                            var_fft += achrom_fft
-                        var_fft.flags.writeable = False
-                        self._fourier_cache[band] = var_fft
-                        return var_fft
 
         achrom_fft = self._achromatic_fourier.pop(band, None)
+        if var_fft is not None:
+            if achrom_fft is not None:
+                var_fft += achrom_fft
+            var_fft.flags.writeable = False
+            self._fourier_cache[band] = var_fft
+            return var_fft
         if achrom_fft is not None:
             self._fourier_cache[band] = achrom_fft
             return achrom_fft
