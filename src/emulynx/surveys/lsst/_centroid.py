@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 if TYPE_CHECKING:
     from ...images.grid import ImagePlane
 
-__all__ = ["sdss_centroid_pixel"]
+__all__ = ["propagate_pixel_covariance_to_sky", "sdss_centroid_pixel"]
 
 _AMPAST4: float = 1.33
 _FLT_MIN: float = float(np.finfo(np.float32).tiny)
@@ -400,3 +400,56 @@ def sdss_centroid_pixel(
     x_err = abs(dxc) if math.isfinite(dxc) else np.nan
     y_err = abs(dyc) if math.isfinite(dyc) else np.nan
     return (x_c, y_c, x_err, y_err)
+
+
+def propagate_pixel_covariance_to_sky(
+    plane: ImagePlane,
+    x_c: float,
+    y_c: float,
+    x_err: float,
+    y_err: float,
+) -> tuple[float, float, float, float, float]:
+    """Propagate diagonal pixel centroid errors to local tangent-plane sky covariance.
+
+    Maps image-local coordinates ``(x_c, y_c)`` to celestial ``(ra, dec)`` via
+    ``plane.pixel_to_sky`` and transforms diagonal pixel variances
+    ``diag(x_err**2, y_err**2)`` through the local gnomonic (TAN) Jacobian
+    ``J = 3600.0 * plane.local_tan_cd(x_c, y_c)`` [arcsec / px] so that
+    ``ra_err = sigma(dRA * cos(Dec))``, ``dec_err = sigma(dDec)``, and
+    ``ra_dec_cov = Cov(dRA * cos(Dec), dDec)``.
+
+    Parameters
+    ----------
+    plane : ImagePlane
+        Target image plane supplying ``pixel_to_sky`` and ``local_tan_cd``.
+    x_c, y_c : float
+        Image-local column (``x_c``) and row (``y_c``) centroid coordinates [px].
+    x_err, y_err : float
+        1-sigma pixel centroid uncertainties along column and row axes [px].
+
+    Returns
+    -------
+    tuple[float, float, float, float, float]
+        ``(ra, dec, ra_err, dec_err, ra_dec_cov)`` in units of
+        ``(deg, deg, arcsec, arcsec, arcsec^2)``. If either ``x_err`` or
+        ``y_err`` is non-finite (``NaN`` or ``±inf``), returns finite
+        ``(ra, dec)`` with ``(nan, nan, nan)`` uncertainties and covariance.
+
+    Raises
+    ------
+    ValueError
+        If ``(x_c, y_c)`` is invalid or maps to a celestial pole where
+        ``plane.local_tan_cd`` is undefined (when pixel errors are finite).
+    """
+    x_c_f, y_c_f = float(x_c), float(y_c)
+    ra_a, dec_a = plane.pixel_to_sky(x_c_f, y_c_f)
+    ra, dec = float(ra_a), float(dec_a)
+    if not (math.isfinite(x_err) and math.isfinite(y_err)):
+        return (ra, dec, np.nan, np.nan, np.nan)
+    jac = 3600.0 * plane.local_tan_cd(x_c_f, y_c_f)
+    vx = float(x_err) * float(x_err)
+    vy = float(y_err) * float(y_err)
+    ra_err = math.sqrt(jac[0, 0] * jac[0, 0] * vx + jac[0, 1] * jac[0, 1] * vy)
+    dec_err = math.sqrt(jac[1, 0] * jac[1, 0] * vx + jac[1, 1] * jac[1, 1] * vy)
+    ra_dec_cov = float(jac[0, 0] * jac[1, 0] * vx + jac[0, 1] * jac[1, 1] * vy)
+    return (ra, dec, ra_err, dec_err, ra_dec_cov)

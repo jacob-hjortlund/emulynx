@@ -19,6 +19,7 @@ from emulynx.surveys.lsst._centroid import (
     _inter4,
     _measure_centroid_impl,
     _smooth_and_bin_patch,
+    propagate_pixel_covariance_to_sky,
     sdss_centroid_pixel,
 )
 
@@ -54,17 +55,19 @@ def _make_plane(
     data: NDArray[np.float64],
     variance: NDArray[np.float64] | None,
     *,
+    dec0: float = 0.0,
+    rotation: float = 0.0,
     valid_bounds: tuple[int, int, int, int] | None = None,
     origin_i: int = 0,
     origin_j: int = 0,
 ) -> ImagePlane:
-    """Build a minimal north-up ``ImagePlane`` for centroid tests."""
+    """Build a minimal ``ImagePlane`` for centroid tests."""
     return ImagePlane(
         data=data,
         variance=variance,
         ra0=180.0,
-        dec0=0.0,
-        rotation=0.0,
+        dec0=dec0,
+        rotation=rotation,
         pixel_scale=0.2,
         origin_i=origin_i,
         origin_j=origin_j,
@@ -551,3 +554,81 @@ def test_sdss_centroid_checker_shift_and_footprint_bounds() -> None:
     assert (ox, oy) == (30.0, 30.0)
     assert oxe == pytest.approx(base_xe, abs=1e-12)
     assert oye == pytest.approx(base_ye, abs=1e-12)
+
+
+@pytest.mark.parametrize("rotation", [0.0, 30.0, 45.0, 90.0])
+def test_propagate_pixel_covariance_boresight_exact_rotation(rotation: float) -> None:
+    """Verify exact boresight rotation identities, Cauchy-Schwarz, and isotropic zero covariance."""
+    plane = _make_plane(np.zeros((4, 4), dtype=np.float64), None, rotation=rotation)
+    ps = plane.pixel_scale
+    theta = math.radians(rotation)
+    sin_t, cos_t = math.sin(theta), math.cos(theta)
+    x_err, y_err = 0.1, 0.3
+
+    ra, dec, ra_err, dec_err, ra_dec_cov = propagate_pixel_covariance_to_sky(plane, 0.0, 0.0, x_err, y_err)
+    assert ra == pytest.approx(180.0, abs=1e-12)
+    assert dec == pytest.approx(0.0, abs=1e-12)
+    assert ra_err == pytest.approx(ps * math.hypot(cos_t * x_err, sin_t * y_err), rel=1e-12, abs=1e-13)
+    assert dec_err == pytest.approx(ps * math.hypot(sin_t * x_err, cos_t * y_err), rel=1e-12, abs=1e-13)
+    assert ra_dec_cov == pytest.approx(
+        ps * ps * sin_t * cos_t * (y_err * y_err - x_err * x_err),
+        abs=1e-13,
+    )
+    assert abs(ra_dec_cov) < ra_err * dec_err
+
+    _, _, ra_err_iso, dec_err_iso, cov_iso = propagate_pixel_covariance_to_sky(plane, 0.0, 0.0, 0.25, 0.25)
+    assert ra_err_iso == pytest.approx(ps * 0.25, abs=1e-13)
+    assert dec_err_iso == pytest.approx(ps * 0.25, abs=1e-13)
+    assert cov_iso == pytest.approx(0.0, abs=1e-13)
+
+
+def test_propagate_pixel_covariance_high_dec_and_off_boresight_jacobian() -> None:
+    """Verify high-Dec off-boresight covariance matches finite-difference tangent-plane Jacobian."""
+    plane = _make_plane(
+        np.zeros((8, 8), dtype=np.float64),
+        None,
+        dec0=70.0,
+        origin_i=250,
+        origin_j=-180,
+        rotation=37.0,
+    )
+    x_c, y_c = 3.4, 2.7
+    x_err, y_err = 0.12, 0.29
+    ra, dec, ra_err, dec_err, ra_dec_cov = propagate_pixel_covariance_to_sky(plane, x_c, y_c, x_err, y_err)
+    assert abs(dec) >= 60.0
+
+    h = 1e-3
+    cos_dec = math.cos(math.radians(dec))
+
+    def _fd_col(dx: float, dy: float) -> tuple[float, float]:
+        ra_p, dec_p = plane.pixel_to_sky(x_c + dx, y_c + dy)
+        ra_m, dec_m = plane.pixel_to_sky(x_c - dx, y_c - dy)
+        d_ra_deg = ((float(ra_p) - float(ra_m) + 180.0) % 360.0) - 180.0
+        d_dec_deg = float(dec_p) - float(dec_m)
+        return (d_ra_deg * cos_dec * 3600.0 / (2.0 * h), d_dec_deg * 3600.0 / (2.0 * h))
+
+    j00, j10 = _fd_col(h, 0.0)
+    j01, j11 = _fd_col(0.0, h)
+    jac_fd = np.array([[j00, j01], [j10, j11]], dtype=np.float64)
+    cov_fd = jac_fd @ np.diag([x_err * x_err, y_err * y_err]) @ jac_fd.T
+
+    assert ra_err == pytest.approx(math.sqrt(float(cov_fd[0, 0])), rel=1e-6)
+    assert dec_err == pytest.approx(math.sqrt(float(cov_fd[1, 1])), rel=1e-6)
+    assert ra_dec_cov == pytest.approx(float(cov_fd[0, 1]), rel=1e-6)
+    # Confirm ra_err is sigma(dRA * cos(Dec)), not inflated by 1 / cos(Dec).
+    assert ra_err < 0.5 * (math.hypot(j00 * x_err, j01 * y_err) / cos_dec)
+
+
+@pytest.mark.parametrize(
+    ("x_err", "y_err"),
+    [(math.nan, 0.1), (0.1, math.nan), (math.inf, 0.1), (0.1, -math.inf)],
+)
+def test_propagate_pixel_covariance_nan_errors(x_err: float, y_err: float) -> None:
+    """Verify non-finite pixel errors return finite sky coordinates and NaN covariance entries."""
+    plane = _make_plane(np.zeros((6, 6), dtype=np.float64), None, rotation=22.0, origin_i=15, origin_j=-8)
+    ref_ra, ref_dec = plane.pixel_to_sky(2.5, 3.25)
+    ra, dec, ra_err, dec_err, ra_dec_cov = propagate_pixel_covariance_to_sky(plane, 2.5, 3.25, x_err, y_err)
+    assert math.isfinite(ra) and math.isfinite(dec)
+    assert ra == pytest.approx(float(ref_ra), abs=1e-12)
+    assert dec == pytest.approx(float(ref_dec), abs=1e-12)
+    assert math.isnan(ra_err) and math.isnan(dec_err) and math.isnan(ra_dec_cov)
