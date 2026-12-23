@@ -170,9 +170,9 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
     ``template.mean_variance == 0.0``), fits a spatially constant Alard-Lupton
     matching kernel, applies optional keyed flux-scale error and LSST Fourier noise
     decorrelation, and writes aligned ``(science_image, warped_template,
-    difference_image)`` planes sharing constant ``valid_bounds``.
+    matched_template, difference_image)`` planes sharing constant ``valid_bounds``.
 
-    When ``work["template"]`` is ``None``, writes ``None`` to all three image products.
+    When ``work["template"]`` is ``None``, writes ``None`` to all four image products.
 
     Parameters
     ----------
@@ -216,7 +216,7 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
     reads : tuple of str
         ``("components", "psf", "static_light", "template", "_science_diff_cache")``.
     writes : tuple of (str or ProductSpec)
-        ``("science_image", "warped_template", "difference_image",
+        ``("science_image", "warped_template", "matched_template", "difference_image",
         ProductSpec("_science_diff_cache", lifetime="scene"))``.
     """
 
@@ -226,6 +226,7 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
     writes: tuple[str | ProductSpec, ...] = (
         "science_image",
         "warped_template",
+        "matched_template",
         "difference_image",
         ProductSpec(_SCIENCE_DIFF_CACHE_PRODUCT, lifetime="scene"),
     )
@@ -439,7 +440,7 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
         return err_sci, flux_scale
 
     def run(self, work: Workspace) -> None:
-        """Synthesize aligned science, warped-template, and difference image planes.
+        """Synthesize aligned science, warped-template, matched-template, and difference planes.
 
         Parameters
         ----------
@@ -452,7 +453,9 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
         assert visit is not None
         template = work["template"]
         if template is None:
-            work["science_image"] = work["warped_template"] = work["difference_image"] = None
+            work["science_image"] = work["warped_template"] = work["matched_template"] = work[
+                "difference_image"
+            ] = None
             return
 
         cache = _get_or_build_cache(work)
@@ -502,7 +505,7 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
         assert science_image.variance is not None and science_image.bg_variance is not None
         warped_data, warped_var = _warp_template(template, x_e, y_n, ra_grid, dec_grid, scene_grid)
         kernel = self._select_and_fit_kernel(template, psf, obs_idx, pixel_scale, rotation)
-        diff_data, diff_var, diff_bg_var = subtract_and_decorrelate(
+        res = subtract_and_decorrelate(
             science_image.data,
             science_image.variance,
             science_image.bg_variance,
@@ -517,6 +520,9 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
         work["warped_template"] = ImagePlane(
             data=warped_data, variance=warped_var, bg_variance=template.mean_variance, **plane_kw
         )
+        work["matched_template"] = ImagePlane(
+            data=res.matched_data, variance=res.matched_var, bg_variance=res.matched_bg_var, **plane_kw
+        )
         work["difference_image"] = ImagePlane(
-            data=diff_data, variance=diff_var, bg_variance=diff_bg_var, **plane_kw
+            data=res.diff_data, variance=res.diff_var, bg_variance=res.diff_bg_var, **plane_kw
         )

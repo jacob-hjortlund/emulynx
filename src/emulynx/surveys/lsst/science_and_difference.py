@@ -26,6 +26,8 @@ class ScienceAndDifference(BaseScienceAndDifference):
     ``21..35`` odd px), spatially constant Fourier noise decorrelation enabled,
     keyed per-cell RMS astrometric error ``0.010`` arcsec, and keyed per-cell
     multiplicative flux-scale error ``0.005`` across ``4000`` px detector cells.
+    Emits aligned ``(science_image, warped_template, matched_template,
+    difference_image)`` planes sharing constant ``valid_bounds``.
 
     Parameters
     ----------

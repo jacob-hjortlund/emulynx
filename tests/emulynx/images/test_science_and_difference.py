@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
+from scipy.signal import fftconvolve
 
 import emulynx.images._science as _science_mod
 import emulynx.images.science_and_difference as _sci_stage_mod
@@ -33,7 +34,7 @@ from emulynx.images.grid import DECORR_BORDER_PX, build_scene_grid
 from emulynx.images.psf import render_native_psf_stamp, rotate_psf_kernel
 from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.sampler import KeyedSampler, sky_to_tangent, tangent_to_sky
-from emulynx.stages import PSFStage, SceneStage, Stage, StaticLightStage
+from emulynx.stages import ProductSpec, PSFStage, SceneStage, Stage, StaticLightStage
 from emulynx.workspace import VisitContext, Workspace
 
 from .conftest import (
@@ -197,7 +198,7 @@ class _Env:
         *,
         tstage: Stage | None = None,
         tmpl: Any = ...,
-    ) -> tuple[ImagePlane | None, ImagePlane | None, ImagePlane | None]:
+    ) -> tuple[ImagePlane | None, ImagePlane | None, ImagePlane | None, ImagePlane | None]:
         """Run optional template stage/override and ``ScienceAndDifference`` for one visit."""
         self.set_visit(work, obs_idx)
         if tmpl is not ...:
@@ -205,9 +206,14 @@ class _Env:
         elif tstage is not None:
             self.run_stage(work, tstage, stage_idx=2)
         self.run_stage(work, stage, stage_idx=3)
-        reads = frozenset({"science_image", "warped_template", "difference_image"})
+        reads = frozenset({"science_image", "warped_template", "matched_template", "difference_image"})
         with work._stage_scope(4, Stage(), reads=reads, writes=frozenset(), nested_specs={}):
-            return work["science_image"], work["warped_template"], work["difference_image"]
+            return (
+                work["science_image"],
+                work["warped_template"],
+                work["matched_template"],
+                work["difference_image"],
+            )
 
 
 @pytest.fixture
@@ -223,13 +229,17 @@ def env(
 
 
 def _assert_aligned(
-    sci: ImagePlane | None, wtmpl: ImagePlane | None, diff: ImagePlane | None, border: int
-) -> tuple[ImagePlane, ImagePlane, ImagePlane]:
+    sci: ImagePlane | None,
+    wtmpl: ImagePlane | None,
+    matched: ImagePlane | None,
+    diff: ImagePlane | None,
+    border: int,
+) -> tuple[ImagePlane, ImagePlane, ImagePlane, ImagePlane]:
     """Assert aligned WCS, valid bounds, and finite non-negative read-only variances."""
-    assert sci is not None and wtmpl is not None and diff is not None
+    assert sci is not None and wtmpl is not None and matched is not None and diff is not None
     ny, nx = sci.shape
     vb = (border, ny - border, border, nx - border)
-    for p in (sci, wtmpl, diff):
+    for p in (sci, wtmpl, matched, diff):
         assert p.shape == (ny, nx)
         assert (p.ra0, p.dec0, p.rotation, p.pixel_scale) == (
             sci.ra0,
@@ -242,7 +252,7 @@ def _assert_aligned(
         assert not p.data.flags.writeable and np.all(np.isfinite(p.data))
         assert p.variance is not None and not p.variance.flags.writeable
         assert np.all(np.isfinite(p.variance)) and np.all(p.variance >= 0.0)
-    return sci, wtmpl, diff
+    return sci, wtmpl, matched, diff
 
 
 def test_default_neutral_configuration_and_readonly_properties() -> None:
@@ -253,6 +263,13 @@ def test_default_neutral_configuration_and_readonly_properties() -> None:
     assert (s.alard_deg_gauss, s.alard_sig_gauss, s.alard_gauss_beta) == ((4, 2, 2), (0.7, 1.5, 3.0), 2.0)
     assert (s.alard_min_sig, s.alard_min_sig_deconv, s.kernel_size_fwhm_scaling) == (0.7, 0.4, 6.0)
     assert (s.kernel_size_min, s.kernel_size_max, s.cell_size_px, s.params) == (21, 35, 4000, {})
+    assert s.writes == (
+        "science_image",
+        "warped_template",
+        "matched_template",
+        "difference_image",
+        ProductSpec("_science_diff_cache", "scene"),
+    )
 
     arr = ScienceAndDifference(
         alard_deg_gauss=np.array([2]), alard_sig_gauss=np.array([1.0]), alard_gauss_beta=1.0
@@ -341,9 +358,9 @@ def test_check_compatibility_validates_grid_psf_and_pixel_variance() -> None:
 
 
 def test_template_none_writes_none(env: _Env) -> None:
-    """``template is None`` short-circuits all three output products to ``None``."""
+    """``template is None`` short-circuits all four output products to ``None``."""
     work = env.seed(make_survey_from_obstable(make_noise_obstable()), env.comps())
-    assert env.run(work, ScienceAndDifference(), 0, tmpl=None) == (None, None, None)
+    assert env.run(work, ScienceAndDifference(), 0, tmpl=None) == (None, None, None, None)
 
 
 def test_output_planes_aligned_constant_bounds_and_stateless_caching(
@@ -369,10 +386,10 @@ def test_output_planes_aligned_constant_bounds_and_stateless_caching(
     s_k25 = ScienceAndDifference(kernel_size_max=25, do_decorrelation=True)
     coadd = CoaddTemplates(min_visits=1)
 
-    sci1, _, _ = _assert_aligned(*env.run(work1, s_nodec, 1, tstage=coadd), 17)
+    sci1, _, _, _ = _assert_aligned(*env.run(work1, s_nodec, 1, tstage=coadd), 17)
     cache1 = _read_product(work1, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT)
     assert cache1 is not None and index_calls == 1
-    sci2, _, _ = _assert_aligned(*env.run(work1, s_est, 2, tstage=coadd), 17)
+    sci2, _, _, _ = _assert_aligned(*env.run(work1, s_est, 2, tstage=coadd), 17)
     assert sci2.valid_bounds == sci1.valid_bounds and len(fit_log) == 2
     assert fit_log[0][2].shape != fit_log[1][2].shape and fit_log[1][2].shape[0] > 25
     _assert_aligned(*env.run(work1, s_est, 1, tstage=coadd), 17)
@@ -383,7 +400,7 @@ def test_output_planes_aligned_constant_bounds_and_stateless_caching(
     # Reuse the same stage instance on a second point-source-only scene (static_light=None).
     info2 = make_survey_from_obstable(make_noise_obstable(ra=120.0, dec=-20.0, seeing=0.9))
     work2 = env.seed(info2, env.comps(ra=120.0, dec=-20.0), seed=29)
-    sci_s2, _, _ = _assert_aligned(*env.run(work2, s_nodec, 0, tstage=PerfectTemplates()), 17)
+    sci_s2, _, _, _ = _assert_aligned(*env.run(work2, s_nodec, 0, tstage=PerfectTemplates()), 17)
     cache2 = _read_product(work2, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT)
     assert cache2 is not None and cache2 is not cache1 and index_calls == 2
     sl_j, sl_i = sci_s2.valid_slices
@@ -401,7 +418,7 @@ def test_offset_template_frame_and_err_tmpl(env: _Env) -> None:
     data[50, 50] = 100.0
     plane = ImagePlane(data, np.full_like(data, 4.0), 180.0 + 1.0 / 3600.0, 0.0, 0.0, 0.2, -50, -50)
     tmpl = Template(plane, tpsf, 4.0, err_tmpl=(0.2, 0.0), obs_indices=(0,), weights=(1.0,))
-    _, wt_o, _ = _assert_aligned(*env.run(work, ScienceAndDifference(), 0, tmpl=tmpl), 17)
+    _, wt_o, _, _ = _assert_aligned(*env.run(work, ScienceAndDifference(), 0, tmpl=tmpl), 17)
     assert wt_o.rotation == pytest.approx(35.0)
     pj, pi = np.unravel_index(int(np.argmax(wt_o.data)), wt_o.shape)
     jj, ii = np.mgrid[
@@ -421,14 +438,21 @@ def test_pipeline_emulator_wires_private_scene_cache_and_on_demand_outputs(env: 
     comp = env.comps(
         lc=[env.obs_dict(obs_idx=i, mjd=60000.0 + i, flux=100.0 * (i + 1), band="r") for i in range(2)]
     )
-    out: list[tuple[ImagePlane | None, ImagePlane | None, ImagePlane | None]] = []
+    out: list[tuple[ImagePlane | None, ImagePlane | None, ImagePlane | None, ImagePlane | None]] = []
 
     class _Consumer(Stage):
         scope = "visit"
-        reads = ("science_image", "warped_template", "difference_image")
+        reads = ("science_image", "warped_template", "matched_template", "difference_image")
 
         def run(self, work: Workspace) -> None:
-            out.append((work["science_image"], work["warped_template"], work["difference_image"]))
+            out.append(
+                (
+                    work["science_image"],
+                    work["warped_template"],
+                    work["matched_template"],
+                    work["difference_image"],
+                )
+            )
 
     stages = [
         SceneStage(),
@@ -442,7 +466,7 @@ def test_pipeline_emulator_wires_private_scene_cache_and_on_demand_outputs(env: 
     emu.check_compatibility(info)
     sampler = KeyedSampler(seed=5, survey_name=info.survey_name, obstable=obs)
     emu.run_scenes(comp, [(0, [0])], region=(0, 0), survey_info=info, sampler=sampler, batched=False)
-    assert len(out) == 2 and out[0] == (None, None, None)
+    assert len(out) == 2 and out[0] == (None, None, None, None)
     _assert_aligned(*out[1], 17 + DECORR_BORDER_PX)
 
 
@@ -459,7 +483,7 @@ def test_static_galaxy_noise_free_subtraction_aligned_and_rotated(
 
         monkeypatch.setattr(_sci_stage_mod, "rotate_psf_kernel", _forbid)
     _, work, _ = env.galaxy_scene(seeing=(0.8, 1.1), rot=(0.0, rot_deg), psf_fn=GaussianPSFModel)
-    sci, _, diff = _assert_aligned(*env.run(work, ScienceAndDifference(), 1, tmpl=env.tmpl(work)), 17)
+    sci, _, _, diff = _assert_aligned(*env.run(work, ScienceAndDifference(), 1, tmpl=env.tmpl(work)), 17)
     assert sci.variance is not None and sci.bg_variance == pytest.approx(100.0)
     assert float(np.max(sci.variance)) > 1e4
     sl_j, sl_i = diff.valid_slices
@@ -474,22 +498,32 @@ def test_warped_template_variance_and_decorrelation_parseval(
     grid, work, _ = env.galaxy_scene(seeing=(0.8, 0.9), rot=(0.0, 35.0), sigma=0.25, peak=1e6, seed=7)
     s_dec = ScienceAndDifference(do_decorrelation=True, flux_scale_error=0.05)
     s_raw = ScienceAndDifference(do_decorrelation=False, flux_scale_error=0.05)
-    sci, wt, diff = _assert_aligned(
+    sci, wt, matched, diff = _assert_aligned(
         *env.run(work, s_dec, 1, tstage=CoaddTemplates(min_visits=1)), 17 + DECORR_BORDER_PX
     )
     coadd_tmpl = _read_product(work, "template")
     assert isinstance(coadd_tmpl, Template) and coadd_tmpl.mean_variance > 0.0
-    sci_raw, _, diff_raw = _assert_aligned(*env.run(work, s_raw, 1, tmpl=coadd_tmpl), 17)
-    assert wt.variance is not None and diff.variance is not None and sci.bg_variance is not None
-    assert diff.bg_variance is not None and wt.bg_variance == pytest.approx(
-        coadd_tmpl.mean_variance, rel=1e-12
-    )
+    sci_raw, _, matched_raw, diff_raw = _assert_aligned(*env.run(work, s_raw, 1, tmpl=coadd_tmpl), 17)
+    assert wt.variance is not None and matched.variance is not None and diff.variance is not None
+    assert sci.bg_variance is not None and diff.bg_variance is not None
+    assert wt.bg_variance == pytest.approx(coadd_tmpl.mean_variance, rel=1e-12)
     assert float(np.max(wt.variance)) > 10.0 * coadd_tmpl.mean_variance
     fs = float(
         draw_flux_scale_error(work.sampler, 1, grid.ra0, grid.dec0, pixel_scale=0.2, flux_scale_error=0.05)
     )
     assert abs(fs - 1.0) > 0.01
-    k_eff = fs * float(np.sum(fit_log[0][2]))
+    kappa_eff = fs * fit_log[0][2]
+    k_eff = float(np.sum(kappa_eff))
+    np.testing.assert_allclose(matched.data, fftconvolve(wt.data, kappa_eff, mode="same"), atol=1e-10)
+    np.testing.assert_allclose(
+        matched.variance,
+        np.maximum(0.0, fftconvolve(wt.variance, kappa_eff * kappa_eff, mode="same")),
+        rtol=1e-12,
+    )
+    assert matched.bg_variance == pytest.approx(
+        coadd_tmpl.mean_variance * float(np.sum(kappa_eff * kappa_eff)), rel=1e-12
+    )
+    np.testing.assert_allclose(diff_raw.data, sci_raw.data - matched_raw.data, rtol=0.0, atol=1e-12)
     assert diff.bg_variance == pytest.approx(
         sci.bg_variance + coadd_tmpl.mean_variance * k_eff * k_eff, rel=1e-12
     )
@@ -505,13 +539,16 @@ def test_warped_template_variance_and_decorrelation_parseval(
     assert not np.allclose(diff.data[sl_j, sl_i], diff_raw.data[raw_j, raw_i])
 
     _, work_p, _ = env.galaxy_scene(seeing=(0.8, 0.9), rot=(0.0, 35.0), sigma=0.25, peak=1e6)
-    sci_p, wt_p, diff_p = _assert_aligned(
+    sci_p, wt_p, matched_p, diff_p = _assert_aligned(
         *env.run(work_p, s_dec, 1, tstage=PerfectTemplates()), 17 + DECORR_BORDER_PX
     )
-    assert wt_p.variance is not None and diff_p.variance is not None and sci_p.variance is not None
+    assert wt_p.variance is not None and matched_p.variance is not None
+    assert diff_p.variance is not None and sci_p.variance is not None
     np.testing.assert_array_equal(wt_p.variance, 0.0)
+    np.testing.assert_array_equal(matched_p.variance, 0.0)
     np.testing.assert_array_equal(diff_p.variance, sci_p.variance)
-    assert wt_p.bg_variance == 0.0 and diff_p.bg_variance == sci_p.bg_variance
+    assert wt_p.bg_variance == 0.0 and matched_p.bg_variance == 0.0
+    assert diff_p.bg_variance == sci_p.bg_variance
 
 
 def test_astrometric_and_flux_scale_error_signs(monkeypatch: pytest.MonkeyPatch, env: _Env) -> None:
@@ -531,7 +568,7 @@ def test_astrometric_and_flux_scale_error_signs(monkeypatch: pytest.MonkeyPatch,
     shifted = Template(
         base.image, base.psf, 0.0, err_tmpl=err_tmpl, obs_indices=base.obs_indices, weights=base.weights
     )
-    sci_a, _, diff_a = _assert_aligned(
+    sci_a, _, _, diff_a = _assert_aligned(
         *env.run(work, ScienceAndDifference(astrometric_error=0.15), 1, tmpl=shifted), 17
     )
     raw_e = draw_astrometric_error(
@@ -555,7 +592,7 @@ def test_astrometric_and_flux_scale_error_signs(monkeypatch: pytest.MonkeyPatch,
     assert dip == pytest.approx((err_sci[0] - err_tmpl[0], err_sci[1] - err_tmpl[1]), abs=0.01)
 
     grid_f, work_f, _ = env.galaxy_scene(seed=0, **pt)
-    sci_f, _, diff_f = _assert_aligned(
+    sci_f, _, _, diff_f = _assert_aligned(
         *env.run(work_f, ScienceAndDifference(flux_scale_error=0.05), 1, tmpl=env.tmpl(work_f)), 17
     )
     fs = float(
@@ -586,7 +623,7 @@ def test_dipole_psf_rotation_subtraction(
     )
     tmpl = env.tmpl(work)
     assert float(np.min(tmpl.psf.kernel)) < 0.0
-    sci, _, diff = _assert_aligned(*env.run(work, ScienceAndDifference(), 1, tmpl=tmpl), 17)
+    sci, _, _, diff = _assert_aligned(*env.run(work, ScienceAndDifference(), 1, tmpl=tmpl), 17)
     sl_j, sl_i = diff.valid_slices
     assert float(np.max(np.abs(diff.data[sl_j, sl_i]))) / float(np.max(sci.data[sl_j, sl_i])) < max_tol
 
@@ -605,10 +642,10 @@ def test_dual_psf_pair_selection_spy_and_residuals(monkeypatch: pytest.MonkeyPat
     )
     tmpl = env.tmpl(work)
     assert tmpl.true_psf is not None and dual.max_native_support_half_width() == 12
-    sci_t, wt_t, diff_t = _assert_aligned(
+    sci_t, wt_t, _, diff_t = _assert_aligned(
         *env.run(work, ScienceAndDifference(match_estimated_psf=False), 1, tmpl=tmpl), 17
     )
-    sci_e, wt_e, diff_e = _assert_aligned(
+    sci_e, wt_e, _, diff_e = _assert_aligned(
         *env.run(work, ScienceAndDifference(match_estimated_psf=True), 1, tmpl=tmpl), 17
     )
     np.testing.assert_array_equal(sci_t.data, sci_e.data)

@@ -111,6 +111,7 @@ _COLLECTOR_COLS: tuple[tuple[str, type[Any]], ...] = (
     ("has_images", int),
     ("sci_sha", str),
     ("wt_sha", str),
+    ("mt_sha", str),
     ("diff_sha", str),
     ("diff_var_sha", str),
     ("rotation", float),
@@ -149,7 +150,14 @@ class _ImageDiffCollector(Stage):
     """Picklable visit collector recording image SHA-256 hashes, borders, and variance stats."""
 
     scope = "visit"
-    reads = ("components", "history", "science_image", "warped_template", "difference_image")
+    reads = (
+        "components",
+        "history",
+        "science_image",
+        "warped_template",
+        "matched_template",
+        "difference_image",
+    )
     writes = ("detections", "objects")
     provides_columns = {p: STANDARD_CORE_COLUMNS[p] for p in ("detections", "objects")}
     columns = tuple(elx.ColumnSpec(name, "detection", dtype) for name, dtype in _COLLECTOR_COLS)
@@ -181,13 +189,17 @@ class _ImageDiffCollector(Stage):
         ordered = comp_df.sort_values(["ra", "dec"], kind="mergesort")
         anchor_ra, anchor_dec = float(ordered["ra"].iloc[0]), float(ordered["dec"].iloc[0])
         sid = work.scene.scene_id
-        sci, wt, diff = work["science_image"], work["warped_template"], work["difference_image"]
+        sci = work["science_image"]
+        wt = work["warped_template"]
+        mt = work["matched_template"]
+        diff = work["difference_image"]
         if sci is None:
-            assert wt is None and diff is None
+            assert wt is None and mt is None and diff is None
             metrics: dict[str, Any] = {
                 "has_images": 0,
                 "sci_sha": "",
                 "wt_sha": "",
+                "mt_sha": "",
                 "diff_sha": "",
                 "diff_var_sha": "",
                 "rotation": float(work.visit.rotation),
@@ -201,11 +213,11 @@ class _ImageDiffCollector(Stage):
                 "all_finite": 1,
             }
         else:
-            assert wt is not None and diff is not None and diff.variance is not None
-            assert sci.shape == wt.shape == diff.shape
-            assert sci.valid_bounds == wt.valid_bounds == diff.valid_bounds
+            assert wt is not None and mt is not None and diff is not None and diff.variance is not None
+            assert sci.shape == wt.shape == mt.shape == diff.shape
+            assert sci.valid_bounds == wt.valid_bounds == mt.valid_bounds == diff.valid_bounds
             sci_wcs = (sci.ra0, sci.dec0, sci.rotation, sci.origin_i, sci.origin_j)
-            for plane in (wt, diff):
+            for plane in (wt, mt, diff):
                 assert (plane.ra0, plane.dec0, plane.rotation, plane.origin_i, plane.origin_j) == sci_wcs
             assert diff.valid_bounds is not None
             j0, j1, i0, i1 = diff.valid_bounds
@@ -219,13 +231,14 @@ class _ImageDiffCollector(Stage):
                     bool(np.all(np.isfinite(p.data)))
                     and p.variance is not None
                     and bool(np.all(np.isfinite(p.variance)))
-                    for p in (sci, wt, diff)
+                    for p in (sci, wt, mt, diff)
                 )
             )
             metrics = {
                 "has_images": 1,
                 "sci_sha": _sha256_valid(sci),
                 "wt_sha": _sha256_valid(wt),
+                "mt_sha": _sha256_valid(mt),
                 "diff_sha": _sha256_valid(diff),
                 "diff_var_sha": _sha256_valid(diff, variance=True),
                 "rotation": float(diff.rotation),
@@ -331,6 +344,8 @@ def test_lsst_science_and_difference_spawn_pool_determinism(
         assert int(lc["all_finite"].min()) == 1
         assert float(imaged["diff_var_min"].min()) > 0.0
         assert float(imaged["diff_max_abs"].min()) > 0.0
+        mt_hashes = imaged["mt_sha"].tolist()
+        assert all(mt_hashes) and len(set(mt_hashes)) == 3
         diff_hashes = imaged["diff_sha"].tolist()
         assert all(diff_hashes) and len(set(diff_hashes)) == 3
 
@@ -440,6 +455,7 @@ def test_lsst_science_and_difference_anisotropic_and_noisy_psf_e2e(
     for row in (r_true, r_est):
         assert int(row["all_finite"]) == 1 and float(row["diff_var_min"]) > 0.0
     assert r_true["sci_sha"] == r_est["sci_sha"] and r_true["wt_sha"] == r_est["wt_sha"]
+    assert r_true["mt_sha"] != r_est["mt_sha"]
     assert r_true["diff_sha"] != r_est["diff_sha"]
 
 
