@@ -160,11 +160,6 @@ def test_images_lazy_import_boundary() -> None:
         "import sys\n"
         "sys.modules['cloudpickle'] = None\n"
         "import emulynx\n"
-        "import emulynx.surveys.lsst as lsst\n"
-        "img_mods = sorted(m for m in sys.modules if m.startswith('emulynx.images.'))\n"
-        "assert not img_mods, f'emulynx.surveys.lsst loaded emulynx.images.* on import: {img_mods}'\n"
-        "assert 'emulynx.surveys.lsst.pixel_measurement' not in sys.modules\n"
-        "assert 'PixelMeasurement' in lsst.__all__ and 'PixelMeasurement' in dir(lsst)\n"
         "import emulynx.images as images\n"
         "lazy_mods = {\n"
         "    f'emulynx.images{mod}' if mod.startswith('.') else mod\n"
@@ -187,6 +182,7 @@ def test_images_lazy_import_boundary() -> None:
         "assert 'emulynx.images.science_and_difference' not in sys.modules\n"
         "assert isinstance(emulynx.get_default_emulator('lsst'), lsst.LSSTAlertEmulator)\n"
         "assert 'PixelDetection' in lsst.__all__ and 'PixelDetection' in dir(lsst)\n"
+        "assert 'PixelMeasurement' in lsst.__all__ and 'PixelMeasurement' in dir(lsst)\n"
         "assert 'Templates' in lsst.__all__ and 'Templates' in dir(lsst)\n"
         "assert 'ScienceAndDifference' in lsst.__all__ and 'ScienceAndDifference' in dir(lsst)\n"
         "try:\n"
@@ -232,6 +228,20 @@ def test_images_lazy_import_boundary() -> None:
         f"bad = [p for p in {_OPTIONAL_PACKAGES!r} if p in sys.modules]\n"
         "assert not bad, f'Unexpected optional imports: {bad}'\n"
         "assert sys.modules['cloudpickle'] is None\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_lsst_lazy_import_boundary() -> None:
+    """Importing emulynx.surveys.lsst never eagerly loads emulynx.images.* or pixel_measurement."""
+    code = (
+        "import sys\n"
+        "import emulynx.surveys.lsst as lsst\n"
+        "img_mods = sorted(m for m in sys.modules if m.startswith('emulynx.images.'))\n"
+        "assert not img_mods, f'emulynx.surveys.lsst loaded emulynx.images.* on import: {img_mods}'\n"
+        "assert 'emulynx.surveys.lsst.pixel_measurement' not in sys.modules\n"
+        "assert 'PixelMeasurement' in lsst.__all__ and 'PixelMeasurement' in dir(lsst)\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr

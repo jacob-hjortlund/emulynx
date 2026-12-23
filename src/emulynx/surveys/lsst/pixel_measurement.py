@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
-from ..._validation import has_default_range_index, require_float, series_to_int64
-from ...images._moments import detector_moments_to_sky, measure_adaptive_moments, psf_det_sigma_px
+from ..._validation import require_float, series_to_int64
+from ...images._moments import _moments_det_sigma_px, detector_moments_to_sky, measure_adaptive_moments
 from ...images._photometry import (
     evaluate_psf_photometry,
     naive_circular_aperture_flux,
@@ -18,7 +18,7 @@ from ...images._photometry import (
 )
 from ...images.psf import psf_native_half_width, render_native_psf_stamp
 from ...stages import MeasurementStage
-from ...workspace import _DETECTION_FLOAT_COLUMNS, ColumnSpec
+from ...workspace import _DETECTION_FLOAT_COLUMNS, ColumnSpec, _replace_frame_columns
 from ._centroid import propagate_pixel_covariance_to_sky, sdss_centroid_pixel
 
 if TYPE_CHECKING:
@@ -41,6 +41,28 @@ _STAGE_COLUMNS: tuple[ColumnSpec, ...] = (
 )
 
 _INTERNAL_CENTROID_COLUMNS: tuple[str, ...] = ("_centroid_x_g", "_centroid_y_g")
+
+_FLOAT_OUT_COLUMNS: tuple[str, ...] = (
+    "ra",
+    "dec",
+    "ra_err",
+    "dec_err",
+    "ra_dec_cov",
+    "flux",
+    "fluxerr",
+    "psf_chi2",
+    "science_flux",
+    "science_fluxerr",
+    "template_flux",
+    "template_fluxerr",
+    "ap_flux",
+    "ap_fluxerr",
+    "ixx",
+    "iyy",
+    "ixy",
+    "_centroid_x_g",
+    "_centroid_y_g",
+)
 
 _PIXEL_MEASUREMENT_COLUMN_DTYPES: dict[str, Any] = {
     **dict.fromkeys(_DETECTION_FLOAT_COLUMNS, np.dtype(np.float64)),
@@ -159,12 +181,12 @@ def _empty_pixel_measurement_frame(dets: pd.DataFrame) -> pd.DataFrame:
     cols: dict[str, pd.Series] = {}
     for col in dets.columns:
         if col in _PIXEL_MEASUREMENT_COLUMN_DTYPES:
-            cols[col] = _EMPTY_PIXEL_MEAS_TEMPLATE[col].copy(deep=True)
+            cols[col] = _EMPTY_PIXEL_MEAS_TEMPLATE[col]
         else:
             cols[col] = dets[col].take([]).reset_index(drop=True)
     for col in _EMPTY_PIXEL_MEAS_TEMPLATE.columns:
         if col not in cols:
-            cols[col] = _EMPTY_PIXEL_MEAS_TEMPLATE[col].copy(deep=True)
+            cols[col] = _EMPTY_PIXEL_MEAS_TEMPLATE[col]
     return pd.DataFrame(cols, index=pd.RangeIndex(0), copy=True)
 
 
@@ -182,6 +204,33 @@ def _extract_fp_bounds(
     )
 
 
+def _finalize_visit_columns(
+    dets: pd.DataFrame,
+    floats: dict[str, NDArray[np.float64]],
+    psf_moments: tuple[float, float, float],
+    bbox_vals: NDArray[np.int32],
+    bbox_mask: NDArray[np.bool_],
+    psf_ndata: NDArray[np.int32],
+) -> dict[str, Any]:
+    """Assemble final per-visit column arrays in canonical schema order."""
+    n = len(dets)
+    ixx_psf, iyy_psf, ixy_psf = psf_moments
+    snr_arr = (
+        dets["snr"].to_numpy(dtype=np.float64, na_value=np.nan, copy=True)
+        if "snr" in dets.columns
+        else np.full(n, np.nan, dtype=np.float64)
+    )
+    extras: dict[str, Any] = {
+        "snr": snr_arr,
+        "ixx_psf": np.full(n, float(ixx_psf), dtype=np.float64),
+        "iyy_psf": np.full(n, float(iyy_psf), dtype=np.float64),
+        "ixy_psf": np.full(n, float(ixy_psf), dtype=np.float64),
+        "bbox_size": pd.arrays.IntegerArray(bbox_vals, bbox_mask, copy=False),
+        "psf_ndata": pd.arrays.IntegerArray(psf_ndata, np.zeros(n, dtype=np.bool_), copy=False),
+    }
+    return {col: floats[col] if col in floats else extras[col] for col in _PIXEL_MEASUREMENT_COLUMN_DTYPES}
+
+
 def _measure_visit_rows(
     dets: pd.DataFrame,
     diff_plane: ImagePlane,
@@ -195,7 +244,7 @@ def _measure_visit_rows(
 ) -> dict[str, Any]:
     """Run per-detection centroiding, triad PSF/aperture photometry, moments, and bbox sizing."""
     ixx_psf, iyy_psf, ixy_psf = psf_est.adaptive_moments(obs_idx)
-    psf_sigma_px = psf_det_sigma_px(psf_est, obs_idx, diff_plane.pixel_scale)
+    psf_sigma_px = _moments_det_sigma_px(ixx_psf, iyy_psf, ixy_psf, diff_plane.pixel_scale)
     half_width = psf_native_half_width(psf_est, obs_idx, rotation=diff_plane.rotation)
     psf_kernel = render_native_psf_stamp(
         psf_est, obs_idx, diff_plane.pixel_scale, half_width=half_width, rotation=diff_plane.rotation
@@ -204,35 +253,14 @@ def _measure_visit_rows(
     fp_arrays = _extract_fp_bounds(dets)
 
     n = len(dets)
-    buf = np.empty((19, n), dtype=np.float64)
-    (
-        ra,
-        dec,
-        ra_err,
-        dec_err,
-        ra_dec_cov,
-        flux,
-        fluxerr,
-        psf_chi2,
-        sci_flux,
-        sci_fluxerr,
-        tmpl_flux,
-        tmpl_fluxerr,
-        ap_flux,
-        ap_fluxerr,
-        ixx,
-        iyy,
-        ixy,
-        cx_g,
-        cy_g,
-    ) = buf
+    buf = np.empty((len(_FLOAT_OUT_COLUMNS), n), dtype=np.float64)
+    floats = dict(zip(_FLOAT_OUT_COLUMNS, buf, strict=True))
     psf_ndata = np.empty(n, dtype=np.int32)
     bbox_vals = np.zeros(n, dtype=np.int32)
     bbox_mask = np.ones(n, dtype=np.bool_)
     origin_i, origin_j = diff_plane.origin_i, diff_plane.origin_j
 
     for k in range(n):
-        neg_flag = bool(is_neg[k])
         fp_bounds = (
             None
             if fp_arrays is None
@@ -244,75 +272,39 @@ def _measure_visit_rows(
             int(peak_j[k]),
             psf_kernel=psf_kernel,
             psf_sigma_px=psf_sigma_px,
-            is_negative=neg_flag,
+            is_negative=bool(is_neg[k]),
             max_shift=max_shift,
             fp_bounds_global=fp_bounds,
         )
-        ra[k], dec[k], ra_err[k], dec_err[k], ra_dec_cov[k] = propagate_pixel_covariance_to_sky(
+        ra_k, dec_k, ra_err_k, dec_err_k, cov_k = propagate_pixel_covariance_to_sky(
             diff_plane, x_c, y_c, x_err, y_err
         )
+        floats["ra"][k], floats["dec"][k] = ra_k, dec_k
+        floats["ra_err"][k], floats["dec_err"][k], floats["ra_dec_cov"][k] = ra_err_k, dec_err_k, cov_k
         x_g, y_g = x_c + origin_i, y_c + origin_j
-        cx_g[k], cy_g[k] = x_g, y_g
+        floats["_centroid_x_g"][k], floats["_centroid_y_g"][k] = x_g, y_g
         placement = prepare_psf_stamp(psf_est, obs_idx, diff_plane, x_c, y_c, half_width=half_width)
         psf_ndata[k] = placement.ndata
         f_k, fe_k, chi2_k = evaluate_psf_photometry(diff_plane, placement, compute_chi2=True)
-        flux[k], fluxerr[k], psf_chi2[k] = f_k, fe_k, chi2_k
-        sci_flux[k], sci_fluxerr[k], _ = evaluate_psf_photometry(sci_plane, placement)
-        tmpl_flux[k], tmpl_fluxerr[k], _ = evaluate_psf_photometry(tmpl_plane, placement)
-        ap_flux[k], ap_fluxerr[k] = naive_circular_aperture_flux(diff_plane, x_c, y_c, aperture_radius)
-        negate = (math.isfinite(f_k) and f_k < 0.0) or (not math.isfinite(f_k) and neg_flag)
-        ixx[k], iyy[k], ixy[k] = _measure_object_moments_sky(
-            diff_plane, x_c, y_c, half_width=half_width, psf_sigma_px=psf_sigma_px, negate=negate
+        floats["flux"][k], floats["fluxerr"][k], floats["psf_chi2"][k] = f_k, fe_k, chi2_k
+        floats["science_flux"][k], floats["science_fluxerr"][k], _ = evaluate_psf_photometry(
+            sci_plane, placement
         )
-        if fp_bounds is not None and math.isfinite(x_c) and math.isfinite(y_c):
+        floats["template_flux"][k], floats["template_fluxerr"][k], _ = evaluate_psf_photometry(
+            tmpl_plane, placement
+        )
+        floats["ap_flux"][k], floats["ap_fluxerr"][k] = naive_circular_aperture_flux(
+            diff_plane, x_c, y_c, aperture_radius
+        )
+        ixx_k, iyy_k, ixy_k = _measure_object_moments_sky(
+            diff_plane, x_c, y_c, half_width=half_width, psf_sigma_px=psf_sigma_px, negate=f_k < 0.0
+        )
+        floats["ixx"][k], floats["iyy"][k], floats["ixy"][k] = ixx_k, iyy_k, ixy_k
+        if fp_bounds is not None:
             bbox_vals[k] = _compute_bbox_size(x_g, y_g, *fp_bounds)
             bbox_mask[k] = False
 
-    snr_arr = (
-        dets["snr"].to_numpy(dtype=np.float64, na_value=np.nan, copy=True)
-        if "snr" in dets.columns
-        else np.full(n, np.nan, dtype=np.float64)
-    )
-    return {
-        "ra": ra,
-        "dec": dec,
-        "ra_err": ra_err,
-        "dec_err": dec_err,
-        "flux": flux,
-        "fluxerr": fluxerr,
-        "snr": snr_arr,
-        "ap_flux": ap_flux,
-        "ap_fluxerr": ap_fluxerr,
-        "ixx": ixx,
-        "iyy": iyy,
-        "ixy": ixy,
-        "ixx_psf": np.full(n, float(ixx_psf), dtype=np.float64),
-        "iyy_psf": np.full(n, float(iyy_psf), dtype=np.float64),
-        "ixy_psf": np.full(n, float(ixy_psf), dtype=np.float64),
-        "bbox_size": pd.arrays.IntegerArray(bbox_vals, bbox_mask, copy=False),
-        "psf_chi2": psf_chi2,
-        "psf_ndata": pd.arrays.IntegerArray(psf_ndata, np.zeros(n, dtype=np.bool_), copy=False),
-        "science_flux": sci_flux,
-        "science_fluxerr": sci_fluxerr,
-        "template_flux": tmpl_flux,
-        "template_fluxerr": tmpl_fluxerr,
-        "ra_dec_cov": ra_dec_cov,
-        "_centroid_x_g": cx_g,
-        "_centroid_y_g": cy_g,
-    }
-
-
-def _build_measurement_frame(dets: pd.DataFrame, measured: dict[str, Any]) -> pd.DataFrame:
-    """Combine preserved input columns and measured arrays into an isolated ``RangeIndex`` frame."""
-    default_idx = has_default_range_index(dets.index)
-    cols: dict[str, Any] = {}
-    for col in dets.columns:
-        if col in measured:
-            continue
-        ser = dets[col] if default_idx else dets[col].reset_index(drop=True)
-        cols[col] = pd.Series(ser, dtype=object) if ser.dtype == object else ser
-    cols.update(measured)
-    return pd.DataFrame(cols, index=pd.RangeIndex(len(dets)), copy=True)
+    return _finalize_visit_columns(dets, floats, (ixx_psf, iyy_psf, ixy_psf), bbox_vals, bbox_mask, psf_ndata)
 
 
 class PixelMeasurement(MeasurementStage):
@@ -417,4 +409,4 @@ class PixelMeasurement(MeasurementStage):
             max_shift=self._max_centroid_shift,
             aperture_radius=self._aperture_radius,
         )
-        work["detections"] = _build_measurement_frame(dets, measured)
+        work["detections"] = _replace_frame_columns(dets, measured, target_index=pd.RangeIndex(len(dets)))

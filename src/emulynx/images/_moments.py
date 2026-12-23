@@ -200,6 +200,11 @@ def measure_psf_trace_sigma(kernel: NDArray[np.float64]) -> float:
     return math.sqrt(0.5 * (ixx + iyy))
 
 
+def _moments_det_sigma_px(ixx: float, iyy: float, ixy: float, pixel_scale: float) -> float:
+    """Compute rotation-invariant PSF determinant radius ``det(M)**(1/4)`` [px] from moments."""
+    return float(((ixx * iyy - ixy * ixy) ** 0.25) / pixel_scale)
+
+
 def psf_det_sigma_px(psf_est: PSFModel, obs_idx: int, pixel_scale: float) -> float:
     """Compute the rotation-invariant PSF determinant radius ``det(M)**(1/4)`` in pixels.
 
@@ -220,7 +225,7 @@ def psf_det_sigma_px(psf_est: PSFModel, obs_idx: int, pixel_scale: float) -> flo
         [px].
     """
     ixx, iyy, ixy = psf_est.adaptive_moments(obs_idx)
-    return float(((ixx * iyy - ixy * ixy) ** 0.25) / pixel_scale)
+    return _moments_det_sigma_px(ixx, iyy, ixy, pixel_scale)
 
 
 def detector_moments_to_sky(

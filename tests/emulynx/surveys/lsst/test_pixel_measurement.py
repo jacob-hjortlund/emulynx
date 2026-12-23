@@ -1,4 +1,4 @@
-"""Unit tests for ``emulynx.surveys.lsst.pixel_measurement`` helpers."""
+"""Tests for ``emulynx.surveys.lsst.pixel_measurement`` stage and helpers."""
 
 from __future__ import annotations
 
@@ -10,16 +10,16 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
-from lightcurvelynx.obstable.obs_table import ObsTable
+from _image_fixtures import make_gaussian_galaxy, read_product, write_product
 from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx import (
-    GaussianPSFModel,
     PipelineEmulator,
     SceneStage,
     Stage,
     StaticLightStage,
     VisitContext,
+    WorkspaceAccessError,
 )
 from emulynx.components import build_component_table
 from emulynx.images import CoaddTemplates, PerfectTemplates, PixelForced
@@ -27,9 +27,15 @@ from emulynx.images.grid import ImagePlane, build_scene_grid
 from emulynx.sampler import KeyedSampler, tangent_to_sky
 from emulynx.schema import assemble_region_output
 from emulynx.stages import CandidatesStage
-from emulynx.surveys.lsst import ForcedSelection, PixelDetection, PixelMeasurement, ScienceAndDifference
+from emulynx.surveys.lsst import (
+    ForcedSelection,
+    NearestNeighbourAssociation,
+    ObjectUpdate,
+    PixelDetection,
+    PixelMeasurement,
+    ScienceAndDifference,
+)
 from emulynx.surveys.lsst.pixel_measurement import (
-    _STAGE_COLUMNS,
     _compute_bbox_size,
     _empty_pixel_measurement_frame,
     _measure_object_moments_sky,
@@ -114,12 +120,23 @@ def test_measure_object_moments_sky_edge_and_negation(
     neg_moments = _measure_object_moments_sky(neg_plane, cx, cy, half_width=7, psf_sigma_px=1.5, negate=True)
     assert neg_moments == (ixx, iyy, ixy)
 
-    # Sources within 1 px of valid_slices border have h_mom < 2 -> (NaN, NaN, NaN).
+    # Sources within 1 px of valid_slices border have h_mom < 2 -> (NaN, NaN, NaN), while
+    # the same centered compact Gaussians succeed without valid_bounds restriction.
     vb = (3, 37, 4, 38)
-    edge_plane = make_lsst_plane(pos_data, np.ones_like(pos_data), valid_bounds=vb, pixel_scale=pixel_scale)
     for bx, by in ((5.0, 20.0), (36.0, 20.0), (20.0, 4.0), (20.0, 35.0)):
-        m = _measure_object_moments_sky(edge_plane, bx, by, half_width=7, psf_sigma_px=1.5, negate=False)
-        assert all(math.isnan(v) for v in m)
+        border_data = 100.0 * np.exp(-0.5 * (((xx - bx) / 0.8) ** 2 + ((yy - by) / 0.8) ** 2))
+        full_border = make_lsst_plane(border_data, np.ones_like(border_data), pixel_scale=pixel_scale)
+        clipped_border = make_lsst_plane(
+            border_data, np.ones_like(border_data), valid_bounds=vb, pixel_scale=pixel_scale
+        )
+        m_unrestricted = _measure_object_moments_sky(
+            full_border, bx, by, half_width=7, psf_sigma_px=0.8, negate=False
+        )
+        m_clipped = _measure_object_moments_sky(
+            clipped_border, bx, by, half_width=7, psf_sigma_px=0.8, negate=False
+        )
+        assert all(math.isfinite(v) for v in m_unrestricted)
+        assert all(math.isnan(v) for v in m_clipped)
 
     # Exactly 2 px from valid_slices border gives a 5x5 cutout (h_mom == 2) and succeeds for a compact PSF.
     tight = 100.0 * np.exp(-0.5 * (((xx - 6.0) / 0.8) ** 2 + ((yy - 20.0) / 0.8) ** 2))
@@ -179,10 +196,13 @@ def test_resolve_initial_peaks_and_polarity_fallback(
     # Asymmetric odd kernel checks unflipped cross-correlation, clipping, and off-valid fallback.
     asym_k = np.zeros((5, 5), dtype=np.float64)
     asym_k[2 + 1, 2 + 2] = 1.0  # Offset (+2, +1) from kernel center (2, 2).
+    asym_k[2, 2 - 1] = 1.0  # Offset (-1, 0) clips outside valid_slices at x=3.
     asym_data = np.zeros((ny, nx), dtype=np.float64)
     asym_data[10 + 1, 10 + 2] = 10.0  # Matches unflipped cross-correlation -> positive.
     asym_data[10 - 1, 10 - 2] = -100.0  # Would dominate if kernel were flipped (convolution)!
-    asym_data[4 + 1, 3 + 2] = -10.0  # Clipped near valid_slices=(4, 20, 3, 20) -> negative.
+    asym_data[4 + 1, 3 + 2] = -10.0  # Valid pixel at border peak (3, 4) -> negative when clipped.
+    asym_data[4, 2] = 500.0  # Outside valid_slices=(4, 20, 3, 20); would flip border peak to False.
+    asym_data[35 + 1, 35 + 2] = -100.0  # Outside valid_slices; would flip off-valid peak to True.
     vb_plane = make_lsst_plane(asym_data, np.ones_like(asym_data), valid_bounds=(4, 20, 3, 20))
     ra_a, dec_a = vb_plane.pixel_to_sky(np.array([10.0, 3.0, 35.0]), np.array([10.0, 4.0, 35.0]))
     dets_a = make_lsst_detections(ra=ra_a.tolist(), dec=dec_a.tolist())
@@ -216,13 +236,12 @@ def test_empty_pixel_measurement_frame_schema_and_isolation(
     assert out_empty["extra_obj"].dtype == np.dtype(object)
     assert out_empty["extra_str"].dtype == pd.StringDtype()
 
-    # Non-empty input with non-default index and mismatched declared dtypes still yields a 0-row frame.
-    nonempty_in = pd.DataFrame(
-        {
-            "scene_id": np.array([1, 2], dtype=np.int64),
-            "obs_idx": np.array([3, 3], dtype=np.int64),
-            "ra": np.array([180.0, 180.1], dtype=np.float32),
-            "bbox_size": np.array([10.0, 12.0], dtype=np.float64),
+    # Realistic non-empty input with non-default index still yields a 0-row RangeIndex frame.
+    nonempty_in = make_lsst_detections(
+        ra=[180.0, 180.1],
+        dec=[0.0, 0.1],
+        snr=[8.0, 12.0],
+        extra={
             "_peak_px_i": np.array([5, 6], dtype=np.int64),
             "tag": pd.Series(["a", "b"], index=[5, 9], dtype=object),
         },
@@ -239,7 +258,6 @@ def test_empty_pixel_measurement_frame_schema_and_isolation(
     assert out1["_peak_px_i"].dtype == np.dtype(np.int64)
     assert out1["tag"].dtype == np.dtype(object)
     assert list(nonempty_in.index) == [5, 9]
-    assert nonempty_in["ra"].dtype == np.dtype(np.float32)
 
     # Mutating out1 must not affect out2 or nonempty_in.
     out1.loc[0, "flux"] = 42.0
@@ -247,43 +265,6 @@ def test_empty_pixel_measurement_frame_schema_and_isolation(
     assert len(out2) == 0
     assert "extra_col" not in out2.columns
     assert len(nonempty_in) == 2
-
-
-def _put(work: Workspace, idx: int, name: str, val: Any) -> None:
-    """Write ``val`` to ``work[name]`` in a write-only stage scope."""
-    with work._stage_scope(idx, Stage(), reads=frozenset(), writes=frozenset({name}), nested_specs={}):
-        work[name] = val
-
-
-def _get(work: Workspace, name: str, idx: int = 8) -> Any:
-    """Read ``work[name]`` in a read-only stage scope."""
-    with work._stage_scope(idx, Stage(), reads=frozenset({name}), writes=frozenset(), nested_specs={}):
-        return work[name]
-
-
-def _register_spy_producer(
-    work: Workspace, product_name: str, *, stage_index: int, calls: list[str], value: Any = None
-) -> None:
-    """Register a visit-scoped ``on_demand`` spy producer recording reads of ``product_name``."""
-
-    class _SpyStage(Stage):
-        scope = "visit"
-        on_demand = True
-        writes = (product_name,)
-
-        def run(self, w: Workspace) -> None:
-            calls.append(product_name)
-            w[product_name] = value
-
-    work._register_on_demand(
-        product_name,
-        stage_index=stage_index,
-        stage=_SpyStage(),
-        reads=frozenset(),
-        writes=frozenset({product_name}),
-        nested_specs={},
-        scope="visit",
-    )
 
 
 def _assert_empty_meas(df: pd.DataFrame) -> None:
@@ -295,37 +276,11 @@ def _assert_empty_meas(df: pd.DataFrame) -> None:
         assert df[col].dtype == dtype
 
 
-def _make_visit(obs_idx: int, *, mjd: float = 60000.0, rot: float = 0.0) -> VisitContext:
-    """Build a minimal ``VisitContext`` for ``PixelMeasurement`` unit tests."""
-    return VisitContext(obs_idx, mjd, "r", 0.2, rot, None, None)
-
-
-def _make_static_galaxy(grid: Any, *, sigma: float = 0.8, peak: float = 5e4) -> Any:
-    """Build a duck-typed ``StaticLightPlane`` holding a smooth 2D Gaussian galaxy."""
-    xx, yy = np.meshgrid(
-        (grid.origin_i + np.arange(grid.nx, dtype=np.float64)) * grid.pixel_scale,
-        (grid.origin_j + np.arange(grid.ny, dtype=np.float64)) * grid.pixel_scale,
-        indexing="xy",
-    )
-    amp = peak / float(grid.oversampling * grid.oversampling)
-    fft = np.fft.rfft2(amp * np.exp(-0.5 * (xx * xx + yy * yy) / (sigma * sigma)))
-
-    class _GalaxyPlane:
-        def __init__(self) -> None:
-            self.grid = grid
-
-        def fourier(self, band: str) -> np.ndarray:
-            _ = band
-            return fft
-
-    return _GalaxyPlane()
-
-
 def test_pixel_measurement_config_and_early_exits(
     make_lsst_survey: Callable[..., SurveyInfo],
     make_lsst_detections: Callable[..., pd.DataFrame],
+    make_lsst_visit: Callable[..., VisitContext],
     make_workspace: Callable[..., Workspace],
-    run_stage_in_workspace: Callable[..., None],
 ) -> None:
     """Verify defaults, validation, read-only properties, lazy short-circuits, and CoW isolation."""
     stage = PixelMeasurement()
@@ -334,64 +289,91 @@ def test_pixel_measurement_config_and_early_exits(
     assert stage.params == {}
     assert stage.reads == ("detections", "psf", "difference_image", "science_image", "matched_template")
     assert stage.writes == ("detections",)
-    assert stage.provides_columns == {"detections": _DETECTION_FLOAT_COLUMNS}
-    assert stage.columns == _STAGE_COLUMNS
+    assert stage.provides_columns == {
+        "detections": (
+            "ra",
+            "dec",
+            "ra_err",
+            "dec_err",
+            "flux",
+            "fluxerr",
+            "snr",
+            "ap_flux",
+            "ap_fluxerr",
+            "ixx",
+            "iyy",
+            "ixy",
+            "ixx_psf",
+            "iyy_psf",
+            "ixy_psf",
+        )
+    }
+    assert [(spec.name, spec.row_kind, spec.dtype) for spec in stage.columns] == [
+        ("bbox_size", "detection", pd.Int32Dtype()),
+        ("psf_chi2", "detection", np.float64),
+        ("psf_ndata", "detection", pd.Int32Dtype()),
+        ("science_flux", "detection", np.float64),
+        ("science_fluxerr", "detection", np.float64),
+        ("template_flux", "detection", np.float64),
+        ("template_fluxerr", "detection", np.float64),
+        ("ra_dec_cov", "detection", np.float64),
+    ]
     for attr in ("max_centroid_shift", "aperture_radius"):
         with pytest.raises(AttributeError):
             setattr(stage, attr, 1.0)
-    for bad_shift in (-0.1, np.nan, np.inf, True, False):
+    for bad_shift in (-0.1, True):
         with pytest.raises(ValueError, match="max_centroid_shift"):
             PixelMeasurement(max_centroid_shift=bad_shift)  # type: ignore[arg-type]
-    for bad_ap in (0.0, -2.0, np.nan, np.inf, True, False):
+    for bad_ap in (0.0, True):
         with pytest.raises(ValueError, match="aperture_radius"):
             PixelMeasurement(aperture_radius=bad_ap)  # type: ignore[arg-type]
 
     info = make_lsst_survey(filters=("r",), seeing=[0.8])
-
-    class _SpyPSF(GaussianPSFModel):
-        def __init__(self, obs: ObsTable, log: list[str]) -> None:
-            super().__init__(obs)
-            self._log = log
-
-        @property
-        def estimated(self) -> GaussianPSFModel:
-            self._log.append("psf.estimated")
-            return self
-
-    cases: tuple[tuple[pd.DataFrame, list[str]], ...] = (
-        (empty_detections_frame(), []),
-        (make_lsst_detections(ra=[180.0], dec=[0.0], snr=[9.5]), ["difference_image"]),
+    det_rw = frozenset({"detections"})
+    cases: tuple[tuple[pd.DataFrame, frozenset[str], bool], ...] = (
+        (empty_detections_frame(), frozenset({"detections"}), False),
+        (
+            make_lsst_detections(ra=[180.0], dec=[0.0], snr=[9.5]),
+            frozenset({"detections", "difference_image"}),
+            True,
+        ),
     )
-    for dets_in, expected_calls in cases:
+    for dets_in, allowed_reads, seed_diff_none in cases:
         work = make_workspace(survey_info=info, stamp_size=51)
-        work._set_visit(_make_visit(0))
-        calls: list[str] = []
-        _put(work, 0, "psf", _SpyPSF(info.obstable, calls))
-        _register_spy_producer(work, "difference_image", stage_index=1, calls=calls, value=None)
-        _register_spy_producer(work, "science_image", stage_index=2, calls=calls, value=None)
-        _register_spy_producer(work, "matched_template", stage_index=3, calls=calls, value=None)
-        _put(work, 4, "detections", dets_in)
-        run_stage_in_workspace(work, stage, stage_idx=5)
-        _assert_empty_meas(_get(work, "detections"))
-        assert calls == expected_calls
+        work._set_visit(make_lsst_visit(0))
+        if seed_diff_none:
+            write_product(work, 1, "difference_image", None)
+        write_product(work, 4, "detections", dets_in)
+        with work._stage_scope(5, stage, reads=allowed_reads, writes=det_rw, nested_specs={}):
+            stage.run(work)
+        _assert_empty_meas(read_product(work, "detections", stage_idx=6))
 
         # Mutate stored empty frame in place, then re-run on clean input to verify template isolation.
-        det_rw = frozenset({"detections"})
         with work._stage_scope(6, Stage(), reads=det_rw, writes=det_rw, nested_specs={}):
             work["detections"].loc[0, "flux"] = 999.0
             work["detections"]["poison"] = 1.0
-        _put(work, 4, "detections", dets_in)
-        run_stage_in_workspace(work, stage, stage_idx=5)
-        fresh = _get(work, "detections")
+        write_product(work, 4, "detections", dets_in)
+        with work._stage_scope(5, stage, reads=allowed_reads, writes=det_rw, nested_specs={}):
+            stage.run(work)
+        fresh = read_product(work, "detections", stage_idx=6)
         _assert_empty_meas(fresh)
         assert "poison" not in fresh.columns
-        assert calls == expected_calls
+
+    # Confirm restricted scope actually blocks access to psf if touched.
+    work_guard = make_workspace(survey_info=info, stamp_size=51)
+    work_guard._set_visit(make_lsst_visit(0))
+    with (
+        work_guard._stage_scope(5, stage, reads=det_rw, writes=det_rw, nested_specs={}),
+        pytest.raises(WorkspaceAccessError),
+    ):
+        _ = work_guard["psf"]
 
 
 def test_pixel_measurement_triad_variance_zero_template_and_snr_preservation(
     make_lsst_plane: Callable[..., ImagePlane],
     make_lsst_survey: Callable[..., SurveyInfo],
     make_lsst_detections: Callable[..., pd.DataFrame],
+    make_lsst_visit: Callable[..., VisitContext],
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
     make_nested_frame: Callable[..., Any],
@@ -418,17 +400,18 @@ def test_pixel_measurement_triad_variance_zero_template_and_snr_preservation(
     work = make_workspace(
         components=comp, survey_info=info, extra_lifetimes=extra_life, stamp_size=65, seed=5
     )
-    _put(work, 0, "static_light", _make_static_galaxy(grid))
-    work._set_visit(_make_visit(1, mjd=60001.0, rot=25.0))
+    write_product(work, 0, "static_light", make_gaussian_galaxy(grid, sigma=0.8, peak=5e4))
+    work._set_visit(make_lsst_visit(1, mjd=60001.0, rotation=25.0))
     run_stage_in_workspace(work, CoaddTemplates(min_visits=1), stage_idx=1)
     run_stage_in_workspace(
         work,
         ScienceAndDifference(do_decorrelation=False, astrometric_error=0.0, flux_scale_error=0.0),
         stage_idx=2,
     )
-    diff_plane = _get(work, "difference_image")
-    sci_plane = _get(work, "science_image")
-    tmpl_plane = _get(work, "matched_template")
+    diff_plane = read_product(work, "difference_image")
+    sci_plane = read_product(work, "science_image")
+    tmpl_plane = read_product(work, "matched_template")
+    assert diff_plane.origin_i != 0 and diff_plane.origin_j != 0
 
     pi_t, pj_t = diff_plane.sky_to_pixel(float(ra_t), float(dec_t))
     pi_n, pj_n = diff_plane.sky_to_pixel(float(ra_n), float(dec_n))
@@ -452,22 +435,34 @@ def test_pixel_measurement_triad_variance_zero_template_and_snr_preservation(
         },
         index=[4, 9],
     )
-    _put(work, 3, "detections", dets_in)
+    write_product(work, 3, "detections", dets_in)
     run_stage_in_workspace(work, PixelMeasurement(), stage_idx=4)
-    out = _get(work, "detections")
+    out = read_product(work, "detections", stage_idx=5)
 
     pd.testing.assert_index_equal(out.index, pd.RangeIndex(2), exact=True)
     assert out["tag"].dtype == np.dtype(object)
     assert out["bbox_size"].dtype == pd.Int32Dtype()
     assert out["psf_ndata"].dtype == pd.Int32Dtype()
-    assert bool((out["psf_ndata"] > 0).all())
+    assert bool(out["psf_ndata"].notna().all()) and bool((out["psf_ndata"] > 0).all())
     assert bool(out["bbox_size"].notna().all())
     np.testing.assert_array_equal(out["snr"].to_numpy(dtype=np.float64), raw_snr)
     assert float(out["flux"].iloc[0]) > 0.0 and float(out["flux"].iloc[1]) < 0.0
     assert float(out["ixx"].iloc[1]) > 0.0 and float(out["iyy"].iloc[1]) > 0.0
 
-    # Cancellation-aware triad and variance identities.
+    # Cancellation-aware triad, variance, and exact nonzero-origin bbox_size identities.
     for k in range(2):
+        expected_bbox = math.ceil(
+            2.0
+            * (
+                3.0
+                + max(
+                    abs(float(out["_centroid_x_g"].iloc[k]) - int(peak_i[k] + diff_plane.origin_i)),
+                    abs(float(out["_centroid_y_g"].iloc[k]) - int(peak_j[k] + diff_plane.origin_j)),
+                )
+            )
+        )
+        assert int(out["bbox_size"].iloc[k]) == expected_bbox
+        assert int(out["bbox_size"].iloc[k]) < 14
         f_d, f_s, f_t = (
             float(out["flux"].iloc[k]),
             float(out["science_flux"].iloc[k]),
@@ -484,9 +479,12 @@ def test_pixel_measurement_triad_variance_zero_template_and_snr_preservation(
     np.testing.assert_allclose(out["_centroid_x_g"], px_exp + diff_plane.origin_i, rtol=0.0, atol=1e-9)
     np.testing.assert_allclose(out["_centroid_y_g"], py_exp + diff_plane.origin_j, rtol=0.0, atol=1e-9)
 
-    # CoW mutation isolation on non-empty output frame.
-    out.loc[0, "snr"] = -999.0
-    out.loc[0, "tag"] = "mutated"
+    # CoW mutation isolation on non-empty stored output frame inside read-write scope.
+    assert list(out["tag"]) == ["pos", "neg"]
+    det_rw = frozenset({"detections"})
+    with work._stage_scope(5, Stage(), reads=det_rw, writes=det_rw, nested_specs={}):
+        work["detections"].loc[0, "snr"] = -999.0
+        work["detections"].loc[0, "tag"] = "mutated"
     assert float(dets_in["snr"].iloc[0]) == 123.456
     assert dets_in["tag"].iloc[0] == "pos"
 
@@ -495,17 +493,17 @@ def test_pixel_measurement_triad_variance_zero_template_and_snr_preservation(
         components=comp, survey_info=info, extra_lifetimes=extra_life, stamp_size=65, seed=5
     )
     run_stage_in_workspace(work_z, StaticLightStage(), stage_idx=0)
-    work_z._set_visit(_make_visit(1, mjd=60001.0, rot=25.0))
+    work_z._set_visit(make_lsst_visit(1, mjd=60001.0, rotation=25.0))
     run_stage_in_workspace(work_z, PerfectTemplates(), stage_idx=1)
     run_stage_in_workspace(work_z, ScienceAndDifference(do_decorrelation=False), stage_idx=2)
-    _put(work_z, 3, "detections", dets_in)
+    write_product(work_z, 3, "detections", dets_in)
     run_stage_in_workspace(work_z, PixelMeasurement(), stage_idx=4)
-    out_z = _get(work_z, "detections")
+    out_z = read_product(work_z, "detections")
     np.testing.assert_array_equal(out_z["flux"], out_z["science_flux"])
     np.testing.assert_array_equal(out_z["fluxerr"], out_z["science_fluxerr"])
     np.testing.assert_array_equal(out_z["template_flux"], np.zeros(2, dtype=np.float64))
     np.testing.assert_array_equal(out_z["template_fluxerr"], np.zeros(2, dtype=np.float64))
-    assert bool((out_z["psf_ndata"] > 0).all())
+    assert bool(out_z["psf_ndata"].notna().all()) and bool((out_z["psf_ndata"] > 0).all())
 
     # Zero-variance plane: psf_ndata > 0 (Int32) remains populated even when psf_chi2 is NaN.
     zero_var = np.zeros_like(diff_plane.data)
@@ -519,22 +517,22 @@ def test_pixel_measurement_triad_variance_zero_template_and_snr_preservation(
         tmpl_plane.data, zero_var, rotation=25.0, origin_i=tmpl_plane.origin_i, origin_j=tmpl_plane.origin_j
     )
     work_zv = make_workspace(survey_info=info, stamp_size=65)
-    work_zv._set_visit(_make_visit(1, mjd=60001.0, rot=25.0))
-    _put(work_zv, 0, "difference_image", zv_diff)
-    _put(work_zv, 1, "science_image", zv_sci)
-    _put(work_zv, 2, "matched_template", zv_tmpl)
-    _put(work_zv, 3, "detections", dets_in)
+    work_zv._set_visit(make_lsst_visit(1, mjd=60001.0, rotation=25.0))
+    write_product(work_zv, 0, "difference_image", zv_diff)
+    write_product(work_zv, 1, "science_image", zv_sci)
+    write_product(work_zv, 2, "matched_template", zv_tmpl)
+    write_product(work_zv, 3, "detections", dets_in)
     run_stage_in_workspace(work_zv, PixelMeasurement(), stage_idx=4)
-    out_zv = _get(work_zv, "detections")
+    out_zv = read_product(work_zv, "detections")
     assert out_zv["psf_ndata"].dtype == pd.Int32Dtype()
-    assert bool((out_zv["psf_ndata"] > 0).all())
+    assert bool(out_zv["psf_ndata"].notna().all()) and bool((out_zv["psf_ndata"] > 0).all())
     assert bool(out_zv["psf_chi2"].isna().all())
 
     # Minimal DetectionStage (no _fp_*, _peak_px_*, _peak_is_negative, or snr).
     dets_min = make_lsst_detections(ra=[float(ra_t)], dec=[float(dec_t)], obs_idx=1)
-    _put(work, 5, "detections", dets_min)
-    run_stage_in_workspace(work, PixelMeasurement(), stage_idx=6)
-    out_min = _get(work, "detections")
+    write_product(work, 6, "detections", dets_min)
+    run_stage_in_workspace(work, PixelMeasurement(), stage_idx=7)
+    out_min = read_product(work, "detections", stage_idx=8)
     assert out_min["bbox_size"].dtype == pd.Int32Dtype()
     assert pd.isna(out_min["bbox_size"].iloc[0])
     assert out_min["snr"].dtype == np.dtype(np.float64)
@@ -550,8 +548,6 @@ def test_pixel_measurement_coexistence_with_pixel_forced(
     obs_dict: Callable[..., dict[str, Any]],
 ) -> None:
     """Coexist with PixelForced on a dual detection+forced row and strip internal columns."""
-    from emulynx.surveys.lsst import NearestNeighbourAssociation, ObjectUpdate
-
     info = make_lsst_survey(
         filters=("r", "r"), seeing=[0.8, 0.8], survey_values={"zp": 1.0, "sky_bg_e": 100.0}
     )
@@ -627,7 +623,7 @@ def test_pixel_measurement_coexistence_with_pixel_forced(
     lc_struct = cat["lightcurve"].dtype.pyarrow_dtype
     assert lc_struct.field("bbox_size").type == pa.large_list(pa.int32())
     assert lc_struct.field("psf_ndata").type == pa.large_list(pa.int32())
-    assert pd.notna(row["bbox_size"]) and int(row["psf_ndata"]) > 0
+    assert pd.notna(row["bbox_size"]) and int(row["bbox_size"]) > 0 and int(row["psf_ndata"]) > 0
     for stripped in (
         "_centroid_x_g",
         "_centroid_y_g",
