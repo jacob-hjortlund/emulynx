@@ -23,7 +23,13 @@ from ..hats_io import (
     _sky_to_unit_vectors_canon,
     canonicalize_sky_coords,
 )
-from ..sampler import _read_obstable_positive_floats, compute_psf_sigma, sky_to_tangent, tangent_to_sky
+from ..sampler import (
+    _read_obstable_positive_floats,
+    compute_psf_sigma,
+    rotate_tangent_to_frame,
+    sky_to_tangent,
+    tangent_to_sky,
+)
 from ..stages import _unique_obstable_filters
 
 __all__ = [
@@ -89,8 +95,22 @@ def _validate_unit_slice(slc: slice, length: int, *, name: str) -> tuple[int, in
     return start, stop
 
 
-class _NorthUpWCSMixin:
-    """Shared north-up tangent-plane WCS methods for ``ImagePlane`` and ``SceneGrid``."""
+def _validate_valid_bounds(
+    valid_bounds: tuple[int, int, int, int], ny: int, nx: int
+) -> tuple[int, int, int, int]:
+    """Validate a 4-tuple ``(j0, j1, i0, i1)`` of pixel bounds within ``(ny, nx)``."""
+    if not isinstance(valid_bounds, tuple) or len(valid_bounds) != 4:
+        raise ValueError(f"valid_bounds must be a 4-tuple (j0, j1, i0, i1), got {valid_bounds!r}.")
+    j0, j1, i0, i1 = (
+        require_int(v, name=name) for v, name in zip(valid_bounds, ("j0", "j1", "i0", "i1"), strict=True)
+    )
+    if not (0 <= j0 <= j1 <= ny and 0 <= i0 <= i1 <= nx):
+        raise ValueError(f"valid_bounds {(j0, j1, i0, i1)} out of bounds for shape ({ny}, {nx}).")
+    return (j0, j1, i0, i1)
+
+
+class _TangentPlaneWCSMixin:
+    """Shared tangent-plane WCS methods for ``ImagePlane`` and ``SceneGrid``."""
 
     if TYPE_CHECKING:
 
@@ -107,40 +127,41 @@ class _NorthUpWCSMixin:
         @property
         def origin_j(self) -> int: ...
 
-    def _check_north_up(self) -> None:
-        """Raise ``NotImplementedError`` when ``rotation`` is non-zero."""
-        if self.rotation != 0.0:
-            raise NotImplementedError(
-                f"Non-zero rotation ({self.rotation} deg) is not supported by north-up WCS methods."
-            )
-
     def pixel_to_plane(self, i: ArrayLike, j: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Convert 0-based pixel coordinates ``(i, j)`` to tangent-plane offsets [arcsec].
+
+        For non-zero ``rotation`` (East of North), frame offsets
+        ``((i + origin_i) * pixel_scale, (j + origin_j) * pixel_scale)`` are rotated
+        into tangent-plane ``(x_east, y_north)`` via ``rotate_tangent_to_frame(..., -rotation)``.
 
         Parameters
         ----------
         i, j : array-like of float
-            0-based pixel column (``+x`` East) and row (``+y`` North) coordinates.
+            0-based pixel column (``i``) and row (``j``) coordinates.
 
         Returns
         -------
         x_arcsec, y_arcsec : tuple of numpy.ndarray of float64
-            ``((i + origin_i) * pixel_scale, (j + origin_j) * pixel_scale)`` [arcsec].
+            Tangent-plane offsets ``(x_east, y_north)`` [arcsec].
 
         Raises
         ------
-        NotImplementedError, ValueError
-            If ``rotation != 0.0`` or any coordinate is non-finite/non-numeric.
+        ValueError
+            If any coordinate is non-finite or non-numeric, or Series indexes mismatch.
         """
-        self._check_north_up()
         i_arr, j_arr = _coerce_finite_pair(i, j, name_a="i", name_b="j", label="Pixel coordinates")
-        return (
-            np.asarray((i_arr + self.origin_i) * self.pixel_scale, dtype=np.float64),
-            np.asarray((j_arr + self.origin_j) * self.pixel_scale, dtype=np.float64),
-        )
+        x_f = (i_arr + self.origin_i) * self.pixel_scale
+        y_f = (j_arr + self.origin_j) * self.pixel_scale
+        if self.rotation == 0.0:
+            return np.asarray(x_f, dtype=np.float64), np.asarray(y_f, dtype=np.float64)
+        return rotate_tangent_to_frame(x_f, y_f, -self.rotation)
 
     def plane_to_pixel(self, x: ArrayLike, y: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Convert tangent-plane offsets ``(x, y)`` [arcsec] to 0-based pixel coordinates.
+
+        For non-zero ``rotation`` (East of North), tangent-plane offsets
+        ``(x_east, y_north)`` are rotated into frame offsets via
+        ``rotate_tangent_to_frame(x, y, rotation)``.
 
         Parameters
         ----------
@@ -154,14 +175,17 @@ class _NorthUpWCSMixin:
 
         Raises
         ------
-        NotImplementedError, ValueError
-            If ``rotation != 0.0`` or any coordinate is non-finite/non-numeric.
+        ValueError
+            If any coordinate is non-finite or non-numeric, or Series indexes mismatch.
         """
-        self._check_north_up()
         x_arr, y_arr = _coerce_finite_pair(x, y, name_a="x", name_b="y", label="Tangent-plane coordinates")
+        if self.rotation == 0.0:
+            x_f, y_f = x_arr, y_arr
+        else:
+            x_f, y_f = rotate_tangent_to_frame(x_arr, y_arr, self.rotation)
         return (
-            np.asarray(x_arr / self.pixel_scale - self.origin_i, dtype=np.float64),
-            np.asarray(y_arr / self.pixel_scale - self.origin_j, dtype=np.float64),
+            np.asarray(x_f / self.pixel_scale - self.origin_i, dtype=np.float64),
+            np.asarray(y_f / self.pixel_scale - self.origin_j, dtype=np.float64),
         )
 
     def sky_to_pixel(self, ra: ArrayLike, dec: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
@@ -179,8 +203,8 @@ class _NorthUpWCSMixin:
 
         Raises
         ------
-        NotImplementedError, ValueError
-            If ``rotation != 0.0`` or sky coordinates are invalid / beyond 90 deg from ``(ra0, dec0)``.
+        ValueError
+            If sky coordinates are invalid, mismatched in index, or beyond 90 deg from ``(ra0, dec0)``.
         """
         _check_series_index_match(ra, dec)
         x, y = sky_to_tangent(ra, dec, self.ra0, self.dec0)
@@ -192,7 +216,7 @@ class _NorthUpWCSMixin:
         Parameters
         ----------
         i, j : array-like of float
-            0-based pixel column (``+x`` East) and row (``+y`` North) coordinates.
+            0-based pixel column (``i``) and row (``j``) coordinates.
 
         Returns
         -------
@@ -201,15 +225,15 @@ class _NorthUpWCSMixin:
 
         Raises
         ------
-        NotImplementedError, ValueError
-            If ``rotation != 0.0`` or any coordinate is non-finite/non-numeric.
+        ValueError
+            If any coordinate is non-finite or non-numeric, or Series indexes mismatch.
         """
         x, y = self.pixel_to_plane(i, j)
         return tangent_to_sky(x, y, self.ra0, self.dec0)
 
 
 @dataclass(frozen=True, eq=False)
-class ImagePlane(_NorthUpWCSMixin):
+class ImagePlane(_TangentPlaneWCSMixin):
     """2D image array paired with frozen tangent-plane WCS metadata (``(ny, nx)`` layout).
 
     ``data`` and ``variance`` are stored as read-only zero-copy views (frozen metadata;
@@ -224,11 +248,16 @@ class ImagePlane(_NorthUpWCSMixin):
     ra0, dec0 : float
         Tangent-point sky coordinates [deg] (``ra0`` in ``[0, 360)``, ``dec0`` in ``[-90, 90]``).
     rotation : float
-        Position-angle rotation [deg] (``0.0`` for north-up frames).
+        East-of-North position-angle rotation [deg] (``0.0`` for north-up frames).
     pixel_scale : float
         Uniform strictly positive pixel scale [arcsec / pixel].
     origin_i, origin_j : int
-        Integer pixel offsets along ``+x`` (East) and ``+y`` (North).
+        Integer pixel offsets along the frame column (``i``) and row (``j``) axes.
+    bg_variance : float or None, optional
+        Optional spatially constant background variance [(nJy / pixel)^2], or ``None``.
+    valid_bounds : tuple of (int, int, int, int) or None, optional
+        Optional valid pixel rectangle ``(j0, j1, i0, i1)`` with ``0 <= j0 <= j1 <= ny``
+        and ``0 <= i0 <= i1 <= nx``; ``None`` means the entire plane is valid.
     """
 
     data: NDArray[np.float64]
@@ -239,6 +268,8 @@ class ImagePlane(_NorthUpWCSMixin):
     pixel_scale: float
     origin_i: int
     origin_j: int
+    bg_variance: float | None = None
+    valid_bounds: tuple[int, int, int, int] | None = None
 
     def __post_init__(self) -> None:
         _set = object.__setattr__
@@ -266,19 +297,50 @@ class ImagePlane(_NorthUpWCSMixin):
         )
         _set(self, "origin_i", require_int(self.origin_i, name="origin_i"))
         _set(self, "origin_j", require_int(self.origin_j, name="origin_j"))
+        if self.bg_variance is not None:
+            _set(
+                self,
+                "bg_variance",
+                require_float(self.bg_variance, name="bg_variance", min_val=0.0, allow_inf=False),
+            )
+        if self.valid_bounds is not None:
+            _set(
+                self,
+                "valid_bounds",
+                _validate_valid_bounds(self.valid_bounds, data_arr.shape[0], data_arr.shape[1]),
+            )
 
     @property
     def shape(self) -> tuple[int, int]:
         """Return image array shape ``(ny, nx)`` [pixels]."""
         return (self.data.shape[0], self.data.shape[1])
 
+    @property
+    def valid_slices(self) -> tuple[slice, slice]:
+        """Return ``(row_slice, col_slice)`` covering the valid pixel region.
+
+        Returns
+        -------
+        row_slice, col_slice : tuple of slice
+            ``(slice(0, ny), slice(0, nx))`` when ``valid_bounds is None``, otherwise
+            ``(slice(j0, j1), slice(i0, i1))``.
+        """
+        if self.valid_bounds is None:
+            ny, nx = self.shape
+            return (slice(0, ny), slice(0, nx))
+        j0, j1, i0, i1 = self.valid_bounds
+        return (slice(j0, j1), slice(i0, i1))
+
     def subplane(self, *, j_slice: slice, i_slice: slice) -> ImagePlane:
         """Extract a rectangular sub-image view with shifted pixel origins.
+
+        Preserves ``bg_variance`` and intersects/shifts ``valid_bounds`` into subplane
+        coordinates (``(0, 0, 0, 0)`` if disjoint; ``None`` if the full subplane is valid).
 
         Parameters
         ----------
         j_slice, i_slice : slice
-            Non-empty unit-step row (``+y`` North) and column (``+x`` East) slices.
+            Non-empty unit-step row (``j``) and column (``i``) slices.
 
         Returns
         -------
@@ -293,17 +355,33 @@ class ImagePlane(_NorthUpWCSMixin):
         ny, nx = self.shape
         j0, j1 = _validate_unit_slice(j_slice, ny, name="j_slice")
         i0, i1 = _validate_unit_slice(i_slice, nx, name="i_slice")
+        if self.valid_bounds is None:
+            new_vb: tuple[int, int, int, int] | None = None
+        else:
+            j0_v, j1_v, i0_v, i1_v = self.valid_bounds
+            sub_ny, sub_nx = j1 - j0, i1 - i0
+            nj0 = max(0, min(sub_ny, j0_v - j0))
+            nj1 = max(nj0, min(sub_ny, j1_v - j0))
+            ni0 = max(0, min(sub_nx, i0_v - i0))
+            ni1 = max(ni0, min(sub_nx, i1_v - i0))
+            if nj0 == nj1 or ni0 == ni1:
+                new_vb = (0, 0, 0, 0)
+            elif (nj0, nj1, ni0, ni1) == (0, sub_ny, 0, sub_nx):
+                new_vb = None
+            else:
+                new_vb = (nj0, nj1, ni0, ni1)
         return replace(
             self,
             data=self.data[j0:j1, i0:i1],
             variance=None if self.variance is None else self.variance[j0:j1, i0:i1],
             origin_i=self.origin_i + i0,
             origin_j=self.origin_j + j0,
+            valid_bounds=new_vb,
         )
 
 
 @dataclass(frozen=True)
-class SceneGrid(_NorthUpWCSMixin):
+class SceneGrid(_TangentPlaneWCSMixin):
     """Deterministic north-up oversampled tangent-plane grid for a scene.
 
     Parameters

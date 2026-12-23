@@ -21,7 +21,7 @@ from emulynx.exceptions import CompatibilityError
 from emulynx.hats_io import angular_separation_arcsec
 from emulynx.images import ImagePlane, SceneGrid, build_scene_grid, compute_scene_reference
 from emulynx.images import grid as grid_mod
-from emulynx.sampler import compute_psf_sigma, sky_to_tangent
+from emulynx.sampler import compute_psf_sigma, rotate_tangent_to_frame, sky_to_tangent
 
 
 def _largest_prime_factor(n: int) -> int:
@@ -60,7 +60,7 @@ def _make_obs_table(
 
 
 def test_image_plane_validation_wcs_and_subplane() -> None:
-    """Verify ImagePlane 8-field contract, north-up WCS handedness, subplane shift, and guards."""
+    """Verify ImagePlane 10-field contract, WCS handedness, subplane shift, and guards."""
     assert tuple(f.name for f in fields(ImagePlane)) == (
         "data",
         "variance",
@@ -70,6 +70,8 @@ def test_image_plane_validation_wcs_and_subplane() -> None:
         "pixel_scale",
         "origin_i",
         "origin_j",
+        "bg_variance",
+        "valid_bounds",
     )
     data = np.arange(12 * 14, dtype=np.float64).reshape(12, 14)
     variance = data + 100.0
@@ -98,16 +100,6 @@ def test_image_plane_validation_wcs_and_subplane() -> None:
     i_seam, j_seam = plane.sky_to_pixel(*plane.pixel_to_sky(i_pts, j_pts))
     np.testing.assert_allclose(i_seam * 0.2, i_pts * 0.2, atol=1e-10, rtol=0.0)
     np.testing.assert_allclose(j_seam * 0.2, j_pts * 0.2, atol=1e-11, rtol=0.0)
-
-    rot = ImagePlane(data, None, 10.0, 20.0, 15.0, 0.2, -7, -6)
-    for fn, args in (
-        (rot.pixel_to_plane, (1.0, 2.0)),
-        (rot.plane_to_pixel, (1.0, 2.0)),
-        (rot.sky_to_pixel, (10.0, 20.0)),
-        (rot.pixel_to_sky, (1.0, 2.0)),
-    ):
-        with pytest.raises(NotImplementedError):
-            fn(*args)
 
     sub = plane.subplane(j_slice=slice(4, 10), i_slice=slice(3, 9))
     assert (sub.shape, sub.origin_i, sub.origin_j) == ((6, 6), -4, -2)
@@ -142,6 +134,109 @@ def test_image_plane_validation_wcs_and_subplane() -> None:
     ):
         with pytest.raises(ValueError):
             plane.subplane(j_slice=j_slc, i_slice=i_slc)
+
+
+@pytest.mark.parametrize("rotation", [0.0, 30.0, 60.0, 90.0, -37.5, 180.0])
+def test_image_plane_rotated_wcs_roundtrip(rotation: float) -> None:
+    """Verify rotated tangent-plane WCS round-trip, East-of-North sign, and subplane parity."""
+    scale = 0.2
+    origin_i, origin_j = -11, 3
+    data = np.zeros((20, 18), dtype=np.float64)
+    plane = ImagePlane(data, None, 1.0, 0.0, rotation, scale, origin_i, origin_j)
+    i_pts = np.array([0.0, 3.25, 9.0, 16.5])
+    j_pts = np.array([0.0, 5.75, 10.0, 18.25])
+
+    x_e, y_n = plane.pixel_to_plane(i_pts, j_pts)
+    x_exp, y_exp = rotate_tangent_to_frame((i_pts + origin_i) * scale, (j_pts + origin_j) * scale, -rotation)
+    np.testing.assert_allclose(x_e, x_exp, atol=1e-13, rtol=0.0)
+    np.testing.assert_allclose(y_n, y_exp, atol=1e-13, rtol=0.0)
+
+    i_p, j_p = plane.plane_to_pixel(x_e, y_n)
+    np.testing.assert_allclose(i_p, i_pts, atol=1e-11, rtol=0.0)
+    np.testing.assert_allclose(j_p, j_pts, atol=1e-11, rtol=0.0)
+
+    ra, dec = plane.pixel_to_sky(i_pts, j_pts)
+    i_s, j_s = plane.sky_to_pixel(ra, dec)
+    np.testing.assert_allclose(i_s, i_pts, atol=1e-11, rtol=0.0)
+    np.testing.assert_allclose(j_s, j_pts, atol=1e-11, rtol=0.0)
+
+    if rotation == 90.0:
+        x0, y0 = plane.pixel_to_plane(11.0, -3.0)
+        x_dj, y_dj = plane.pixel_to_plane(11.0, -2.0)
+        x_di, y_di = plane.pixel_to_plane(12.0, -3.0)
+        np.testing.assert_allclose([x0, y0], [0.0, 0.0], atol=1e-15, rtol=0.0)
+        np.testing.assert_allclose([x_dj, y_dj], [scale, 0.0], atol=1e-15, rtol=0.0)
+        np.testing.assert_allclose([x_di, y_di], [0.0, -scale], atol=1e-15, rtol=0.0)
+
+    if rotation == 30.0:
+        rot_hi = ImagePlane(data, None, 10.0, 20.0, rotation, scale, origin_i, origin_j)
+        sub = rot_hi.subplane(j_slice=slice(4, 15), i_slice=slice(3, 12))
+        si, sj = np.array([0.5, 4.25, 8.0]), np.array([1.0, 5.5, 10.25])
+        ra_sub, dec_sub = sub.pixel_to_sky(si, sj)
+        ra_ref, dec_ref = rot_hi.pixel_to_sky(si + 3.0, sj + 4.0)
+        np.testing.assert_allclose(ra_sub, ra_ref, atol=1e-13, rtol=0.0)
+        np.testing.assert_allclose(dec_sub, dec_ref, atol=1e-13, rtol=0.0)
+
+
+def test_image_plane_bg_variance_and_valid_bounds() -> None:
+    """Verify bg_variance and valid_bounds defaults, validation, valid_slices, and subplane clamping."""
+    data = np.arange(12 * 14, dtype=np.float64).reshape(12, 14)
+    default_plane = ImagePlane(data, None, 10.0, 20.0, 0.0, 0.2, -7, -6)
+    assert default_plane.bg_variance is None
+    assert default_plane.valid_bounds is None
+    assert default_plane.valid_slices == (slice(0, 12), slice(0, 14))
+    assert default_plane.subplane(j_slice=slice(2, 8), i_slice=slice(1, 9)).valid_bounds is None
+
+    zero_bg = ImagePlane(data, None, 10.0, 20.0, 0.0, 0.2, -7, -6, bg_variance=0)
+    assert zero_bg.bg_variance == 0.0 and isinstance(zero_bg.bg_variance, float)
+
+    for bad_bg in (-0.1, math.nan, math.inf, -math.inf, True, False):
+        with pytest.raises(ValueError):
+            ImagePlane(data, None, 10.0, 20.0, 0.0, 0.2, -7, -6, bg_variance=bad_bg)
+
+    for bad_vb, exc_type in (
+        ((0, 1, 2), ValueError),
+        ((0, 1, 2, 3, 4), ValueError),
+        ([0, 12, 0, 14], ValueError),
+        ((False, 12, 0, 14), TypeError),
+        ((0, 12, 0, True), TypeError),
+        ((-1, 12, 0, 14), ValueError),
+        ((0, 13, 0, 14), ValueError),
+        ((0, 12, -1, 14), ValueError),
+        ((0, 12, 0, 15), ValueError),
+        ((5, 4, 0, 14), ValueError),
+        ((0, 12, 8, 7), ValueError),
+    ):
+        with pytest.raises(exc_type):
+            ImagePlane(data, None, 10.0, 20.0, 0.0, 0.2, -7, -6, valid_bounds=bad_vb)  # type: ignore[arg-type]
+
+    bounded = ImagePlane(
+        data, None, 10.0, 20.0, 0.0, 0.2, -7, -6, bg_variance=4.5, valid_bounds=(2, 10, 3, 11)
+    )
+    assert bounded.valid_slices == (slice(2, 10), slice(3, 11))
+
+    partial = bounded.subplane(j_slice=slice(0, 6), i_slice=slice(5, 14))
+    assert partial.valid_bounds == (2, 6, 0, 6)
+    assert partial.valid_slices == (slice(2, 6), slice(0, 6))
+    assert partial.bg_variance == 4.5
+    np.testing.assert_array_equal(partial.data[partial.valid_slices], data[2:6, 5:11])
+
+    inside = bounded.subplane(j_slice=slice(3, 9), i_slice=slice(4, 10))
+    assert inside.valid_bounds is None
+    assert inside.valid_slices == (slice(0, 6), slice(0, 6))
+    assert inside.bg_variance == 4.5
+
+    for j_slc, i_slc in (
+        (slice(0, 2), slice(0, 6)),
+        (slice(10, 12), slice(0, 6)),
+        (slice(0, 12), slice(0, 3)),
+        (slice(0, 12), slice(11, 14)),
+    ):
+        disjoint = bounded.subplane(j_slice=j_slc, i_slice=i_slc)
+        assert disjoint.valid_bounds == (0, 0, 0, 0)
+        assert disjoint.valid_slices == (slice(0, 0), slice(0, 0))
+        assert disjoint.data[disjoint.valid_slices].size == 0
+        assert disjoint.bg_variance == 4.5
 
 
 @pytest.mark.parametrize(
