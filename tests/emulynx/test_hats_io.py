@@ -36,6 +36,7 @@ from emulynx.hats_io import (
     MAX_HATS_ORDER,
     RegionWriteResult,
     SkyPartition,
+    _write_parquet_batches_atomic,
     angular_separation_arcsec,
     angular_separation_arcsec_unit,
     canonicalize_sky_coords,
@@ -809,3 +810,54 @@ def test_hats_writer_spatial_index_skymaps_retry_remnants_and_empty_catalog(
     lzero_df = lzero.compute()
     assert lzero_df.index.name == HATS_SPATIAL_INDEX_COLUMN
     assert len(lzero_df) == 0
+
+
+def test_write_parquet_batches_atomic_zstd_and_rollback(tmp_path: Path) -> None:
+    """Chunked writer emits Zstd row groups with Arrow metadata and rolls back cleanly on error."""
+    schema = pa.schema(
+        [
+            pa.field("stamp_id", pa.int64()),
+            pa.field("payload", pa.binary()),
+        ],
+        metadata={b"k": b"v"},
+    )
+    batches = [
+        pa.record_batch(
+            {"stamp_id": [i * 2, i * 2 + 1], "payload": [f"a{i}".encode(), f"b{i}".encode()]},
+            schema=schema,
+        )
+        for i in range(3)
+    ]
+
+    target = tmp_path / "out.parquet"
+    n_bytes = _write_parquet_batches_atomic(schema, iter(batches), target, tmp_dir=tmp_path)
+    assert n_bytes > 0 and n_bytes == target.stat().st_size
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+    pf = pq.ParquetFile(target)
+    assert pf.metadata.num_row_groups == 3
+    for rg_idx in range(pf.metadata.num_row_groups):
+        rg = pf.metadata.row_group(rg_idx)
+        for col_idx in range(rg.num_columns):
+            assert rg.column(col_idx).compression == "ZSTD"
+    assert pf.schema_arrow.metadata == {b"k": b"v"}
+    assert pf.read().to_pydict() == {
+        "stamp_id": [0, 1, 2, 3, 4, 5],
+        "payload": [b"a0", b"b0", b"a1", b"b1", b"a2", b"b2"],
+    }
+
+    def _failing_batches() -> Any:
+        yield batches[0]
+        raise RuntimeError("boom mid-stream")
+
+    missing_target = tmp_path / "missing.parquet"
+    with pytest.raises(RuntimeError, match="boom mid-stream"):
+        _write_parquet_batches_atomic(schema, _failing_batches(), missing_target, tmp_dir=tmp_path)
+    assert not missing_target.exists()
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+    orig_bytes = target.read_bytes()
+    with pytest.raises(RuntimeError, match="boom mid-stream"):
+        _write_parquet_batches_atomic(schema, _failing_batches(), target, tmp_dir=tmp_path)
+    assert target.read_bytes() == orig_bytes
+    assert list(tmp_path.glob("*.tmp.*")) == []

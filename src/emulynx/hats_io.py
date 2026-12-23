@@ -11,7 +11,7 @@ import math
 import os
 import shutil
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -808,6 +808,35 @@ def _write_arrow_table_atomic(table: pa.Table, target_path: Path, *, tmp_dir: Pa
     tmp_path = tmp_dir / f"{target_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
     try:
         pq.write_table(table, tmp_path)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return int(target_path.stat().st_size)
+
+
+def _write_parquet_batches_atomic(
+    schema: pa.Schema,
+    batches: Iterable[pa.RecordBatch],
+    target_path: Path,
+    *,
+    tmp_dir: Path,
+    compression: str = "zstd",
+    compression_level: int | None = 3,
+) -> int:
+    """Stream record batches to a temp Parquet file in ``tmp_dir`` and replace ``target_path``."""
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = tmp_dir / f"{target_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    try:
+        with pq.ParquetWriter(
+            tmp_path,
+            schema,
+            compression=compression,
+            compression_level=compression_level,
+        ) as writer:
+            for batch in batches:
+                writer.write_batch(batch)
         os.replace(tmp_path, target_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
