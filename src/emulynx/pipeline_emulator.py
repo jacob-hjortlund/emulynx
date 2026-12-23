@@ -1047,7 +1047,7 @@ class PipelineEmulator:
                 class_labels=class_labels,
             )
 
-        contrib: list[tuple[str, float]] = []
+        details: list[tuple[str, float]] = []
         for idx, st in enumerate(self._stages[1:], start=1):
             label = _stage_label(idx, st)
             r = require_float(
@@ -1057,9 +1057,8 @@ class PipelineEmulator:
                 exc_type=CompatibilityError,
             )
             if r > 0.0:
-                contrib.append((label, r))
-        stage_radius = sum(r for _, r in contrib)
-        details = list(contrib)
+                details.append((label, r))
+        required_radius = sum(r for _, r in details)
         if self._image_cutout_size > self._stamp_size and max_pixel_scale is not None and len(obstable) > 0:
             cutout_radius = (math.sqrt(2.0) / 2.0) * self._image_cutout_size * max_pixel_scale
             details.append(
@@ -1068,9 +1067,7 @@ class PipelineEmulator:
                     cutout_radius,
                 )
             )
-            required_radius = max(stage_radius, cutout_radius)
-        else:
-            required_radius = stage_radius
+            required_radius = max(required_radius, cutout_radius)
         if details:
             self._scene_stage.check_interaction_radius(
                 required_radius,
