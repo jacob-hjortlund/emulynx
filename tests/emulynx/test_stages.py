@@ -135,6 +135,12 @@ def test_all_twelve_base_stage_classes_metadata_pickle_and_minimal_run(
     assert TemplatesStage.scope == "visit" and TemplatesStage.on_demand is True
     assert ScienceAndDifferenceStage.scope == "visit" and ScienceAndDifferenceStage.on_demand is True
     assert ScienceAndDifferenceStage.reads == ("template",)
+    assert ScienceAndDifferenceStage.writes == (
+        "science_image",
+        "warped_template",
+        "matched_template",
+        "difference_image",
+    )
     assert ObjectUpdateStage.reads_columns == {
         "detections": ("local_object_id",),
         "objects": ("local_object_id",),
@@ -161,6 +167,7 @@ def test_all_twelve_base_stage_classes_metadata_pickle_and_minimal_run(
     assert (
         work._get_internal("science_image") is None
         and work._get_internal("warped_template") is None
+        and work._get_internal("matched_template") is None
         and work._get_internal("difference_image") is None
     )
     run_stage_in_workspace(work, MeasurementStage(), 7)

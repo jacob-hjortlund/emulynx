@@ -231,6 +231,7 @@ def test_standard_registries_and_empty_frame_factories() -> None:
     assert set(FRAMEWORK_READONLY_PRODUCTS) == {"components", "history"}
     assert STANDARD_PRODUCTS["detection_links"] == ProductSpec("detection_links", "scene")
     assert STANDARD_PRODUCTS["detections"] == ProductSpec("detections", "visit")
+    assert STANDARD_PRODUCTS["matched_template"] == ProductSpec("matched_template", "visit")
 
     assert tuple(empty_candidates_frame().columns) == STANDARD_CORE_COLUMNS["candidates"]
     assert tuple(empty_detections_frame().columns) == STANDARD_CORE_COLUMNS["detections"]

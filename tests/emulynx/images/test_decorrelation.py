@@ -6,10 +6,10 @@ import math
 
 import numpy as np
 import pytest
-from scipy.fft import next_fast_len
+from scipy.fft import irfft2, next_fast_len, rfft2
 from scipy.signal import fftconvolve
 
-from emulynx.images._diffim import fit_alard_lupton_kernel, subtract_and_decorrelate
+from emulynx.images._diffim import SubtractResult, fit_alard_lupton_kernel, subtract_and_decorrelate
 from emulynx.images.grid import DECORR_BORDER_PX, MAX_ALARD_LUPTON_HALF_WIDTH_PX
 
 from .conftest import _render_gaussian_psf
@@ -86,7 +86,7 @@ def test_decorrelation_zero_template_variance_short_circuit(
     kernel = fit_alard_lupton_kernel(_render_gaussian_psf(0.8), _render_gaussian_psf(1.1))
 
     sci_copy, sci_var_copy, tmpl_copy = sci.copy(), sci_var.copy(), tmpl.copy()
-    diff_data, diff_var, diff_bg_var = subtract_and_decorrelate(
+    res = subtract_and_decorrelate(
         sci,
         sci_var,
         100.0,
@@ -97,6 +97,8 @@ def test_decorrelation_zero_template_variance_short_circuit(
         flux_scale=flux_scale,
         do_decorrelation=do_decorrelation,
     )
+    assert isinstance(res, SubtractResult)
+    diff_data, diff_var, diff_bg_var = res.diff_data, res.diff_var, res.diff_bg_var
 
     raw_diff = sci - fftconvolve(tmpl, flux_scale * kernel, mode="same")
     assert diff_data.dtype == np.float64 and diff_data.flags.c_contiguous and not diff_data.flags.writeable
@@ -126,7 +128,7 @@ def test_decorrelation_disabled_variance_propagation() -> None:
     tmpl_var[31, 33] += 300.0
     kernel = fit_alard_lupton_kernel(_render_gaussian_psf(0.8), _render_gaussian_psf(1.1))
 
-    diff_data, diff_var, diff_bg_var = subtract_and_decorrelate(
+    res = subtract_and_decorrelate(
         sci,
         sci_var,
         s,
@@ -137,6 +139,7 @@ def test_decorrelation_disabled_variance_propagation() -> None:
         flux_scale=flux_scale,
         do_decorrelation=False,
     )
+    diff_data, diff_var, diff_bg_var = res.diff_data, res.diff_var, res.diff_bg_var
 
     kappa_eff = flux_scale * kernel
     k_sq = kappa_eff * kappa_eff
@@ -179,7 +182,7 @@ def test_decorrelation_parseval_identity_and_bright_source_variance(
     for arr in (sci, tmpl, sci_var_flat, tmpl_var_flat):
         arr.flags.writeable = False
 
-    diff_data, diff_var_flat, diff_bg_var = subtract_and_decorrelate(
+    res_flat = subtract_and_decorrelate(
         sci,
         sci_var_flat,
         s,
@@ -190,6 +193,7 @@ def test_decorrelation_parseval_identity_and_bright_source_variance(
         flux_scale=flux_scale,
         do_decorrelation=True,
     )
+    diff_data, diff_var_flat, diff_bg_var = res_flat.diff_data, res_flat.diff_var, res_flat.diff_bg_var
     diff_ref, w_s_ref, w_t_ref, num_ref = _reference_decorrelation_fft2(sci, tmpl, s, t, kappa_eff)
 
     assert diff_data.dtype == np.float64 and diff_data.flags.c_contiguous and not diff_data.flags.writeable
@@ -205,18 +209,20 @@ def test_decorrelation_parseval_identity_and_bright_source_variance(
     # Bright source on science_var isolates w_s; bright host on warped_tmpl_var isolates w_t.
     v_src = np.zeros(shape, dtype=np.float64)
     v_src[ny // 2 - 2 : ny // 2 + 3, nx // 2 - 2 : nx // 2 + 3] = 2500.0
-    _, diff_var_sci_src, _ = subtract_and_decorrelate(
+    res_sci_src = subtract_and_decorrelate(
         sci, sci_var_flat + v_src, s, tmpl, tmpl_var_flat, t, kernel, flux_scale=flux_scale
     )
+    diff_var_sci_src = res_sci_src.diff_var
     delta_sci = diff_var_sci_src - diff_bg_var
     assert bool(np.all(diff_var_sci_src > 0.0)) and bool(np.all(delta_sci >= -1e-10))
     w_s_obs = float(delta_sci[ny // 2, nx // 2]) / 2500.0
     assert w_s_obs > 0.0 and w_s_obs == pytest.approx(w_s_ref, rel=1e-13)
     np.testing.assert_allclose(delta_sci, w_s_ref * v_src, rtol=1e-12, atol=1e-10)
 
-    _, diff_var_tmpl_src, _ = subtract_and_decorrelate(
+    res_tmpl_src = subtract_and_decorrelate(
         sci, sci_var_flat, s, tmpl, tmpl_var_flat + v_src, t, kernel, flux_scale=flux_scale
     )
+    diff_var_tmpl_src = res_tmpl_src.diff_var
     delta_tmpl = diff_var_tmpl_src - diff_bg_var
     w_t_obs = float(delta_tmpl[ny // 2, nx // 2]) / 2500.0
     assert w_t_obs > 0.0 and w_t_obs == pytest.approx(w_t_ref, rel=1e-13)
@@ -238,9 +244,8 @@ def test_decorrelation_asymmetric_kernel_alignment_and_guards() -> None:
     asym_kernel = rng.normal(0.0, 0.02, size=(15, 15))
     asym_kernel[7, 7] += 0.6
     asym_kernel[4, 10] += 0.4
-    diff_asym, var_asym, bg_asym = subtract_and_decorrelate(
-        sci, sci_var, s, tmpl, tmpl_var, t, asym_kernel, flux_scale=1.02
-    )
+    res_asym = subtract_and_decorrelate(sci, sci_var, s, tmpl, tmpl_var, t, asym_kernel, flux_scale=1.02)
+    diff_asym, var_asym, bg_asym = res_asym.diff_data, res_asym.diff_var, res_asym.diff_bg_var
     ref_asym, _, _, num_asym = _reference_decorrelation_fft2(sci, tmpl, s, t, 1.02 * asym_kernel)
     np.testing.assert_allclose(diff_asym, ref_asym, rtol=0.0, atol=1e-11)
     np.testing.assert_allclose(var_asym, num_asym, rtol=1e-12, atol=0.0)
@@ -250,7 +255,8 @@ def test_decorrelation_asymmetric_kernel_alignment_and_guards() -> None:
     for k_size in (5, 1):
         delta = np.zeros((k_size, k_size), dtype=np.float64)
         delta[k_size // 2, k_size // 2] = 1.0
-        diff_id, var_id, bg_id = subtract_and_decorrelate(sci, sci_var, s, tmpl, tmpl_var, t, delta)
+        res_id = subtract_and_decorrelate(sci, sci_var, s, tmpl, tmpl_var, t, delta)
+        diff_id, var_id, bg_id = res_id.diff_data, res_id.diff_var, res_id.diff_bg_var
         np.testing.assert_allclose(diff_id, sci - tmpl, rtol=0.0, atol=1e-12)
         np.testing.assert_allclose(var_id, s + t, rtol=1e-13, atol=0.0)
         assert bg_id == pytest.approx(s + t, rel=1e-13)
@@ -289,12 +295,10 @@ def test_decorrelation_white_noise_psd_flattening(
     for r in range(n_real):
         sci = rng.normal(0.0, math.sqrt(s), size=(ny, nx))
         tmpl = rng.normal(0.0, math.sqrt(t), size=(ny, nx))
-        raw_d, _, _ = subtract_and_decorrelate(
-            sci, sci_var, s, tmpl, tmpl_var, t, kernel, do_decorrelation=False
-        )
-        dec_d, _, diff_bg_var = subtract_and_decorrelate(
-            sci, sci_var, s, tmpl, tmpl_var, t, kernel, do_decorrelation=True
-        )
+        raw_res = subtract_and_decorrelate(sci, sci_var, s, tmpl, tmpl_var, t, kernel, do_decorrelation=False)
+        dec_res = subtract_and_decorrelate(sci, sci_var, s, tmpl, tmpl_var, t, kernel, do_decorrelation=True)
+        raw_d = raw_res.diff_data
+        dec_d, diff_bg_var = dec_res.diff_data, dec_res.diff_bg_var
         raw_crops[r] = raw_d[b : ny - b, b : nx - b]
         dec_crops[r] = dec_d[b : ny - b, b : nx - b]
 
@@ -330,7 +334,7 @@ def test_decorrelation_large_canvas_boundary_leakage_oracle(seeing_t: float, see
     tmpl_s = tmpl_l[pad_extra : pad_extra + ny_s, pad_extra : pad_extra + nx_s]
 
     kernel = fit_alard_lupton_kernel(_render_gaussian_psf(seeing_t), _render_gaussian_psf(seeing_s))
-    diff_s, _, diff_bg_var = subtract_and_decorrelate(
+    res_s = subtract_and_decorrelate(
         sci_s,
         np.full((ny_s, nx_s), s, dtype=np.float64),
         s,
@@ -340,7 +344,8 @@ def test_decorrelation_large_canvas_boundary_leakage_oracle(seeing_t: float, see
         kernel,
         do_decorrelation=True,
     )
-    diff_l, _, _ = subtract_and_decorrelate(
+    diff_s, diff_bg_var = res_s.diff_data, res_s.diff_bg_var
+    res_l = subtract_and_decorrelate(
         sci_l,
         np.full((ny_l, nx_l), s, dtype=np.float64),
         s,
@@ -350,6 +355,7 @@ def test_decorrelation_large_canvas_boundary_leakage_oracle(seeing_t: float, see
         kernel,
         do_decorrelation=True,
     )
+    diff_l = res_l.diff_data
 
     b = _VALID_BORDER_PX
     crop_s = diff_s[b : ny_s - b, b : nx_s - b]
@@ -387,20 +393,125 @@ def test_decorrelation_sharper_than_template_flux_loss(
     def _psf_flux(img: np.ndarray) -> float:
         return float(np.sum(img[cy - h : cy + h + 1, cx - h : cx + h + 1] * s_psf)) / psf_norm2
 
-    diff_dec, _, _ = subtract_and_decorrelate(
-        sci, sci_var, s, tmpl, tmpl_var, t, kernel, do_decorrelation=True
-    )
+    res_dec = subtract_and_decorrelate(sci, sci_var, s, tmpl, tmpl_var, t, kernel, do_decorrelation=True)
+    diff_dec = res_dec.diff_data
     flux_dec = _psf_flux(diff_dec)
     frac_loss = 1.0 - flux_dec / true_flux
     assert loss_lo <= frac_loss <= loss_hi
     assert float(np.sum(diff_dec)) == pytest.approx(true_flux, rel=1e-3)
 
     # Zero template variance or disabled decorrelation preserves 100% PSF-weighted flux.
-    diff_t0, _, _ = subtract_and_decorrelate(
+    res_t0 = subtract_and_decorrelate(
         sci, sci_var, s, tmpl, np.zeros_like(tmpl_var), 0.0, kernel, do_decorrelation=True
     )
-    diff_off, _, _ = subtract_and_decorrelate(
-        sci, sci_var, s, tmpl, tmpl_var, t, kernel, do_decorrelation=False
-    )
-    assert _psf_flux(diff_t0) == pytest.approx(true_flux, rel=1e-3)
-    assert _psf_flux(diff_off) == pytest.approx(true_flux, rel=1e-3)
+    res_off = subtract_and_decorrelate(sci, sci_var, s, tmpl, tmpl_var, t, kernel, do_decorrelation=False)
+    assert _psf_flux(res_t0.diff_data) == pytest.approx(true_flux, rel=1e-3)
+    assert _psf_flux(res_off.diff_data) == pytest.approx(true_flux, rel=1e-3)
+
+
+def test_subtract_result_matched_template_direct_oracle_and_bit_identity() -> None:
+    """SubtractResult exposes exact matched_template planes without pinning FFT buffers or altering diff."""
+    rng = np.random.default_rng(707)
+    ny, nx = 53, 58
+    sci = rng.normal(0.0, 10.0, size=(ny, nx))
+    tmpl = rng.normal(0.0, 5.0, size=(ny, nx))
+    sci_var = np.full((ny, nx), 85.0, dtype=np.float64)
+    sci_var[24:29, 26:31] += 320.0
+
+    asym_kernel = rng.normal(0.0, 0.02, size=(15, 15))
+    asym_kernel[7, 7] += 0.6
+    asym_kernel[4, 10] += 0.4
+
+    # t == 0.0: matched_var is exact 0.0 and matched_data / diff_data match fftconvolve bit-identically.
+    tmpl_var_zero = np.zeros((ny, nx), dtype=np.float64)
+    for do_dec in (False, True):
+        flux_scale = 1.005
+        kappa_eff = asym_kernel * flux_scale
+        res0 = subtract_and_decorrelate(
+            sci,
+            sci_var,
+            85.0,
+            tmpl,
+            tmpl_var_zero,
+            0.0,
+            asym_kernel,
+            flux_scale=flux_scale,
+            do_decorrelation=do_dec,
+        )
+        assert isinstance(res0, SubtractResult)
+        for arr in (res0.matched_data, res0.matched_var):
+            assert arr.dtype == np.float64 and arr.flags.c_contiguous and not arr.flags.writeable
+            assert arr.base is None
+        expected_m0 = np.ascontiguousarray(fftconvolve(tmpl, kappa_eff, mode="same"), dtype=np.float64)
+        np.testing.assert_array_equal(res0.matched_data, expected_m0)
+        np.testing.assert_array_equal(res0.matched_var, np.zeros((ny, nx), dtype=np.float64))
+        assert isinstance(res0.matched_bg_var, float) and res0.matched_bg_var == 0.0
+        np.testing.assert_array_equal(res0.diff_data, sci - res0.matched_data)
+
+    # t > 0.0: spatially varying tmpl_var + asymmetric kernel, both decorrelation branches.
+    s, t, flux_scale = 85.0, 22.5, 1.015
+    tmpl_var = np.zeros((ny, nx), dtype=np.float64)
+    tmpl_var[14:39, 16:43] = t
+    tmpl_var[26, 29] += 600.0
+    kappa_eff = asym_kernel * flux_scale
+    k_sq = kappa_eff * kappa_eff
+    expected_matched = fftconvolve(tmpl, kappa_eff, mode="same")
+    expected_mvar = np.maximum(0.0, fftconvolve(tmpl_var, k_sq, mode="same"))
+    expected_mbg = t * float(np.sum(k_sq))
+
+    # Exact PR 13 FFT expressions for bit-identity verification.
+    nky, nkx = kappa_eff.shape
+    fy = 2 * int(next_fast_len((ny + nky) // 2, real=True))
+    fx = 2 * int(next_fast_len((nx + nkx) // 2, real=True))
+    k_pad = np.zeros((fy, fx), dtype=np.float64)
+    k_pad[:nky, :nkx] = kappa_eff
+    k_pad = np.roll(k_pad, (-(nky // 2), -(nkx // 2)), axis=(0, 1))
+    k_fft = rfft2(k_pad)
+    k_abs2 = k_fft.real * k_fft.real + k_fft.imag * k_fft.imag
+    k_eff = float(np.sum(kappa_eff))
+    num = s + t * (k_eff * k_eff)
+    phi2 = num / (s + t * k_abs2)
+    phi = np.sqrt(phi2)
+    buf = np.zeros((fy, fx), dtype=np.float64)
+    buf[:ny, :nx] = tmpl
+    raw_diff = sci - irfft2(rfft2(buf) * k_fft, s=(fy, fx))[:ny, :nx]
+    buf[:ny, :nx] = raw_diff
+    pr13_dec_data = np.ascontiguousarray(irfft2(rfft2(buf) * phi, s=(fy, fx))[:ny, :nx], dtype=np.float64)
+    mult = np.full(fx // 2 + 1, 2.0, dtype=np.float64)
+    mult[0] = 1.0
+    mult[-1] = 1.0
+    norm = float(fy * fx)
+    w_s = float(np.dot(np.sum(phi2, axis=0), mult)) / norm
+    w_t = float(np.dot(np.sum(phi2 * k_abs2, axis=0), mult)) / norm
+    pr13_dec_var = np.ascontiguousarray(w_s * sci_var + w_t * tmpl_var, dtype=np.float64)
+
+    for do_dec in (False, True):
+        res = subtract_and_decorrelate(
+            sci,
+            sci_var,
+            s,
+            tmpl,
+            tmpl_var,
+            t,
+            asym_kernel,
+            flux_scale=flux_scale,
+            do_decorrelation=do_dec,
+        )
+        assert isinstance(res, SubtractResult)
+        for arr in (res.matched_data, res.matched_var):
+            assert arr.dtype == np.float64 and arr.flags.c_contiguous and not arr.flags.writeable
+            assert arr.base is None
+        np.testing.assert_allclose(res.matched_data, expected_matched, rtol=0.0, atol=1e-11)
+        np.testing.assert_allclose(res.matched_var, expected_mvar, rtol=1e-13, atol=1e-13)
+        assert isinstance(res.matched_bg_var, float)
+        assert res.matched_bg_var == pytest.approx(expected_mbg, rel=1e-13)
+
+        if not do_dec:
+            exp_d = np.ascontiguousarray(sci - expected_matched, dtype=np.float64)
+            exp_v = np.ascontiguousarray(sci_var + expected_mvar, dtype=np.float64)
+            exp_bg = float(s + expected_mbg)
+        else:
+            exp_d, exp_v, exp_bg = pr13_dec_data, pr13_dec_var, float(num)
+        np.testing.assert_array_equal(res.diff_data, exp_d)
+        np.testing.assert_array_equal(res.diff_var, exp_v)
+        assert res.diff_bg_var == exp_bg

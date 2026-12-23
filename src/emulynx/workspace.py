@@ -382,6 +382,7 @@ STANDARD_PRODUCTS: Mapping[str, ProductSpec] = MappingProxyType(
                 "template",
                 "science_image",
                 "warped_template",
+                "matched_template",
                 "difference_image",
             )
         },

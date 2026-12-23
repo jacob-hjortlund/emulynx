@@ -592,13 +592,19 @@ class ScienceAndDifferenceStage(Stage):
 
     on_demand: bool = True
     reads: tuple[str, ...] = ("template",)
-    writes: tuple[str | ProductSpec, ...] = ("science_image", "warped_template", "difference_image")
+    writes: tuple[str | ProductSpec, ...] = (
+        "science_image",
+        "warped_template",
+        "matched_template",
+        "difference_image",
+    )
 
     def run(self, work: Workspace) -> None:
-        """Read ``work["template"]`` and write ``None`` to all three image products."""
+        """Read ``work["template"]`` and write ``None`` to all four image products."""
         _ = work["template"]
         work["science_image"] = None
         work["warped_template"] = None
+        work["matched_template"] = None
         work["difference_image"] = None
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -12,6 +13,7 @@ from scipy.signal import fftconvolve
 from ._moments import measure_psf_trace_sigma
 
 __all__ = [
+    "SubtractResult",
     "build_alard_lupton_basis",
     "fit_alard_lupton_kernel",
     "select_alard_lupton_basis_params",
@@ -282,6 +284,35 @@ def fit_alard_lupton_kernel(
     return kernel
 
 
+class SubtractResult(NamedTuple):
+    """Difference-image and PSF-matched template outputs from :func:`subtract_and_decorrelate`.
+
+    Attributes
+    ----------
+    diff_data : numpy.ndarray of float64
+        Read-only C-contiguous difference image ``(ny, nx)`` [nJy / pixel].
+    diff_var : numpy.ndarray of float64
+        Read-only C-contiguous difference variance plane ``(ny, nx)`` [(nJy / pixel)^2].
+    diff_bg_var : float
+        Analytical difference-image background variance [(nJy / pixel)^2].
+    matched_data : numpy.ndarray of float64
+        Read-only C-contiguous PSF-matched template image ``(ny, nx)`` [nJy / pixel],
+        owning its own buffer without pinning any padded FFT workspace.
+    matched_var : numpy.ndarray of float64
+        Read-only C-contiguous PSF-matched template variance plane ``(ny, nx)``
+        [(nJy / pixel)^2].
+    matched_bg_var : float
+        Analytical PSF-matched template background variance [(nJy / pixel)^2].
+    """
+
+    diff_data: NDArray[np.float64]
+    diff_var: NDArray[np.float64]
+    diff_bg_var: float
+    matched_data: NDArray[np.float64]
+    matched_var: NDArray[np.float64]
+    matched_bg_var: float
+
+
 def subtract_and_decorrelate(
     science_data: NDArray[np.float64],
     science_var: NDArray[np.float64],
@@ -293,18 +324,23 @@ def subtract_and_decorrelate(
     *,
     flux_scale: float = 1.0,
     do_decorrelation: bool = True,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], float]:
+) -> SubtractResult:
     """Convolve template, subtract from science, and optionally apply LSST Fourier decorrelation.
 
     Forms the effective matching kernel ``kappa_eff = flux_scale * kernel`` with sum
-    ``k_eff = sum(kappa_eff)`` and unmasked raw difference
-    ``raw_diff = science_data - conv(warped_tmpl_data, kappa_eff)``:
+    ``k_eff = sum(kappa_eff)``, PSF-matched template
+    ``matched_data = conv(warped_tmpl_data, kappa_eff)`` with variance
+    ``matched_var = max(0, conv(warped_tmpl_var, kappa_eff**2))`` and background variance
+    ``matched_bg_var = tmpl_bg_var * sum(kappa_eff**2)`` (exact ``0.0`` when
+    ``tmpl_bg_var <= 0.0``), and unmasked raw difference
+    ``raw_diff = science_data - matched_data``:
 
-    - When ``tmpl_bg_var <= 0.0`` (noiseless ``PerfectTemplates``), short-circuits to
-      ``(raw_diff, science_var.copy(), science_bg_var)`` regardless of ``do_decorrelation``.
+    - When ``tmpl_bg_var <= 0.0`` (noiseless ``PerfectTemplates``), short-circuits
+      difference variance to ``(science_var.copy(), science_bg_var)`` regardless of
+      ``do_decorrelation``.
     - When ``do_decorrelation`` is ``False`` and ``tmpl_bg_var > 0.0``, propagates
-      ``diff_var = science_var + max(0, conv(warped_tmpl_var, kappa_eff**2))`` and
-      ``diff_bg_var = science_bg_var + tmpl_bg_var * sum(kappa_eff**2)``.
+      ``diff_var = science_var + matched_var`` and
+      ``diff_bg_var = science_bg_var + matched_bg_var``.
     - When ``do_decorrelation`` is ``True`` and ``tmpl_bg_var > 0.0``, applies LSST's
       spatially constant Fourier whitening filter
       ``phi(q) = sqrt((s + t * k_eff**2) / (s + t * |kappa_hat(q)|**2))`` on an even
@@ -338,12 +374,9 @@ def subtract_and_decorrelate(
 
     Returns
     -------
-    diff_data : numpy.ndarray of float64
-        Read-only C-contiguous difference image ``(ny, nx)`` [nJy / pixel].
-    diff_var : numpy.ndarray of float64
-        Read-only C-contiguous difference variance plane ``(ny, nx)`` [(nJy / pixel)^2].
-    diff_bg_var : float
-        Analytical difference-image background variance [(nJy / pixel)^2].
+    SubtractResult
+        Named tuple containing read-only ``diff_data``, ``diff_var``, ``diff_bg_var``,
+        ``matched_data``, ``matched_var``, and ``matched_bg_var``.
     """
     sci = np.asarray(science_data, dtype=np.float64)
     sci_var = np.asarray(science_var, dtype=np.float64)
@@ -354,20 +387,29 @@ def subtract_and_decorrelate(
     t = float(tmpl_bg_var)
 
     if t <= 0.0 or not do_decorrelation:
-        diff_data = np.ascontiguousarray(sci - fftconvolve(tmpl, kappa_eff, mode="same"), dtype=np.float64)
+        matched_data = np.array(
+            fftconvolve(tmpl, kappa_eff, mode="same"), dtype=np.float64, copy=True, order="C"
+        )
+        diff_data = np.ascontiguousarray(sci - matched_data, dtype=np.float64)
         if t <= 0.0:
+            matched_var = np.zeros(tmpl_var.shape, dtype=np.float64)
+            matched_bg_var = 0.0
             diff_var = np.array(sci_var, dtype=np.float64, copy=True, order="C")
             diff_bg_var = s
         else:
             k_sq = kappa_eff * kappa_eff
-            diff_var = np.ascontiguousarray(
-                sci_var + np.maximum(0.0, fftconvolve(tmpl_var, k_sq, mode="same")),
+            matched_var = np.ascontiguousarray(
+                np.maximum(0.0, fftconvolve(tmpl_var, k_sq, mode="same")),
                 dtype=np.float64,
             )
-            diff_bg_var = float(s + t * float(np.sum(k_sq)))
+            matched_bg_var = float(t * float(np.sum(k_sq)))
+            diff_var = np.ascontiguousarray(sci_var + matched_var, dtype=np.float64)
+            diff_bg_var = float(s + matched_bg_var)
         diff_data.flags.writeable = False
         diff_var.flags.writeable = False
-        return diff_data, diff_var, diff_bg_var
+        matched_data.flags.writeable = False
+        matched_var.flags.writeable = False
+        return SubtractResult(diff_data, diff_var, diff_bg_var, matched_data, matched_var, matched_bg_var)
 
     ny, nx = sci.shape
     nky, nkx = kappa_eff.shape
@@ -384,7 +426,9 @@ def subtract_and_decorrelate(
     # Leave raw_diff unmasked before decorrelation to prevent sharp border ringing.
     buf = np.zeros((fy, fx), dtype=np.float64)
     buf[:ny, :nx] = tmpl
-    raw_diff = sci - irfft2(rfft2(buf) * kappa_fft, s=(fy, fx))[:ny, :nx]
+    conv_slice = irfft2(rfft2(buf) * kappa_fft, s=(fy, fx))[:ny, :nx]
+    matched_data = np.array(conv_slice, dtype=np.float64, copy=True, order="C")
+    raw_diff = sci - conv_slice
     buf[:ny, :nx] = raw_diff
     diff_data = np.ascontiguousarray(irfft2(rfft2(buf) * phi, s=(fy, fx))[:ny, :nx], dtype=np.float64)
 
@@ -397,6 +441,15 @@ def subtract_and_decorrelate(
     w_t = float(np.dot(np.sum(phi2 * kappa_abs2, axis=0), mult)) / norm
     diff_var = np.ascontiguousarray(w_s * sci_var + w_t * tmpl_var, dtype=np.float64)
 
+    k_sq = kappa_eff * kappa_eff
+    matched_var = np.ascontiguousarray(
+        np.maximum(0.0, fftconvolve(tmpl_var, k_sq, mode="same")),
+        dtype=np.float64,
+    )
+    matched_bg_var = float(t * float(np.sum(k_sq)))
+
     diff_data.flags.writeable = False
     diff_var.flags.writeable = False
-    return diff_data, diff_var, float(num)
+    matched_data.flags.writeable = False
+    matched_var.flags.writeable = False
+    return SubtractResult(diff_data, diff_var, float(num), matched_data, matched_var, matched_bg_var)
