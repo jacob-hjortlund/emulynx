@@ -24,6 +24,7 @@ from ..hats_io import (
     canonicalize_sky_coords,
 )
 from ..sampler import (
+    _RAD_PER_ARCSEC,
     _read_obstable_positive_floats,
     compute_psf_sigma,
     rotate_tangent_to_frame,
@@ -53,7 +54,6 @@ PSF_SUPPORT_SIGMA_MULTIPLIER: float = 6.0
 
 _ANTIPODAL_NORM_MIN: float = 1e-12
 _POLE_COS_DEC_MIN: float = 1e-12
-_RAD_PER_ARCSEC: float = math.pi / 648000.0
 _UNIFORM_SCALE_RTOL: float = 1e-12
 
 _SURVEY_GRID_CACHE: weakref.WeakKeyDictionary[ObsTable, tuple[int, float, float]] = (
@@ -100,9 +100,7 @@ def _validate_unit_slice(slc: slice, length: int, *, name: str) -> tuple[int, in
 def _validate_valid_bounds(
     valid_bounds: tuple[int, int, int, int], ny: int, nx: int
 ) -> tuple[int, int, int, int]:
-    """Validate a 4-tuple ``(j0, j1, i0, i1)`` of pixel bounds within ``(ny, nx)``."""
-    if not isinstance(valid_bounds, tuple) or len(valid_bounds) != 4:
-        raise ValueError(f"valid_bounds must be a 4-tuple (j0, j1, i0, i1), got {valid_bounds!r}.")
+    """Validate 4-element ``(j0, j1, i0, i1)`` pixel bounds within ``(ny, nx)``."""
     j0, j1, i0, i1 = (
         require_int(v, name=name) for v, name in zip(valid_bounds, ("j0", "j1", "i0", "i1"), strict=True)
     )
@@ -303,7 +301,7 @@ class ImagePlane(_TangentPlaneWCSMixin):
             _set(
                 self,
                 "bg_variance",
-                require_float(self.bg_variance, name="bg_variance", min_val=0.0, allow_inf=False),
+                require_float(self.bg_variance, name="bg_variance", min_val=0.0),
             )
         if self.valid_bounds is not None:
             _set(
@@ -409,8 +407,8 @@ class ImagePlane(_TangentPlaneWCSMixin):
             If ``i`` or ``j`` is not a finite non-boolean real scalar, or if ``(i, j)`` maps
             to a celestial pole (``cos(dec) <= 1e-12``).
         """
-        i_val = require_float(i, name="i", allow_inf=False)
-        j_val = require_float(j, name="j", allow_inf=False)
+        i_val = require_float(i, name="i")
+        j_val = require_float(j, name="j")
         x_e, y_n = self.pixel_to_plane(i_val, j_val)
         xi = float(x_e) * _RAD_PER_ARCSEC
         eta = float(y_n) * _RAD_PER_ARCSEC

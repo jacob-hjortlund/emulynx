@@ -198,7 +198,6 @@ def test_image_plane_bg_variance_and_valid_bounds() -> None:
     for bad_vb, exc_type in (
         ((0, 1, 2), ValueError),
         ((0, 1, 2, 3, 4), ValueError),
-        ([0, 12, 0, 14], ValueError),
         ((False, 12, 0, 14), TypeError),
         ((0, 12, 0, True), TypeError),
         ((-1, 12, 0, 14), ValueError),
