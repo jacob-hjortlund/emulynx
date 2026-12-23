@@ -89,12 +89,20 @@ def eval_gaussian(u: np.ndarray) -> np.ndarray:
     return np.asarray(np.exp(-0.5 * u * u), dtype=np.float64)
 
 
-def _make_seeing_obstable(seeing: float, *, pixel_scale: float = 0.2) -> ObsTable:
-    """Build a single-visit ObsTable with the requested seeing and pixel scale."""
-    table = pd.DataFrame(
-        {"ra": [180.0], "dec": [0.0], "time": [60000.0], "filter": ["r"], "seeing": [seeing]}
-    )
-    return ObsTable(table, pixel_scale=pixel_scale, survey_name="psf_test_survey")
+def _make_seeing_obstable(
+    seeing: float = 0.8, *, pixel_scale: float = 0.2, rotation_deg: float = 0.0
+) -> ObsTable:
+    """Build a single-visit ObsTable with seeing, pixel scale, and optional rotation."""
+    cols: dict[str, list[Any]] = {
+        "ra": [180.0],
+        "dec": [0.0],
+        "time": [60000.0],
+        "filter": ["r"],
+        "seeing": [seeing],
+    }
+    if rotation_deg != 0.0:
+        cols["rotation"] = [rotation_deg]
+    return ObsTable(pd.DataFrame(cols), pixel_scale=pixel_scale, survey_name="psf_test_survey")
 
 
 def _make_scene_grid(

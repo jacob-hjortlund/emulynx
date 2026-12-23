@@ -30,7 +30,13 @@ from emulynx.images import (
 from emulynx.sampler import compute_psf_sigma
 from emulynx.workspace import GaussianPSFModel, PSFGridSpec
 
-from .conftest import DipolePSFModel, EllipticalPSFModel, eval_gaussian, make_survey_from_obstable
+from .conftest import (
+    DipolePSFModel,
+    EllipticalPSFModel,
+    _make_seeing_obstable,
+    eval_gaussian,
+    make_survey_from_obstable,
+)
 
 
 def _full_grid_gl_reference(
@@ -358,21 +364,6 @@ def test_psf_to_fourier_rejects_invalid_stamp_half_px(
         psf_to_fourier(psf, 0, grid, stamp_half_px=bad_half)
 
 
-def _make_rotated_obstable(rotation_deg: float, *, pixel_scale: float = 0.2) -> ObsTable:
-    """Build a single-visit ObsTable with explicit East-of-North rotation."""
-    table = pd.DataFrame(
-        {
-            "ra": [180.0],
-            "dec": [0.0],
-            "time": [60000.0],
-            "filter": ["r"],
-            "seeing": [0.8],
-            "rotation": [rotation_deg],
-        }
-    )
-    return ObsTable(table, pixel_scale=pixel_scale, survey_name="psf_test_survey")
-
-
 @pytest.mark.parametrize(
     "profile_factory",
     [
@@ -394,7 +385,7 @@ def test_radial_psf_model_is_isotropic_and_default_hooks(
 
 def test_synthetic_anisotropic_psf_fixtures_rotation_convention() -> None:
     """EllipticalPSFModel and DipolePSFModel obey r_det = R(theta_v - theta_grid)(r_grid - delta)."""
-    obs_30 = _make_rotated_obstable(30.0)
+    obs_30 = _make_seeing_obstable(rotation_deg=30.0)
     ell = EllipticalPSFModel(obs_30, fixed_half_width=12)
     assert ell.is_isotropic is False
     assert ell.native_stamp_half_width(0) == 12
@@ -421,7 +412,7 @@ def test_synthetic_anisotropic_psf_fixtures_rotation_convention() -> None:
     ixy_d = float(np.sum(img_det * coords[:, None] * coords[None, :]))
     np.testing.assert_allclose((ixx_d, iyy_d, ixy_d), (0.25**2, 0.50**2, 0.0), rtol=1e-4, atol=1e-5)
 
-    obs_90 = _make_rotated_obstable(90.0)
+    obs_90 = _make_seeing_obstable(rotation_deg=90.0)
     dip = DipolePSFModel(obs_90)
     assert dip.is_isotropic is False
     c25 = (np.arange(25, dtype=np.float64) - 12.0) * 0.2
@@ -550,7 +541,7 @@ def test_render_native_psf_stamp_forwards_rotation_offset_and_preserves_negative
 )
 def test_rotate_psf_kernel_exact_90_fast_paths(rotation_deg: float, k_rot90: int) -> None:
     """Exact 90-degree multiples return distinct read-only bit-identical rotated copies."""
-    dip = DipolePSFModel(_make_rotated_obstable(0.0))
+    dip = DipolePSFModel(_make_seeing_obstable(rotation_deg=0.0))
     sky_stamp = dip.render(0, PSFGridSpec(shape=(25, 25), pixel_scale=0.2, convolve_pixel=True, rotation=0.0))
     out = rotate_psf_kernel(sky_stamp, rotation_deg)
     expected = sky_stamp if k_rot90 == 0 else np.rot90(sky_stamp, k=k_rot90)
@@ -571,19 +562,17 @@ def test_rotate_psf_kernel_exact_90_fast_paths(rotation_deg: float, k_rot90: int
         # rotate_tangent_to_frame(0, +1, +90 deg) = (-1, 0): +y_north rotates to -x_sci.
         assert float(np.sum(out * c25[None, :])) < -0.05
         assert abs(float(np.sum(out * c25[:, None]))) < 1e-12
-
-    unit_in = np.array([[1.0]], dtype=np.float64)
-    unit_out = rotate_psf_kernel(unit_in, rotation_deg)
-    assert unit_in.flags.writeable
-    assert not unit_out.flags.writeable
-    assert not np.shares_memory(unit_out, unit_in)
-    np.testing.assert_array_equal(unit_out, unit_in)
+        unit_in = np.array([[1.0]], dtype=np.float64)
+        unit_out = rotate_psf_kernel(unit_in, rotation_deg)
+        assert not unit_out.flags.writeable
+        assert not np.shares_memory(unit_out, unit_in)
+        np.testing.assert_array_equal(unit_out, unit_in)
 
 
 @pytest.mark.parametrize("theta_v", [0.0, 30.0, 45.0, 90.0, 180.0, 270.0, -30.0])
 def test_rotate_psf_kernel_matches_dipole_frame_render(theta_v: float) -> None:
     """Rotating a sky-frame DipolePSFModel stamp by +theta_v matches direct detector-frame render."""
-    dip = DipolePSFModel(_make_rotated_obstable(theta_v))
+    dip = DipolePSFModel(_make_seeing_obstable(rotation_deg=theta_v))
     sky_stamp = dip.render(0, PSFGridSpec(shape=(25, 25), pixel_scale=0.2, convolve_pixel=True, rotation=0.0))
     rotated = rotate_psf_kernel(sky_stamp, theta_v)
     det_stamp = dip.render(
