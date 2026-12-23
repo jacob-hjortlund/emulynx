@@ -20,9 +20,20 @@ from lightcurvelynx.survey_info import SurveyInfo
 from emulynx.components import build_component_table
 from emulynx.exceptions import CompatibilityError
 from emulynx.hats_io import angular_separation_arcsec
-from emulynx.images import ImagePlane, SceneGrid, build_scene_grid, compute_scene_reference
+from emulynx.images import (
+    ImagePlane,
+    SceneGrid,
+    build_scene_grid,
+    compute_scene_reference,
+    scene_grid_for,
+    visit_plane_layout,
+)
 from emulynx.images import grid as grid_mod
-from emulynx.sampler import compute_psf_sigma, rotate_tangent_to_frame, sky_to_tangent
+from emulynx.images._resample import LANCZOS3_BORDER_PX
+from emulynx.sampler import KeyedSampler, compute_psf_sigma, rotate_tangent_to_frame, sky_to_tangent
+from emulynx.workspace import SceneContext, Workspace
+
+from .conftest import EllipticalPSFModel
 
 
 def _largest_prime_factor(n: int) -> int:
@@ -338,18 +349,30 @@ def test_build_scene_grid_geometry_fft_smoothness_and_uniform_scale(
 
     max_sigma = float(np.max(compute_psf_sigma(info.obstable, np.arange(len(info.obstable)))))
     psf_support_px = math.ceil(6.0 * max_sigma / 0.2)
+    visit_border_px = grid_mod.MAX_ALARD_LUPTON_HALF_WIDTH_PX + grid_mod.DECORR_BORDER_PX
+    assert visit_border_px == 25
+    assert (grid_mod.CENTER_SLACK_PX, grid_mod.DECORR_BORDER_PX, grid_mod.ASTROMETRIC_MARGIN_PX) == (8, 8, 2)
     x_c, y_c = sky_to_tangent(
         [r["ra"] for r in rows], [r["dec"] for r in rows], grid_none.ra0, grid_none.dec0
     )
     r_comp_px = float(np.max(np.hypot(x_c, y_c))) / 0.2
-    for g, stamp_half in ((grid_none, 0), (grid_63, 31)):
+    for g, cutout_size in ((grid_none, None), (grid_63, 63)):
+        cutout_half_px = (
+            math.ceil(cutout_size / 2) + 1 + grid_mod.CENTER_SLACK_PX if cutout_size is not None else 0
+        )
+        half_native = (
+            math.ceil(math.sqrt(2.0) * (r_comp_px + cutout_half_px + visit_border_px + 1))
+            + LANCZOS3_BORDER_PX
+            + grid_mod.ASTROMETRIC_MARGIN_PX
+            + psf_support_px
+        )
         n_native = g.nx // 2
         assert g.nx == g.ny and g.nx % 2 == 0 and n_native % 2 == 0 and _largest_prime_factor(n_native) <= 5
         assert g.origin_i == -(g.nx // 2) and g.origin_j == -(g.ny // 2)
         ox, oy = g.pixel_to_plane(g.nx // 2, g.ny // 2)
         assert float(ox) == 0.0 and float(oy) == 0.0
-        assert g.pad_native_px == 17 + psf_support_px
-        assert n_native / 2 >= math.sqrt(2.0) * (r_comp_px + stamp_half + 17 + psf_support_px)
+        assert g.pad_native_px == half_native - math.ceil(math.sqrt(2.0) * r_comp_px)
+        assert n_native / 2 >= half_native + 1
     assert grid_63.nx >= grid_none.nx
 
     # Polar scenes (dec = +/-89.99 deg) stay compact, centered, even 5-smooth, and permutation-invariant.
@@ -585,3 +608,223 @@ def test_local_tan_cd_pole_and_invalid_inputs() -> None:
             valid_plane.local_tan_cd(bad, 0.0)  # type: ignore[arg-type]
         with pytest.raises((ValueError, TypeError)):
             valid_plane.local_tan_cd(0.0, bad)  # type: ignore[arg-type]
+
+
+def test_build_scene_grid_cutout_size_and_extra_psf_support(
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+) -> None:
+    """Validate mutual exclusion, cutout_size scaling, and extra_psf_support_px expansion."""
+    info = make_survey_info("lsst", pixel_scale=0.2, seeing=[0.7, 1.1])
+    ct = build_component_table({"obj": make_nested_frame([comp_row(0, 180.0, 0.0)])}, survey_idx=0)
+
+    with pytest.raises(ValueError, match="at most one"):
+        build_scene_grid(ct, info, stamp_size=51, image_cutout_size=51)
+
+    grid_51 = build_scene_grid(ct, info, image_cutout_size=51)
+    grid_102 = build_scene_grid(ct, info, image_cutout_size=102)
+    assert grid_51 == build_scene_grid(ct, info, stamp_size=51)
+    assert grid_102.nx > grid_51.nx
+    assert grid_102.pad_native_px > grid_51.pad_native_px
+
+    grid_extra = build_scene_grid(ct, info, image_cutout_size=51, extra_psf_support_px=40)
+    max_sigma = float(np.max(compute_psf_sigma(info.obstable, np.arange(len(info.obstable)))))
+    gauss_support = math.ceil(6.0 * max_sigma / 0.2)
+    assert gauss_support < 40
+    assert grid_extra.pad_native_px - grid_51.pad_native_px == 40 - gauss_support
+    assert grid_extra.nx > grid_51.nx
+
+    with pytest.raises(ValueError):
+        build_scene_grid(ct, info, extra_psf_support_px=-1)
+    with pytest.raises(TypeError):
+        build_scene_grid(ct, info, extra_psf_support_px=True)
+
+
+@pytest.mark.parametrize("image_cutout_size", [51, 102])
+@pytest.mark.parametrize("psf_kind", ["gaussian", "elliptical"])
+def test_scene_grid_for_uses_work_cutout_size_and_psf_support(
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    image_cutout_size: int,
+    psf_kind: str,
+) -> None:
+    """Verify scene_grid_for delegates work cutout size and PSF max support half-width."""
+    info = make_survey_info("lsst", pixel_scale=0.2, seeing=[0.7, 1.0])
+    ct = build_component_table(
+        {"obj": make_nested_frame([comp_row(0, 180.0, 0.0), comp_row(1, 180.004, -0.003)])},
+        survey_idx=0,
+    )
+    sampler = KeyedSampler(seed=7, survey_name=info.survey_name, obstable=info.obstable)
+    psf_model = None if psf_kind == "gaussian" else EllipticalPSFModel(info.obstable, fixed_half_width=32)
+    work = Workspace(
+        components=ct,
+        survey_info=info,
+        sampler=sampler,
+        stamp_size=51,
+        image_cutout_size=image_cutout_size,
+        scene=SceneContext(scene_id=0, region=(0, 0)),
+        psf=psf_model,
+    )
+    with work._stage_scope(
+        0, object(), reads=frozenset({"components", "psf"}), writes=frozenset(), nested_specs={}
+    ):
+        actual = scene_grid_for(work)
+        expected_extra = work["psf"].max_native_support_half_width() or 0
+    expected = build_scene_grid(
+        ct, info, image_cutout_size=image_cutout_size, extra_psf_support_px=expected_extra
+    )
+    assert actual == expected
+
+
+@pytest.mark.parametrize("rotation", [0.0, 30.0, 45.0, 90.0, -125.0])
+@pytest.mark.parametrize("image_cutout_size", [51, 102])
+@pytest.mark.parametrize("filter_border_px", [17, 25])
+def test_visit_plane_layout_containment_and_lattice_alignment(
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    rotation: float,
+    image_cutout_size: int,
+    filter_border_px: int,
+) -> None:
+    """Verify rotated visit-plane containment in SceneGrid, cutout margin, and shared lattice."""
+    pixel_scale = 0.2
+    obs_df = pd.DataFrame(
+        {
+            "ra": [180.0],
+            "dec": [0.0],
+            "time": [60000.0],
+            "filter": ["r"],
+            "seeing": [0.8],
+        }
+    )
+    info = SurveyInfo(
+        ObsTable(obs_df, pixel_scale=pixel_scale, survey_name="none"),
+        passbands=None,
+        noise_model=None,
+        survey_name="none",
+        validate=False,
+    )
+    sampler = KeyedSampler(seed=11, survey_name=info.survey_name, obstable=info.obstable)
+
+    # Components placed ~1.5 deg off-boresight from the visit pointing (180.0, 0.0).
+    ra_base, dec_base = 181.5, 0.0
+    rows = [
+        comp_row(0, ra_base, dec_base),
+        comp_row(1, ra_base + 0.004, dec_base + 0.003),
+        comp_row(2, ra_base - 0.003, dec_base - 0.005),
+    ]
+    ct = build_component_table({"obj": make_nested_frame(rows)}, survey_idx=0)
+    comp_ra = ct.components["ra"].to_numpy(dtype=np.float64)
+    comp_dec = ct.components["dec"].to_numpy(dtype=np.float64)
+
+    ny, nx, origin_i, origin_j = visit_plane_layout(
+        sampler,
+        0,
+        comp_ra,
+        comp_dec,
+        rotation=rotation,
+        pixel_scale=pixel_scale,
+        image_cutout_size=image_cutout_size,
+        filter_border_px=filter_border_px,
+    )
+    assert all(isinstance(v, int) for v in (ny, nx, origin_i, origin_j))
+    assert ny > 0 and nx > 0
+
+    plane = ImagePlane(
+        np.zeros((ny, nx), dtype=np.float64),
+        None,
+        180.0,
+        0.0,
+        rotation,
+        pixel_scale,
+        origin_i,
+        origin_j,
+        valid_bounds=(filter_border_px, ny - filter_border_px, filter_border_px, nx - filter_border_px),
+    )
+    grid = build_scene_grid(ct, info, image_cutout_size=image_cutout_size)
+
+    # Every visit-plane corner maps strictly inside SceneGrid with >= LANCZOS3_BORDER_PX native px spare.
+    corner_i = np.array([0.0, float(nx - 1), 0.0, float(nx - 1)], dtype=np.float64)
+    corner_j = np.array([0.0, 0.0, float(ny - 1), float(ny - 1)], dtype=np.float64)
+    c_ra, c_dec = plane.pixel_to_sky(corner_i, corner_j)
+    gi, gj = grid.sky_to_pixel(c_ra, c_dec)
+    border_os = LANCZOS3_BORDER_PX * grid.oversampling
+    assert bool(np.all(gi >= border_os))
+    assert bool(np.all(gi <= grid.nx - 1 - border_os))
+    assert bool(np.all(gj >= border_os))
+    assert bool(np.all(gj <= grid.ny - 1 - border_os))
+
+    # Every component has >= ceil(cutout/2) + 1 + CENTER_SLACK_PX valid pixels on all 4 sides.
+    assert plane.valid_bounds is not None
+    j0_v, j1_v, i0_v, i1_v = plane.valid_bounds
+    ci, cj = plane.sky_to_pixel(comp_ra, comp_dec)
+    min_margin = math.ceil(image_cutout_size / 2) + 1 + grid_mod.CENTER_SLACK_PX
+    assert bool(np.all(ci - i0_v >= min_margin))
+    assert bool(np.all((i1_v - 1) - ci >= min_margin))
+    assert bool(np.all(cj - j0_v >= min_margin))
+    assert bool(np.all((j1_v - 1) - cj >= min_margin))
+
+    # Two overlapping scenes sharing the same visit align exactly on the integer visit lattice.
+    if image_cutout_size == 51 and filter_border_px == 25:
+        ra_a, dec_a = np.array([ra_base, ra_base + 0.006]), np.array([dec_base, dec_base - 0.002])
+        ra_b, dec_b = np.array([ra_base, ra_base - 0.005]), np.array([dec_base, dec_base + 0.004])
+        ny_a, nx_a, oi_a, oj_a = visit_plane_layout(
+            sampler,
+            0,
+            ra_a,
+            dec_a,
+            rotation=rotation,
+            pixel_scale=pixel_scale,
+            image_cutout_size=image_cutout_size,
+            filter_border_px=filter_border_px,
+        )
+        ny_b, nx_b, oi_b, oj_b = visit_plane_layout(
+            sampler,
+            0,
+            ra_b,
+            dec_b,
+            rotation=rotation,
+            pixel_scale=pixel_scale,
+            image_cutout_size=image_cutout_size,
+            filter_border_px=filter_border_px,
+        )
+        plane_a = ImagePlane(np.zeros((ny_a, nx_a)), None, 180.0, 0.0, rotation, pixel_scale, oi_a, oj_a)
+        plane_b = ImagePlane(np.zeros((ny_b, nx_b)), None, 180.0, 0.0, rotation, pixel_scale, oi_b, oj_b)
+        ia, ja = plane_a.sky_to_pixel(ra_base, dec_base)
+        ib, jb = plane_b.sky_to_pixel(ra_base, dec_base)
+        assert math.isclose(oi_a + float(ia), oi_b + float(ib), abs_tol=1e-12, rel_tol=0.0)
+        assert math.isclose(oj_a + float(ja), oj_b + float(jb), abs_tol=1e-12, rel_tol=0.0)
+
+    # Validation checks on one parameter combination to keep test fast.
+    if rotation == 0.0 and image_cutout_size == 51 and filter_border_px == 17:
+        for bad_kwargs, exc in (
+            ({"image_cutout_size": 0}, ValueError),
+            ({"image_cutout_size": True}, TypeError),
+            ({"filter_border_px": -1}, ValueError),
+            ({"pixel_scale": 0.0}, ValueError),
+            ({"rotation": math.nan}, ValueError),
+            ({"rotation": math.inf}, ValueError),
+            ({"pixel_scale": 1e-13}, ValueError),
+        ):
+            kw: dict[str, Any] = {
+                "rotation": 0.0,
+                "pixel_scale": pixel_scale,
+                "image_cutout_size": 51,
+                "filter_border_px": 17,
+            }
+            kw.update(bad_kwargs)
+            with pytest.raises(exc):
+                visit_plane_layout(sampler, 0, comp_ra, comp_dec, **kw)
+        with pytest.raises(ValueError, match="at least one"):
+            visit_plane_layout(
+                sampler,
+                0,
+                np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                rotation=0.0,
+                pixel_scale=pixel_scale,
+                image_cutout_size=51,
+                filter_border_px=17,
+            )

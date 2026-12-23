@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from .grid import SceneGrid as SceneGrid
     from .grid import build_scene_grid as build_scene_grid
     from .grid import compute_scene_reference as compute_scene_reference
+    from .grid import scene_grid_for as scene_grid_for
+    from .grid import visit_plane_layout as visit_plane_layout
     from .noise import SCIENCE_NOISE_STREAM as SCIENCE_NOISE_STREAM
     from .noise import TEMPLATE_NOISE_STREAM as TEMPLATE_NOISE_STREAM
     from .noise import check_pixel_variance_compatibility as check_pixel_variance_compatibility
@@ -72,8 +74,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "render_native_psf_stamp": (".psf", "render_native_psf_stamp"),
     "rotate_psf_kernel": (".psf", "rotate_psf_kernel"),
     "rotate_tangent_to_frame": (".astrometry", "rotate_tangent_to_frame"),
+    "scene_grid_for": (".grid", "scene_grid_for"),
     "visit_background_variance": (".noise", "visit_background_variance"),
     "visit_pixel_variance": (".noise", "visit_pixel_variance"),
+    "visit_plane_layout": (".grid", "visit_plane_layout"),
 }
 
 __all__: list[str] = sorted(_LAZY_EXPORTS)

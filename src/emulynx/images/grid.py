@@ -24,6 +24,7 @@ from ..hats_io import (
     canonicalize_sky_coords,
 )
 from ..sampler import (
+    _MAX_LATTICE_COORD,
     _RAD_PER_ARCSEC,
     _read_obstable_positive_floats,
     compute_psf_sigma,
@@ -32,8 +33,16 @@ from ..sampler import (
     tangent_to_sky,
 )
 from ..stages import _unique_obstable_filters
+from ._resample import LANCZOS3_BORDER_PX
+
+if TYPE_CHECKING:
+    from ..sampler import KeyedSampler
+    from ..workspace import Workspace
 
 __all__ = [
+    "ASTROMETRIC_MARGIN_PX",
+    "CENTER_SLACK_PX",
+    "DECORR_BORDER_PX",
     "MAX_ALARD_LUPTON_HALF_WIDTH_PX",
     "PSF_SUPPORT_SIGMA_MULTIPLIER",
     "SCENE_OVERSAMPLING",
@@ -41,10 +50,21 @@ __all__ = [
     "SceneGrid",
     "build_scene_grid",
     "compute_scene_reference",
+    "scene_grid_for",
+    "visit_plane_layout",
 ]
 
 MAX_ALARD_LUPTON_HALF_WIDTH_PX: int = 17
 """Maximum Alard-Lupton convolution kernel half-width [native pixels] (up to 35 px)."""
+
+CENTER_SLACK_PX: int = 8
+"""Extra slack margin [native pixels] around each component cutout center."""
+
+DECORR_BORDER_PX: int = 8
+"""Boundary margin [native pixels] reserved for Fourier noise decorrelation."""
+
+ASTROMETRIC_MARGIN_PX: int = 2
+"""Margin [native pixels] reserved for per-visit astrometric error displacement."""
 
 SCENE_OVERSAMPLING: int = 2
 """Oversampling factor of the north-up scene grid relative to native pixel scale."""
@@ -626,18 +646,99 @@ def _survey_grid_summary(obstable: ObsTable, *, survey_name: str) -> tuple[float
     return pixel_scale, max_sigma
 
 
+def visit_plane_layout(
+    sampler: KeyedSampler,
+    obs_idx: int,
+    comp_ra: NDArray[np.float64],
+    comp_dec: NDArray[np.float64],
+    *,
+    rotation: float,
+    pixel_scale: float,
+    image_cutout_size: int,
+    filter_border_px: int,
+) -> tuple[int, int, int, int]:
+    """Compute the visit-lattice bounding rectangle ``(ny, nx, origin_i, origin_j)`` for a scene.
+
+    All scenes sharing a visit land on the exact same integer pixel lattice anchored at
+    the visit pointing with orientation ``rotation`` (East of North). Each component sits
+    at least ``ceil(image_cutout_size / 2) + 1 + CENTER_SLACK_PX`` native pixels inside
+    ``valid_bounds`` after insetting by ``filter_border_px`` on every side.
+
+    Parameters
+    ----------
+    sampler : KeyedSampler
+        Sampler supplying visit pointing coordinates via ``sky_to_tangent``.
+    obs_idx : int
+        Visit index into ``sampler``'s attached ``ObsTable``.
+    comp_ra, comp_dec : numpy.ndarray of float64
+        Non-empty sky coordinates [deg] of active scene components.
+    rotation : float
+        East-of-North visit frame rotation angle [deg].
+    pixel_scale : float
+        Uniform strictly positive native pixel scale [arcsec / pixel].
+    image_cutout_size : int
+        Square image cutout width [native pixels] (``>= 1``).
+    filter_border_px : int
+        Kernel/decorrelation border margin [native pixels] (``>= 0``).
+
+    Returns
+    -------
+    ny, nx, origin_i, origin_j : tuple of (int, int, int, int)
+        Visit-plane array shape ``(ny, nx)`` and integer lattice origin offsets
+        ``(origin_i, origin_j)`` [native pixels].
+
+    Raises
+    ------
+    ValueError, TypeError
+        If scalar parameters are invalid or boolean, component arrays are empty or
+        have mismatched Series indexes, or projected pixel coordinates are non-finite
+        or exceed ``_MAX_LATTICE_COORD``.
+    """
+    cutout_sz = require_int(image_cutout_size, name="image_cutout_size", min_val=1)
+    border_px = require_int(filter_border_px, name="filter_border_px", min_val=0)
+    scale = require_float(pixel_scale, name="pixel_scale", min_val=0.0, strict_min=True)
+    rot = require_float(rotation, name="rotation")
+    _check_series_index_match(comp_ra, comp_dec)
+    x_e, y_n = sampler.sky_to_tangent(comp_ra, comp_dec, obs_idx)
+    if x_e.size == 0:
+        raise ValueError("visit_plane_layout requires at least one component.")
+    x_f, y_f = rotate_tangent_to_frame(x_e, y_n, rot)
+    i_b = x_f / scale
+    j_b = y_f / scale
+    if not (
+        bool(np.all(np.isfinite(i_b)))
+        and bool(np.all(np.isfinite(j_b)))
+        and float(np.max(np.abs(i_b))) <= _MAX_LATTICE_COORD
+        and float(np.max(np.abs(j_b))) <= _MAX_LATTICE_COORD
+    ):
+        raise ValueError("Visit pixel coordinates are non-finite or exceed safe lattice range.")
+
+    pad = math.ceil(cutout_sz / 2) + 1 + CENTER_SLACK_PX + border_px
+    origin_i = math.floor(float(np.min(i_b))) - pad
+    origin_j = math.floor(float(np.min(j_b))) - pad
+    i_max = math.ceil(float(np.max(i_b))) + pad
+    j_max = math.ceil(float(np.max(j_b))) + pad
+    return (j_max - origin_j + 1, i_max - origin_i + 1, origin_i, origin_j)
+
+
 def build_scene_grid(
     components: ComponentTable,
     survey_info: SurveyInfo,
     *,
     stamp_size: int | None = None,
+    image_cutout_size: int | None = None,
+    extra_psf_support_px: int = 0,
 ) -> SceneGrid:
     """Build the deterministic north-up 2x-oversampled ``SceneGrid`` for a scene.
 
-    Uses ``SCENE_OVERSAMPLING = 2``, ``MAX_ALARD_LUPTON_HALF_WIDTH_PX = 17``,
-    ``PSF_SUPPORT_SIGMA_MULTIPLIER = 6.0``, and
-    ``n_native = 2 * scipy.fft.next_fast_len(half_native + 1, real=True)`` so
-    the grid is even, 5-smooth, and centers ``(0, 0)`` at ``(ny // 2, nx // 2)``.
+    Uses ``SCENE_OVERSAMPLING = 2``, ``visit_border_px = MAX_ALARD_LUPTON_HALF_WIDTH_PX +
+    DECORR_BORDER_PX``, ``cutout_half_px = ceil(cutout_size / 2) + 1 + CENTER_SLACK_PX``
+    (or ``0`` when neither cutout argument is given),
+    ``psf_support_px = max(ceil(6.0 * max_psf_sigma / pixel_scale), extra_psf_support_px)``,
+    ``half_native = ceil(sqrt(2) * (r_comp_px + cutout_half_px + visit_border_px + 1)) +
+    LANCZOS3_BORDER_PX + ASTROMETRIC_MARGIN_PX + psf_support_px``,
+    and ``n_native = 2 * scipy.fft.next_fast_len(half_native + 1, real=True)`` so the
+    grid is even, 5-smooth, and centers ``(0, 0)`` at ``(ny // 2, nx // 2)``.
 
     Parameters
     ----------
@@ -648,7 +749,14 @@ def build_scene_grid(
         ``survey_info.obstable`` is assumed immutable after first use (matching ``KeyedSampler``);
         the memoized summary is keyed weakly on ``obstable`` and invalidated only if its length changes.
     stamp_size : int or None, optional
-        Output stamp width [native pixels], or ``None`` for zero stamp margin.
+        Output stamp width [native pixels], or ``None``. Mutually exclusive with
+        ``image_cutout_size``.
+    image_cutout_size : int or None, optional
+        Effective image synthesis cutout width [native pixels], or ``None``. Mutually
+        exclusive with ``stamp_size``.
+    extra_psf_support_px : int, optional
+        Lower bound on PSF support half-width [native pixels] (e.g., from an anisotropic
+        or empirical PSF model), defaulting to ``0``.
 
     Returns
     -------
@@ -658,13 +766,22 @@ def build_scene_grid(
     Raises
     ------
     ValueError, TypeError
-        If ``components.components`` is empty or ``stamp_size`` is not a positive integer.
+        If ``components.components`` is empty, both ``stamp_size`` and ``image_cutout_size``
+        are supplied, the cutout size is not a positive integer, or
+        ``extra_psf_support_px`` is negative or non-integer.
     CompatibilityError
         If ``survey_info.obstable`` lacks valid uniform ``pixel_scale`` or PSF metadata.
     """
-    resolved_stamp_size = (
-        None if stamp_size is None else require_int(stamp_size, name="stamp_size", min_val=1)
-    )
+    if stamp_size is not None and image_cutout_size is not None:
+        raise ValueError("Specify at most one of 'stamp_size' or 'image_cutout_size'.")
+    if stamp_size is not None:
+        resolved_cutout_size: int | None = require_int(stamp_size, name="stamp_size", min_val=1)
+    elif image_cutout_size is not None:
+        resolved_cutout_size = require_int(image_cutout_size, name="image_cutout_size", min_val=1)
+    else:
+        resolved_cutout_size = None
+    extra_psf = require_int(extra_psf_support_px, name="extra_psf_support_px", min_val=0)
+
     ra_col = components.components["ra"].to_numpy(dtype=np.float64)
     dec_col = components.components["dec"].to_numpy(dtype=np.float64)
     ra0, dec0 = compute_scene_reference(ra_col, dec_col)
@@ -673,12 +790,54 @@ def build_scene_grid(
     )
     x_comp, y_comp = sky_to_tangent(ra_col, dec_col, ra0, dec0)
     r_comp_px = float(np.max(np.hypot(x_comp, y_comp))) / pixel_scale
-    psf_support_px = math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * max_psf_sigma / pixel_scale)
-    stamp_half_px = (resolved_stamp_size // 2) if resolved_stamp_size is not None else 0
-    pad_native_px = MAX_ALARD_LUPTON_HALF_WIDTH_PX + psf_support_px
-    half_native = math.ceil(math.sqrt(2.0) * (r_comp_px + stamp_half_px + pad_native_px))
+    psf_support_px = max(math.ceil(PSF_SUPPORT_SIGMA_MULTIPLIER * max_psf_sigma / pixel_scale), extra_psf)
+    cutout_half_px = (
+        math.ceil(resolved_cutout_size / 2) + 1 + CENTER_SLACK_PX if resolved_cutout_size is not None else 0
+    )
+    visit_border_px = MAX_ALARD_LUPTON_HALF_WIDTH_PX + DECORR_BORDER_PX
+    half_native = (
+        math.ceil(math.sqrt(2.0) * (r_comp_px + cutout_half_px + visit_border_px + 1))
+        + LANCZOS3_BORDER_PX
+        + ASTROMETRIC_MARGIN_PX
+        + psf_support_px
+    )
+    pad_native_px = half_native - math.ceil(math.sqrt(2.0) * r_comp_px)
     n_native = 2 * int(fft.next_fast_len(half_native + 1, real=True))
     nx = ny = SCENE_OVERSAMPLING * n_native
     return SceneGrid(
         ra0, dec0, pixel_scale, SCENE_OVERSAMPLING, nx, ny, -(nx // 2), -(ny // 2), pad_native_px
+    )
+
+
+def scene_grid_for(work: Workspace) -> SceneGrid:
+    """Build the canonical ``SceneGrid`` for the active workspace scene.
+
+    Reads ``work["components"]``, ``work.survey_info``, ``work.image_cutout_size``, and
+    ``work["psf"].max_native_support_half_width() or 0`` and delegates to
+    :func:`build_scene_grid`.
+
+    Parameters
+    ----------
+    work : Workspace
+        Active stage workspace providing ``components`` and ``psf`` products.
+
+    Returns
+    -------
+    SceneGrid
+        Square, even, 5-smooth north-up oversampled scene grid matching the workspace
+        cutout width and PSF support bound.
+
+    Raises
+    ------
+    WorkspaceAccessError
+        If called outside a stage scope that declares reads on ``"components"`` and ``"psf"``.
+    ValueError, TypeError, CompatibilityError
+        Propagated from :func:`build_scene_grid` if workspace inputs are invalid.
+    """
+    extra_psf = work["psf"].max_native_support_half_width() or 0
+    return build_scene_grid(
+        work["components"],
+        work.survey_info,
+        image_cutout_size=work.image_cutout_size,
+        extra_psf_support_px=extra_psf,
     )
