@@ -12,7 +12,7 @@ from numpy.typing import NDArray
 
 from .._validation import require_bool, require_float, require_int
 from ..sampler import rotate_tangent_to_frame, sky_to_tangent, tangent_to_sky
-from ..stages import ProductSpec, ScienceAndDifferenceStage, StageScope, _validate_obstable_float_col
+from ..stages import ProductSpec, ScienceAndDifferenceStage, StageScope
 from ._diffim import fit_alard_lupton_kernel, subtract_and_decorrelate
 from ._resample import lanczos3_resample, lanczos3_resample_with_variance
 from ._scene_index import PointSourceTriples, index_scene_point_sources
@@ -45,9 +45,9 @@ _MAX_ALARD_KERNEL_SIZE: int = 2 * MAX_ALARD_LUPTON_HALF_WIDTH_PX + 1
 _MAX_FLUX_SCALE_ERROR: float = 0.1
 
 
-def _validate_odd_int(val: Any, *, name: str, min_val: int, max_val: int | None = None) -> int:
-    """Validate a strict non-boolean odd integer within optional inclusive bounds."""
-    ival = require_int(val, name=name, min_val=min_val, max_val=max_val)
+def _validate_kernel_size(val: Any, *, name: str, min_val: int) -> int:
+    """Validate a strict odd Alard-Lupton kernel size in ``[min_val, _MAX_ALARD_KERNEL_SIZE]``."""
+    ival = require_int(val, name=name, min_val=min_val, max_val=_MAX_ALARD_KERNEL_SIZE)
     if ival % 2 == 0:
         raise ValueError(f"{name} must be odd, got {ival}.")
     return ival
@@ -250,12 +250,8 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
         deg_tuple, sig_tuple, beta = _validate_alard_sequences(
             alard_deg_gauss, alard_sig_gauss, alard_gauss_beta
         )
-        kmin = _validate_odd_int(
-            kernel_size_min, name="kernel_size_min", min_val=3, max_val=_MAX_ALARD_KERNEL_SIZE
-        )
-        kmax = _validate_odd_int(
-            kernel_size_max, name="kernel_size_max", min_val=kmin, max_val=_MAX_ALARD_KERNEL_SIZE
-        )
+        kmin = _validate_kernel_size(kernel_size_min, name="kernel_size_min", min_val=3)
+        kmax = _validate_kernel_size(kernel_size_max, name="kernel_size_max", min_val=kmin)
         self._alard_deg_gauss: tuple[int, ...] = deg_tuple
         self._alard_sig_gauss: tuple[float, ...] = sig_tuple
         self._alard_gauss_beta: float = beta
@@ -354,7 +350,7 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
         group_cols: Mapping[str, str] | None = None,
         class_labels: Sequence[str] | None = None,
     ) -> None:
-        """Validate uniform pixel scale, pointing columns, optional rotation, and pixel variance.
+        """Validate uniform pixel scale, PSF metadata, and pixel variance compatibility.
 
         Parameters
         ----------
@@ -372,19 +368,14 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
         Raises
         ------
         CompatibilityError
-            If ``survey_info.obstable`` is empty, lacks uniform ``pixel_scale``, valid
-            PSF width metadata, finite ``ra`` / in-range ``dec``, optional finite
-            ``rotation``, or valid strictly positive pixel background variance metadata.
+            If ``survey_info.obstable`` is empty, lacks uniform ``pixel_scale``, lacks
+            valid PSF width metadata, or lacks valid strictly positive pixel background
+            variance metadata.
         """
         _ = (stamp_size, output_path, group_cols, class_labels)
         obstable = survey_info.obstable
         survey_name = survey_info.survey_name
         _survey_grid_summary(obstable, survey_name=survey_name)
-        _validate_obstable_float_col(obstable, "ra", survey_name=survey_name, required=True)
-        _validate_obstable_float_col(
-            obstable, "dec", survey_name=survey_name, required=True, min_val=-90.0, max_val=90.0
-        )
-        _validate_obstable_float_col(obstable, "rotation", survey_name=survey_name, required=False)
         check_pixel_variance_compatibility(obstable, survey_name=survey_name)
 
     def _select_and_fit_kernel(
@@ -423,8 +414,6 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
         self, work: Workspace, obs_idx: int, scene_grid: SceneGrid, pixel_scale: float
     ) -> tuple[tuple[float, float], float]:
         """Draw keyed science astrometric and multiplicative flux-scale errors at scene center."""
-        if self._astrometric_error == 0.0 and self._flux_scale_error == 0.0:
-            return (0.0, 0.0), 1.0
         base_args = (work.sampler, obs_idx, scene_grid.ra0, scene_grid.dec0)
         if self._astrometric_error == 0.0:
             err_sci = (0.0, 0.0)

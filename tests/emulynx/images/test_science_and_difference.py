@@ -42,46 +42,9 @@ from .conftest import (
     FakeStaticLightPlane,
     NoisyEstimatedPSFModel,
     _render_gaussian_psf,
+    make_noise_obstable,
     make_survey_from_obstable,
 )
-
-
-def _obs(
-    *,
-    ra: float | list[float] = 180.0,
-    dec: float | list[float] = 0.0,
-    seeing: float | list[float] = 0.8,
-    times: float | list[float] = 60000.0,
-    rotation: float | list[float] | None = None,
-    pixel_scale: float | list[float] = 0.2,
-    zp: float = 2.0,
-    sky_bg_e: float = 100.0,
-    read_noise: float = 5.0,
-) -> ObsTable:
-    """Build an ``ObsTable`` with valid pixel-variance metadata for stage tests."""
-    n = max((len(v) for v in (ra, dec, seeing, times, rotation) if isinstance(v, list)), default=1)
-
-    def _exp(v: Any) -> list[Any]:
-        return v if isinstance(v, list) else [v] * n
-
-    data: dict[str, Any] = {
-        "ra": _exp(ra),
-        "dec": _exp(dec),
-        "seeing": _exp(seeing),
-        "filter": ["r"] * n,
-        "time": _exp(times),
-        "zp": [zp] * n,
-        "sky_bg_e": [sky_bg_e] * n,
-        "read_noise": [read_noise] * n,
-        "dark_current": [0.0] * n,
-        "exptime": [30.0] * n,
-    }
-    if rotation is not None:
-        data["rotation"] = _exp(rotation)
-    if isinstance(pixel_scale, list):
-        data["pixel_scale"] = pixel_scale
-        return ObsTable(pd.DataFrame(data), survey_name="img_test", radius=1.75)
-    return ObsTable(pd.DataFrame(data), survey_name="img_test", radius=1.75, pixel_scale=pixel_scale)
 
 
 def _galaxy(
@@ -189,15 +152,14 @@ class _Env:
         seed: int = 11,
     ) -> tuple[SceneGrid, Workspace, Any]:
         """Build a multi-visit galaxy workspace with unit-gain sky-dominated noise."""
-        n = len(seeing)
-        obs = _obs(
-            ra=list(ra) if ra is not None else [180.0] * n,
-            dec=list(dec) if dec is not None else [0.0] * n,
-            seeing=list(seeing),
-            times=[60000.0 + i for i in range(n)],
-            rotation=list(rot),
+        obs = make_noise_obstable(
+            ra=ra if ra is not None else 180.0,
+            dec=dec if dec is not None else 0.0,
+            seeing=seeing,
+            rotation=rot,
             zp=1.0,
             read_noise=0.0,
+            dark_current=0.0,
         )
         info = make_survey_from_obstable(obs)
         if comp is None:
@@ -208,20 +170,20 @@ class _Env:
         sl = _galaxy(grid, sigma=sigma, peak=peak, center=center)
         return grid, self.seed(info, comp, psf=psf, sl=sl, seed=seed), psf
 
-    def set_visit(self, work: Workspace, obs_idx: int, rot: float | None = None) -> None:
-        """Activate ``VisitContext`` for ``obs_idx`` using obs metadata and optional rotation."""
+    def set_visit(self, work: Workspace, obs_idx: int) -> None:
+        """Activate ``VisitContext`` for ``obs_idx`` using obs metadata and rotation."""
         obs = work.survey_info.obstable
         raw_ps = obs["pixel_scale"]
         ps = float(raw_ps) if isinstance(raw_ps, int | float | np.floating) else float(raw_ps.iloc[obs_idx])
-        r = (float(obs["rotation"].iloc[obs_idx]) if "rotation" in obs else 0.0) if rot is None else rot
+        r = float(obs["rotation"].iloc[obs_idx]) if "rotation" in obs else 0.0
         vc = VisitContext(
             obs_idx, float(obs["time"].iloc[obs_idx]), str(obs["filter"].iloc[obs_idx]), ps, r, None, None
         )
         work._set_visit(vc)
 
-    def tmpl(self, work: Workspace, obs_idx: int = 0) -> Template:
-        """Build a north-up ``PerfectTemplates`` product for ``obs_idx``."""
-        self.set_visit(work, obs_idx, 0.0)
+    def tmpl(self, work: Workspace) -> Template:
+        """Build a north-up ``PerfectTemplates`` product for visit 0."""
+        self.set_visit(work, 0)
         self.run_stage(work, PerfectTemplates(), stage_idx=2)
         t = _read_product(work, "template")
         assert isinstance(t, Template)
@@ -235,10 +197,9 @@ class _Env:
         *,
         tstage: Stage | None = None,
         tmpl: Any = ...,
-        rot: float | None = None,
     ) -> tuple[ImagePlane | None, ImagePlane | None, ImagePlane | None]:
         """Run optional template stage/override and ``ScienceAndDifference`` for one visit."""
-        self.set_visit(work, obs_idx, rot)
+        self.set_visit(work, obs_idx)
         if tmpl is not ...:
             _write_product(work, 2, "template", tmpl)
         elif tstage is not None:
@@ -298,6 +259,13 @@ def test_default_neutral_configuration_and_readonly_properties() -> None:
     )
     assert (arr.alard_deg_gauss, arr.alard_sig_gauss, arr.alard_gauss_beta) == ((2,), (1.0,), 1.0)
     assert ScienceAndDifference(alard_sig_gauss=np.array([0.7, 1.5, 3.0])).alard_sig_gauss == (0.7, 1.5, 3.0)
+    for raw_flag, expected in ((np.bool_(True), True), (np.bool_(False), False)):
+        np_stage = ScienceAndDifference(
+            do_decorrelation=raw_flag,  # type: ignore[arg-type]
+            match_estimated_psf=raw_flag,  # type: ignore[arg-type]
+        )
+        assert type(np_stage.do_decorrelation) is bool and np_stage.do_decorrelation is expected
+        assert type(np_stage.match_estimated_psf) is bool and np_stage.match_estimated_psf is expected
     with pytest.raises(AttributeError):
         s.do_decorrelation = True  # type: ignore[misc]
     with pytest.raises(ValueError, match="kernel_size_min"):
@@ -332,8 +300,14 @@ def test_default_neutral_configuration_and_readonly_properties() -> None:
         ({"flux_scale_error": -0.01}, ValueError),
         ({"flux_scale_error": 0.11}, ValueError),
         ({"cell_size_px": 0}, ValueError),
-        ({"do_decorrelation": np.bool_(True)}, TypeError),
+        ({"do_decorrelation": 1}, TypeError),
+        ({"do_decorrelation": 0}, TypeError),
+        ({"do_decorrelation": "true"}, TypeError),
+        ({"do_decorrelation": None}, TypeError),
+        ({"match_estimated_psf": 1}, TypeError),
         ({"match_estimated_psf": 0}, TypeError),
+        ({"match_estimated_psf": "true"}, TypeError),
+        ({"match_estimated_psf": None}, TypeError),
     ],
 )
 def test_parameter_validation_rejects_invalid_inputs(
@@ -344,30 +318,31 @@ def test_parameter_validation_rejects_invalid_inputs(
         ScienceAndDifference(**kwargs)
 
 
-def test_check_compatibility_validates_grid_pointing_rotation_and_pixel_variance() -> None:
-    """``check_compatibility`` enforces uniform pixel scale, ra/dec, optional rotation, and noise metadata."""
+def test_check_compatibility_validates_grid_psf_and_pixel_variance() -> None:
+    """``check_compatibility`` enforces uniform pixel scale, PSF metadata, and pixel variance."""
     stage = ScienceAndDifference()
-    stage.check_compatibility(make_survey_from_obstable(_obs()))
-    stage.check_compatibility(make_survey_from_obstable(_obs(rotation=25.0)))
+    stage.check_compatibility(make_survey_from_obstable(make_noise_obstable()))
+    stage.check_compatibility(make_survey_from_obstable(make_noise_obstable(rotation=25.0)))
     with pytest.raises(CompatibilityError, match="uniform"):
-        stage.check_compatibility(make_survey_from_obstable(_obs(ra=[180.0, 180.0], pixel_scale=[0.2, 0.25])))
-    for col, val, pat in (("ra", None, "ra"), ("ra", float("inf"), "ra"), ("dec", 95.0, "dec")):
-        bad = _obs()
-        bad._table = bad._table.drop(columns=[col]) if val is None else bad._table.assign(**{col: val})
-        with pytest.raises(CompatibilityError, match=pat):
-            stage.check_compatibility(make_survey_from_obstable(bad))
-    with pytest.raises(CompatibilityError, match="rotation"):
-        stage.check_compatibility(make_survey_from_obstable(_obs(rotation=float("nan"))))
+        stage.check_compatibility(
+            make_survey_from_obstable(make_noise_obstable(ra=[180.0, 180.0], pixel_scale=[0.2, 0.25]))
+        )
+    no_psf = make_noise_obstable()
+    no_psf._table = no_psf._table.drop(columns=["seeing", "psf_footprint"])
+    with pytest.raises(CompatibilityError, match="PSF metadata"):
+        stage.check_compatibility(make_survey_from_obstable(no_psf))
     df = pd.DataFrame({"ra": [180.0], "dec": [0.0], "seeing": [0.8], "filter": ["r"], "time": [60000.0]})
     with pytest.raises(CompatibilityError, match="pixel variance"):
         stage.check_compatibility(make_survey_from_obstable(ObsTable(df, pixel_scale=0.2)))
     with pytest.raises(CompatibilityError, match="non-positive"):
-        stage.check_compatibility(make_survey_from_obstable(_obs(sky_bg_e=0.0, read_noise=0.0)))
+        stage.check_compatibility(
+            make_survey_from_obstable(make_noise_obstable(sky_bg_e=0.0, read_noise=0.0, dark_current=0.0))
+        )
 
 
 def test_template_none_writes_none(env: _Env) -> None:
     """``template is None`` short-circuits all three output products to ``None``."""
-    work = env.seed(make_survey_from_obstable(_obs()), env.comps())
+    work = env.seed(make_survey_from_obstable(make_noise_obstable()), env.comps())
     assert env.run(work, ScienceAndDifference(), 0, tmpl=None) == (None, None, None)
 
 
@@ -387,7 +362,7 @@ def test_output_planes_aligned_constant_bounds_and_stateless_caching(
 
     monkeypatch.setattr(_sci_stage_mod, "index_scene_point_sources", _spy_idx)
 
-    obs = _obs(ra=[180.0] * 3, dec=[0.0] * 3, seeing=[0.6, 0.7, 1.8], times=[60000.0, 60001.0, 60002.0])
+    obs = make_noise_obstable(seeing=[0.6, 0.7, 1.8])
     comp1 = env.comps(lc=[env.obs_dict(obs_idx=i, mjd=60000.0 + i, flux=100.0, band="r") for i in range(3)])
     work1 = env.seed(make_survey_from_obstable(obs), comp1, psf=GaussianPSFModel(obs))
     s_nodec, s_est = ScienceAndDifference(), ScienceAndDifference(match_estimated_psf=True)
@@ -406,7 +381,7 @@ def test_output_planes_aligned_constant_bounds_and_stateless_caching(
     assert fit_log[-1][2].shape == (25, 25)
 
     # Reuse the same stage instance on a second point-source-only scene (static_light=None).
-    info2 = make_survey_from_obstable(_obs(ra=120.0, dec=-20.0, seeing=0.9))
+    info2 = make_survey_from_obstable(make_noise_obstable(ra=120.0, dec=-20.0, seeing=0.9))
     work2 = env.seed(info2, env.comps(ra=120.0, dec=-20.0), seed=29)
     sci_s2, _, _ = _assert_aligned(*env.run(work2, s_nodec, 0, tstage=PerfectTemplates()), 17)
     cache2 = _read_product(work2, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT)
@@ -441,7 +416,7 @@ def test_offset_template_frame_and_err_tmpl(env: _Env) -> None:
 
 def test_pipeline_emulator_wires_private_scene_cache_and_on_demand_outputs(env: _Env) -> None:
     """``PipelineEmulator`` accepts ``ScienceAndDifference`` and registers its private scene cache."""
-    obs = _obs(ra=[180.0, 180.0], dec=[0.0, 0.0], seeing=[0.8, 0.9], times=[60000.0, 60001.0])
+    obs = make_noise_obstable(seeing=[0.8, 0.9])
     info = make_survey_from_obstable(obs)
     comp = env.comps(
         lc=[env.obs_dict(obs_idx=i, mjd=60000.0 + i, flux=100.0 * (i + 1), band="r") for i in range(2)]
@@ -484,9 +459,7 @@ def test_static_galaxy_noise_free_subtraction_aligned_and_rotated(
 
         monkeypatch.setattr(_sci_stage_mod, "rotate_psf_kernel", _forbid)
     _, work, _ = env.galaxy_scene(seeing=(0.8, 1.1), rot=(0.0, rot_deg), psf_fn=GaussianPSFModel)
-    sci, _, diff = _assert_aligned(
-        *env.run(work, ScienceAndDifference(), 1, tmpl=env.tmpl(work), rot=rot_deg), 17
-    )
+    sci, _, diff = _assert_aligned(*env.run(work, ScienceAndDifference(), 1, tmpl=env.tmpl(work)), 17)
     assert sci.variance is not None and sci.bg_variance == pytest.approx(100.0)
     assert float(np.max(sci.variance)) > 1e4
     sl_j, sl_i = diff.valid_slices
@@ -502,11 +475,11 @@ def test_warped_template_variance_and_decorrelation_parseval(
     s_dec = ScienceAndDifference(do_decorrelation=True, flux_scale_error=0.05)
     s_raw = ScienceAndDifference(do_decorrelation=False, flux_scale_error=0.05)
     sci, wt, diff = _assert_aligned(
-        *env.run(work, s_dec, 1, tstage=CoaddTemplates(min_visits=1), rot=35.0), 17 + DECORR_BORDER_PX
+        *env.run(work, s_dec, 1, tstage=CoaddTemplates(min_visits=1)), 17 + DECORR_BORDER_PX
     )
     coadd_tmpl = _read_product(work, "template")
     assert isinstance(coadd_tmpl, Template) and coadd_tmpl.mean_variance > 0.0
-    sci_raw, _, diff_raw = _assert_aligned(*env.run(work, s_raw, 1, tmpl=coadd_tmpl, rot=35.0), 17)
+    sci_raw, _, diff_raw = _assert_aligned(*env.run(work, s_raw, 1, tmpl=coadd_tmpl), 17)
     assert wt.variance is not None and diff.variance is not None and sci.bg_variance is not None
     assert diff.bg_variance is not None and wt.bg_variance == pytest.approx(
         coadd_tmpl.mean_variance, rel=1e-12
@@ -533,7 +506,7 @@ def test_warped_template_variance_and_decorrelation_parseval(
 
     _, work_p, _ = env.galaxy_scene(seeing=(0.8, 0.9), rot=(0.0, 35.0), sigma=0.25, peak=1e6)
     sci_p, wt_p, diff_p = _assert_aligned(
-        *env.run(work_p, s_dec, 1, tstage=PerfectTemplates(), rot=35.0), 17 + DECORR_BORDER_PX
+        *env.run(work_p, s_dec, 1, tstage=PerfectTemplates()), 17 + DECORR_BORDER_PX
     )
     assert wt_p.variance is not None and diff_p.variance is not None and sci_p.variance is not None
     np.testing.assert_array_equal(wt_p.variance, 0.0)
@@ -613,7 +586,7 @@ def test_dipole_psf_rotation_subtraction(
     )
     tmpl = env.tmpl(work)
     assert float(np.min(tmpl.psf.kernel)) < 0.0
-    sci, _, diff = _assert_aligned(*env.run(work, ScienceAndDifference(), 1, tmpl=tmpl, rot=rot_deg), 17)
+    sci, _, diff = _assert_aligned(*env.run(work, ScienceAndDifference(), 1, tmpl=tmpl), 17)
     sl_j, sl_i = diff.valid_slices
     assert float(np.max(np.abs(diff.data[sl_j, sl_i]))) / float(np.max(sci.data[sl_j, sl_i])) < max_tol
 
@@ -633,10 +606,10 @@ def test_dual_psf_pair_selection_spy_and_residuals(monkeypatch: pytest.MonkeyPat
     tmpl = env.tmpl(work)
     assert tmpl.true_psf is not None and dual.max_native_support_half_width() == 12
     sci_t, wt_t, diff_t = _assert_aligned(
-        *env.run(work, ScienceAndDifference(match_estimated_psf=False), 1, tmpl=tmpl, rot=30.0), 17
+        *env.run(work, ScienceAndDifference(match_estimated_psf=False), 1, tmpl=tmpl), 17
     )
     sci_e, wt_e, diff_e = _assert_aligned(
-        *env.run(work, ScienceAndDifference(match_estimated_psf=True), 1, tmpl=tmpl, rot=30.0), 17
+        *env.run(work, ScienceAndDifference(match_estimated_psf=True), 1, tmpl=tmpl), 17
     )
     np.testing.assert_array_equal(sci_t.data, sci_e.data)
     np.testing.assert_array_equal(wt_t.data, wt_e.data)
