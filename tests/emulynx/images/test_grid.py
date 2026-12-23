@@ -25,6 +25,7 @@ from emulynx.images import (
     SceneGrid,
     build_scene_grid,
     compute_scene_reference,
+    draw_visit_pixel_noise,
     scene_grid_for,
     visit_plane_layout,
 )
@@ -678,22 +679,14 @@ def test_scene_grid_for_uses_work_cutout_size_and_psf_support(
     assert actual == expected
 
 
-@pytest.mark.parametrize("rotation", [0.0, 30.0, 45.0, 90.0, -125.0])
-@pytest.mark.parametrize("image_cutout_size", [51, 102])
-@pytest.mark.parametrize("filter_border_px", [17, 25])
-def test_visit_plane_layout_containment_and_lattice_alignment(
-    make_nested_frame: Callable[..., Any],
-    comp_row: Callable[..., dict[str, Any]],
-    rotation: float,
-    image_cutout_size: int,
-    filter_border_px: int,
-) -> None:
-    """Verify rotated visit-plane containment in SceneGrid, cutout margin, and shared lattice."""
-    pixel_scale = 0.2
+def _make_visit_info_and_sampler(
+    ra: float, dec: float, *, pixel_scale: float = 0.2
+) -> tuple[SurveyInfo, KeyedSampler]:
+    """Build a single-visit SurveyInfo and KeyedSampler pointing at ``(ra, dec)``."""
     obs_df = pd.DataFrame(
         {
-            "ra": [180.0],
-            "dec": [0.0],
+            "ra": [ra],
+            "dec": [dec],
             "time": [60000.0],
             "filter": ["r"],
             "seeing": [0.8],
@@ -706,7 +699,22 @@ def test_visit_plane_layout_containment_and_lattice_alignment(
         survey_name="none",
         validate=False,
     )
-    sampler = KeyedSampler(seed=11, survey_name=info.survey_name, obstable=info.obstable)
+    return info, KeyedSampler(seed=11, survey_name=info.survey_name, obstable=info.obstable)
+
+
+@pytest.mark.parametrize("rotation", [0.0, 30.0, 45.0, 90.0, -125.0])
+@pytest.mark.parametrize("image_cutout_size", [51, 102])
+@pytest.mark.parametrize("filter_border_px", [17, 25])
+def test_visit_plane_layout_containment_and_lattice_alignment(
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    rotation: float,
+    image_cutout_size: int,
+    filter_border_px: int,
+) -> None:
+    """Verify rotated visit-plane containment in SceneGrid and cutout margins."""
+    pixel_scale = 0.2
+    info, sampler = _make_visit_info_and_sampler(180.0, 0.0, pixel_scale=pixel_scale)
 
     # Components placed ~1.5 deg off-boresight from the visit pointing (180.0, 0.0).
     ra_base, dec_base = 181.5, 0.0
@@ -766,65 +774,184 @@ def test_visit_plane_layout_containment_and_lattice_alignment(
     assert bool(np.all(cj - j0_v >= min_margin))
     assert bool(np.all((j1_v - 1) - cj >= min_margin))
 
-    # Two overlapping scenes sharing the same visit align exactly on the integer visit lattice.
-    if image_cutout_size == 51 and filter_border_px == 25:
-        ra_a, dec_a = np.array([ra_base, ra_base + 0.006]), np.array([dec_base, dec_base - 0.002])
-        ra_b, dec_b = np.array([ra_base, ra_base - 0.005]), np.array([dec_base, dec_base + 0.004])
-        ny_a, nx_a, oi_a, oj_a = visit_plane_layout(
-            sampler,
-            0,
-            ra_a,
-            dec_a,
-            rotation=rotation,
-            pixel_scale=pixel_scale,
-            image_cutout_size=image_cutout_size,
-            filter_border_px=filter_border_px,
-        )
-        ny_b, nx_b, oi_b, oj_b = visit_plane_layout(
-            sampler,
-            0,
-            ra_b,
-            dec_b,
-            rotation=rotation,
-            pixel_scale=pixel_scale,
-            image_cutout_size=image_cutout_size,
-            filter_border_px=filter_border_px,
-        )
-        plane_a = ImagePlane(np.zeros((ny_a, nx_a)), None, 180.0, 0.0, rotation, pixel_scale, oi_a, oj_a)
-        plane_b = ImagePlane(np.zeros((ny_b, nx_b)), None, 180.0, 0.0, rotation, pixel_scale, oi_b, oj_b)
-        ia, ja = plane_a.sky_to_pixel(ra_base, dec_base)
-        ib, jb = plane_b.sky_to_pixel(ra_base, dec_base)
-        assert math.isclose(oi_a + float(ia), oi_b + float(ib), abs_tol=1e-12, rel_tol=0.0)
-        assert math.isclose(oj_a + float(ja), oj_b + float(jb), abs_tol=1e-12, rel_tol=0.0)
 
-    # Validation checks on one parameter combination to keep test fast.
-    if rotation == 0.0 and image_cutout_size == 51 and filter_border_px == 17:
-        for bad_kwargs, exc in (
-            ({"image_cutout_size": 0}, ValueError),
-            ({"image_cutout_size": True}, TypeError),
-            ({"filter_border_px": -1}, ValueError),
-            ({"pixel_scale": 0.0}, ValueError),
-            ({"rotation": math.nan}, ValueError),
-            ({"rotation": math.inf}, ValueError),
-            ({"pixel_scale": 1e-13}, ValueError),
-        ):
-            kw: dict[str, Any] = {
-                "rotation": 0.0,
-                "pixel_scale": pixel_scale,
-                "image_cutout_size": 51,
-                "filter_border_px": 17,
-            }
-            kw.update(bad_kwargs)
-            with pytest.raises(exc):
-                visit_plane_layout(sampler, 0, comp_ra, comp_dec, **kw)
-        with pytest.raises(ValueError, match="at least one"):
-            visit_plane_layout(
-                sampler,
-                0,
-                np.empty(0, dtype=np.float64),
-                np.empty(0, dtype=np.float64),
-                rotation=0.0,
-                pixel_scale=pixel_scale,
-                image_cutout_size=51,
-                filter_border_px=17,
-            )
+@pytest.mark.parametrize("rotation", [0.0, 35.0])
+def test_visit_plane_layout_shared_noise_lattice_and_single_component(rotation: float) -> None:
+    """Overlapping scenes share bit-identical visit pixel noise; K=1 scenes preserve margins."""
+    pixel_scale, cutout_sz, border_px = 0.2, 51, 25
+    _, sampler = _make_visit_info_and_sampler(180.0, 0.0, pixel_scale=pixel_scale)
+    ra_base, dec_base = 181.5, 0.0
+    ra_a, dec_a = np.array([ra_base, ra_base + 0.006]), np.array([dec_base, dec_base - 0.002])
+    ra_b, dec_b = np.array([ra_base, ra_base - 0.005]), np.array([dec_base, dec_base + 0.004])
+
+    def _plane(ra: np.ndarray, dec: np.ndarray) -> ImagePlane:
+        ny, nx, oi, oj = visit_plane_layout(
+            sampler,
+            0,
+            ra,
+            dec,
+            rotation=rotation,
+            pixel_scale=pixel_scale,
+            image_cutout_size=cutout_sz,
+            filter_border_px=border_px,
+        )
+        return ImagePlane(
+            np.zeros((ny, nx), dtype=np.float64),
+            None,
+            180.0,
+            0.0,
+            rotation,
+            pixel_scale,
+            oi,
+            oj,
+            valid_bounds=(border_px, ny - border_px, border_px, nx - border_px),
+        )
+
+    plane_a = _plane(ra_a, dec_a)
+    plane_b = _plane(ra_b, dec_b)
+    plane_k1 = _plane(np.array([ra_base]), np.array([dec_base]))
+    assert (plane_a.origin_i, plane_a.origin_j) != (plane_b.origin_i, plane_b.origin_j)
+
+    noise_a = draw_visit_pixel_noise(sampler, 0, plane_a)
+    for other in (plane_b, plane_k1):
+        i0 = max(plane_a.origin_i, other.origin_i)
+        i1 = min(plane_a.origin_i + plane_a.shape[1], other.origin_i + other.shape[1])
+        j0 = max(plane_a.origin_j, other.origin_j)
+        j1 = min(plane_a.origin_j + plane_a.shape[0], other.origin_j + other.shape[0])
+        assert i1 > i0 and j1 > j0
+        noise_other = draw_visit_pixel_noise(sampler, 0, other)
+        np.testing.assert_array_equal(
+            noise_a[
+                j0 - plane_a.origin_j : j1 - plane_a.origin_j, i0 - plane_a.origin_i : i1 - plane_a.origin_i
+            ],
+            noise_other[j0 - other.origin_j : j1 - other.origin_j, i0 - other.origin_i : i1 - other.origin_i],
+        )
+
+    assert plane_k1.valid_bounds is not None
+    j0_v, j1_v, i0_v, i1_v = plane_k1.valid_bounds
+    ci, cj = plane_k1.sky_to_pixel(ra_base, dec_base)
+    min_margin = math.ceil(cutout_sz / 2) + 1 + grid_mod.CENTER_SLACK_PX
+    assert float(ci) - i0_v >= min_margin and (i1_v - 1) - float(ci) >= min_margin
+    assert float(cj) - j0_v >= min_margin and (j1_v - 1) - float(cj) >= min_margin
+
+
+@pytest.mark.parametrize("pole_dec", [90.0, -90.0])
+@pytest.mark.parametrize("rotation", [0.0, 35.0])
+def test_visit_plane_layout_polar_pointing_preserves_ra0(
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    pole_dec: float,
+    rotation: float,
+) -> None:
+    """Polar visit pointings preserve non-zero ra0 so ImagePlane agrees with visit_plane_layout."""
+    ra0, pixel_scale, cutout_sz, border_px = 90.0, 0.2, 51, 25
+    info, sampler = _make_visit_info_and_sampler(ra0, pole_dec, pixel_scale=pixel_scale)
+    comp_ra = np.array([ra0], dtype=np.float64)
+    comp_dec = np.array([math.copysign(89.99, pole_dec)], dtype=np.float64)
+    ct = build_component_table(
+        {"obj": make_nested_frame([comp_row(0, float(comp_ra[0]), float(comp_dec[0]))])}, survey_idx=0
+    )
+
+    ny, nx, origin_i, origin_j = visit_plane_layout(
+        sampler,
+        0,
+        comp_ra,
+        comp_dec,
+        rotation=rotation,
+        pixel_scale=pixel_scale,
+        image_cutout_size=cutout_sz,
+        filter_border_px=border_px,
+    )
+    plane = ImagePlane(
+        np.zeros((ny, nx), dtype=np.float64),
+        None,
+        ra0,
+        pole_dec,
+        rotation,
+        pixel_scale,
+        origin_i,
+        origin_j,
+        valid_bounds=(border_px, ny - border_px, border_px, nx - border_px),
+    )
+    assert (plane.ra0, plane.dec0) == (ra0, pole_dec)
+    grid = build_scene_grid(ct, info, image_cutout_size=cutout_sz)
+    assert plane.valid_bounds is not None
+    j0_v, j1_v, i0_v, i1_v = plane.valid_bounds
+    ci, cj = plane.sky_to_pixel(comp_ra, comp_dec)
+    min_margin = math.ceil(cutout_sz / 2) + 1 + grid_mod.CENTER_SLACK_PX
+    assert bool(np.all(ci - i0_v >= min_margin))
+    assert bool(np.all((i1_v - 1) - ci >= min_margin))
+    assert bool(np.all(cj - j0_v >= min_margin))
+    assert bool(np.all((j1_v - 1) - cj >= min_margin))
+
+    corner_i = np.array([0.0, float(nx - 1), 0.0, float(nx - 1)], dtype=np.float64)
+    corner_j = np.array([0.0, 0.0, float(ny - 1), float(ny - 1)], dtype=np.float64)
+    gi, gj = grid.sky_to_pixel(*plane.pixel_to_sky(corner_i, corner_j))
+    border_os = LANCZOS3_BORDER_PX * grid.oversampling
+    assert bool(np.all(gi >= border_os))
+    assert bool(np.all(gi <= grid.nx - 1 - border_os))
+    assert bool(np.all(gj >= border_os))
+    assert bool(np.all(gj <= grid.ny - 1 - border_os))
+
+
+def test_visit_plane_layout_validation() -> None:
+    """Validate scalar/array guards, Series handling, obs_idx bounds, and post-pad lattice overflow."""
+    pixel_scale = 0.2
+    obs_df = pd.DataFrame(
+        {
+            "ra": [180.0, 180.5],
+            "dec": [0.0, 0.0],
+            "time": [60000.0, 60001.0],
+            "filter": ["r", "r"],
+            "seeing": [0.8, 0.8],
+        }
+    )
+    info = SurveyInfo(
+        ObsTable(obs_df, pixel_scale=pixel_scale, survey_name="none"),
+        passbands=None,
+        noise_model=None,
+        survey_name="none",
+        validate=False,
+    )
+    sampler = KeyedSampler(seed=11, survey_name=info.survey_name, obstable=info.obstable)
+    comp_ra = np.array([180.01, 180.02], dtype=np.float64)
+    comp_dec = np.array([0.0, 0.01], dtype=np.float64)
+    base_kw: dict[str, Any] = {
+        "rotation": 0.0,
+        "pixel_scale": pixel_scale,
+        "image_cutout_size": 51,
+        "filter_border_px": 17,
+    }
+
+    for bad_kwargs, exc in (
+        ({"image_cutout_size": 0}, ValueError),
+        ({"image_cutout_size": True}, TypeError),
+        ({"filter_border_px": -1}, ValueError),
+        ({"pixel_scale": 0.0}, ValueError),
+        ({"rotation": math.nan}, ValueError),
+        ({"rotation": math.inf}, ValueError),
+        ({"filter_border_px": int(grid_mod._MAX_LATTICE_COORD)}, ValueError),
+    ):
+        with pytest.raises(exc):
+            visit_plane_layout(sampler, 0, comp_ra, comp_dec, **{**base_kw, **bad_kwargs})
+
+    with pytest.raises(TypeError):
+        visit_plane_layout(sampler, np.array([0, 1]), comp_ra, comp_dec, **base_kw)  # type: ignore[arg-type]
+    with pytest.raises(IndexError):
+        visit_plane_layout(sampler, 5, comp_ra, comp_dec, **base_kw)
+    with pytest.raises(ValueError, match="at least one"):
+        visit_plane_layout(
+            sampler,
+            0,
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+            **base_kw,
+        )
+
+    ra_ser = pd.Series(comp_ra, index=[10, 20])
+    dec_ser = pd.Series(comp_dec, index=[10, 20])
+    assert visit_plane_layout(sampler, 0, ra_ser, dec_ser, **base_kw) == visit_plane_layout(
+        sampler, 0, comp_ra, comp_dec, **base_kw
+    )
+    with pytest.raises(ValueError, match="identical indexes"):
+        visit_plane_layout(sampler, 0, ra_ser, pd.Series(comp_dec, index=[20, 10]), **base_kw)

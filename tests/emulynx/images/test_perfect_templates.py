@@ -30,9 +30,9 @@ from emulynx.images import (
     Template,
     TemplatePSF,
     UsePSF,
-    build_scene_grid,
     psf_native_half_width,
     render_native_psf_stamp,
+    scene_grid_for,
 )
 from emulynx.images import templates as templates_mod
 from emulynx.images.grid import PSF_SUPPORT_SIGMA_MULTIPLIER
@@ -438,11 +438,10 @@ def test_perfect_templates_static_light_none_point_source_pipeline(
         nested_specs={},
     ):
         assert work["static_light"] is None
-        components = work["components"]
         psf = work["psf"]
         tmpl = work["template"]
+        expected_grid = scene_grid_for(work)
 
-    expected_grid = build_scene_grid(components, survey, stamp_size=work.stamp_size)
     ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = _native_grid_layout(expected_grid)
     assert isinstance(tmpl, Template)
     assert tmpl.image.shape == (ny_nat, nx_nat)
@@ -567,8 +566,6 @@ def test_perfect_templates_expands_grid_for_cutout_size_and_psf_support(
     use_wide_psf: bool,
 ) -> None:
     """PerfectTemplates expands its native grid for image_cutout_size=102 and wide PSF support."""
-    from emulynx.images.grid import scene_grid_for
-
     obs = make_seeing_obstable(0.8, pixel_scale=0.2)
     survey = make_survey_from_obstable(obs)
     visit = make_visit_context(0, 60000.0, "r", pixel_scale=0.2)

@@ -24,7 +24,7 @@ from lightcurvelynx.survey_info import SurveyInfo
 from emulynx.components import ClassRound, build_component_table
 from emulynx.emulate import emulate_products
 from emulynx.exceptions import CompatibilityError
-from emulynx.images import GalaxyLight, StaticLight
+from emulynx.images import GalaxyLight, StaticLight, scene_grid_for
 from emulynx.images.static_light import _SURVEY_FILTER_CACHE, _survey_filter_names
 from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.sampler import sky_to_tangent
@@ -688,8 +688,6 @@ def test_static_light_expands_grid_for_cutout_size_and_psf_support(
     use_wide_psf: bool,
 ) -> None:
     """StaticLight builds its SceneGrid from work.image_cutout_size and PSF support width."""
-    from emulynx.images.grid import scene_grid_for
-
     si = make_survey_info(name="none", n_visits=1, filters=["r"], pixel_scale=0.2, seeing=0.8)
     nf = make_nested_frame(
         [comp_row(row_id=0, ra=180.0, dec=0.0, lc=[obs_dict(obs_idx=0, mjd=60000.0, flux=10.0, band="r")])]

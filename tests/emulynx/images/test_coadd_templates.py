@@ -24,6 +24,7 @@ from emulynx.images import (
     draw_visit_pixel_noise,
     psf_native_half_width,
     render_native_psf_stamp,
+    scene_grid_for,
     visit_background_variance,
     visit_pixel_variance,
 )
@@ -949,7 +950,6 @@ def test_coadd_templates_expands_grid_for_cutout_size_and_psf_support(
     use_wide_psf: bool,
 ) -> None:
     """CoaddTemplates expands its native grid for image_cutout_size=102 and wide PSF support."""
-    from emulynx.images.grid import scene_grid_for
     from emulynx.images.templates import _COADD_CACHE_PRODUCT
 
     obs = _make_coadd_obstable(seeing=[0.8, 0.9], times=[60000.0, 60001.0])

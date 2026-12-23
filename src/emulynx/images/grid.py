@@ -87,12 +87,15 @@ def _check_series_index_match(a: ArrayLike, b: ArrayLike) -> None:
         raise ValueError("Input coordinate Series must share identical indexes.")
 
 
-def _canonicalize_scalar_sky_ref(ra0: float, dec0: float) -> tuple[float, float]:
-    """Validate and canonicalize scalar tangent-point ``(ra0, dec0)`` coordinates [deg]."""
-    ra_raw = require_float(ra0, name="ra0")
-    dec_raw = require_float(dec0, name="dec0")
-    ra_c, dec_c = canonicalize_sky_coords(ra_raw, dec_raw)
-    return float(ra_c), float(dec_c)
+def _normalize_tangent_point(ra0: float, dec0: float) -> tuple[float, float]:
+    """Validate tangent point ``(ra0, dec0)`` [deg], preserving meridian ``ra0`` at poles."""
+    ra_raw = require_float(ra0, name="ra0", allow_inf=False)
+    dec_raw = require_float(dec0, name="dec0", min_val=-90.0, max_val=90.0, allow_inf=False)
+    ra_norm = ra_raw % 360.0
+    if ra_norm >= 360.0 or ra_norm == 0.0:
+        ra_norm = 0.0
+    dec_norm = 0.0 if dec_raw == 0.0 else dec_raw
+    return ra_norm, dec_norm
 
 
 def _coerce_finite_pair(
@@ -306,7 +309,7 @@ class ImagePlane(_TangentPlaneWCSMixin):
             var_view = var_arr.view()
             var_view.flags.writeable = False
             _set(self, "variance", var_view)
-        ra0_c, dec0_c = _canonicalize_scalar_sky_ref(self.ra0, self.dec0)
+        ra0_c, dec0_c = _normalize_tangent_point(self.ra0, self.dec0)
         _set(self, "ra0", ra0_c)
         _set(self, "dec0", dec0_c)
         _set(self, "rotation", require_float(self.rotation, name="rotation"))
@@ -480,7 +483,11 @@ class SceneGrid(_TangentPlaneWCSMixin):
     origin_i, origin_j : int
         Integer pixel offsets along ``+x`` (East) and ``+y`` (North).
     pad_native_px : int
-        Non-negative padding half-width [native pixels] (kernel + PSF support).
+        Non-negative effective padding half-width [native pixels] equal to
+        ``half_native - ceil(sqrt(2) * r_comp_px)`` from :func:`build_scene_grid`
+        (covering cutout margin, ``MAX_ALARD_LUPTON_HALF_WIDTH_PX + DECORR_BORDER_PX``,
+        ``sqrt(2)`` rotation overhead, ``LANCZOS3_BORDER_PX``, ``ASTROMETRIC_MARGIN_PX``,
+        and PSF support half-width).
     """
 
     ra0: float
@@ -495,7 +502,7 @@ class SceneGrid(_TangentPlaneWCSMixin):
 
     def __post_init__(self) -> None:
         _set = object.__setattr__
-        ra0_c, dec0_c = _canonicalize_scalar_sky_ref(self.ra0, self.dec0)
+        ra0_c, dec0_c = _normalize_tangent_point(self.ra0, self.dec0)
         scale = require_float(
             self.native_pixel_scale, name="native_pixel_scale", min_val=0.0, strict_min=True
         )
@@ -649,8 +656,8 @@ def _survey_grid_summary(obstable: ObsTable, *, survey_name: str) -> tuple[float
 def visit_plane_layout(
     sampler: KeyedSampler,
     obs_idx: int,
-    comp_ra: NDArray[np.float64],
-    comp_dec: NDArray[np.float64],
+    comp_ra: ArrayLike,
+    comp_dec: ArrayLike,
     *,
     rotation: float,
     pixel_scale: float,
@@ -662,7 +669,10 @@ def visit_plane_layout(
     All scenes sharing a visit land on the exact same integer pixel lattice anchored at
     the visit pointing with orientation ``rotation`` (East of North). Each component sits
     at least ``ceil(image_cutout_size / 2) + 1 + CENTER_SLACK_PX`` native pixels inside
-    ``valid_bounds`` after insetting by ``filter_border_px`` on every side.
+    ``valid_bounds`` after insetting by ``filter_border_px`` on every side. Guaranteed
+    containment inside :func:`build_scene_grid` holds for
+    ``filter_border_px <= MAX_ALARD_LUPTON_HALF_WIDTH_PX + DECORR_BORDER_PX`` (``25 px``)
+    and standard wide-field focal-plane offsets.
 
     Parameters
     ----------
@@ -670,7 +680,7 @@ def visit_plane_layout(
         Sampler supplying visit pointing coordinates via ``sky_to_tangent``.
     obs_idx : int
         Visit index into ``sampler``'s attached ``ObsTable``.
-    comp_ra, comp_dec : numpy.ndarray of float64
+    comp_ra, comp_dec : array-like of float
         Non-empty sky coordinates [deg] of active scene components.
     rotation : float
         East-of-North visit frame rotation angle [deg].
@@ -689,27 +699,31 @@ def visit_plane_layout(
 
     Raises
     ------
+    IndexError
+        If ``obs_idx`` is outside ``[0, len(sampler.obstable))``.
     ValueError, TypeError
         If scalar parameters are invalid or boolean, component arrays are empty or
-        have mismatched Series indexes, or projected pixel coordinates are non-finite
-        or exceed ``_MAX_LATTICE_COORD``.
+        have mismatched Series indexes, or projected/padded pixel coordinates are
+        non-finite or exceed ``_MAX_LATTICE_COORD``.
     """
+    obs_idx_i = require_int(obs_idx, name="obs_idx")
+    obstable = sampler._require_obstable()
+    n_obs = len(obstable)
+    if obs_idx_i < 0 or obs_idx_i >= n_obs:
+        raise IndexError(f"obs_idx must lie in [0, {n_obs}), got {obs_idx_i}.")
     cutout_sz = require_int(image_cutout_size, name="image_cutout_size", min_val=1)
     border_px = require_int(filter_border_px, name="filter_border_px", min_val=0)
     scale = require_float(pixel_scale, name="pixel_scale", min_val=0.0, strict_min=True)
     rot = require_float(rotation, name="rotation")
     _check_series_index_match(comp_ra, comp_dec)
-    x_e, y_n = sampler.sky_to_tangent(comp_ra, comp_dec, obs_idx)
+    x_e, y_n = sampler.sky_to_tangent(comp_ra, comp_dec, obs_idx_i)
     if x_e.size == 0:
         raise ValueError("visit_plane_layout requires at least one component.")
     x_f, y_f = rotate_tangent_to_frame(x_e, y_n, rot)
     i_b = x_f / scale
     j_b = y_f / scale
     if not (
-        bool(np.all(np.isfinite(i_b)))
-        and bool(np.all(np.isfinite(j_b)))
-        and float(np.max(np.abs(i_b))) <= _MAX_LATTICE_COORD
-        and float(np.max(np.abs(j_b))) <= _MAX_LATTICE_COORD
+        bool(np.all(np.abs(i_b) <= _MAX_LATTICE_COORD)) and bool(np.all(np.abs(j_b) <= _MAX_LATTICE_COORD))
     ):
         raise ValueError("Visit pixel coordinates are non-finite or exceed safe lattice range.")
 
@@ -718,6 +732,8 @@ def visit_plane_layout(
     origin_j = math.floor(float(np.min(j_b))) - pad
     i_max = math.ceil(float(np.max(i_b))) + pad
     j_max = math.ceil(float(np.max(j_b))) + pad
+    if max(abs(origin_i), abs(origin_j), abs(i_max), abs(j_max)) > _MAX_LATTICE_COORD:
+        raise ValueError("Padded visit-plane lattice bounds exceed safe lattice range.")
     return (j_max - origin_j + 1, i_max - origin_i + 1, origin_i, origin_j)
 
 
@@ -738,7 +754,10 @@ def build_scene_grid(
     ``half_native = ceil(sqrt(2) * (r_comp_px + cutout_half_px + visit_border_px + 1)) +
     LANCZOS3_BORDER_PX + ASTROMETRIC_MARGIN_PX + psf_support_px``,
     and ``n_native = 2 * scipy.fft.next_fast_len(half_native + 1, real=True)`` so the
-    grid is even, 5-smooth, and centers ``(0, 0)`` at ``(ny // 2, nx // 2)``.
+    grid is even, 5-smooth, and centers ``(0, 0)`` at ``(ny // 2, nx // 2)``. Guaranteed
+    containment of :func:`visit_plane_layout` planes holds for
+    ``filter_border_px <= MAX_ALARD_LUPTON_HALF_WIDTH_PX + DECORR_BORDER_PX`` (``25 px``)
+    and standard wide-field focal-plane offsets.
 
     Parameters
     ----------
