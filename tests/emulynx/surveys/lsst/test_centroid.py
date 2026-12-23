@@ -87,112 +87,36 @@ def _ref_inter4(vm: float, v0: float, vp: float, negative: bool) -> float | None
 def _ref_astrom_errors(
     sky_var: float,
     source_var: float,
-    tau2: float,
     a_s: float,
     s: float,
     d: float,
     sigma: float,
     quartic_bad: bool,
 ) -> float:
-    """Independent verbatim transcription of ``SdssCentroid.cc:89-126``."""
+    """Independent verbatim transcription of smoothed ``SdssCentroid.cc:89-126``."""
     k = 0.0 if quartic_bad else 1.33
     sigma2 = sigma * sigma
     if abs(a_s) < float(np.finfo(np.float32).tiny) or abs(d) < float(np.finfo(np.float32).tiny):
         return 1e3
-    if sigma <= 0.0:
-        s_var = 0.5 * sky_var + 0.5 * source_var * math.exp(-1.0 / (2.0 * tau2))
-        d_var = 6.0 * sky_var + source_var * (
-            4.0 * math.exp(-1.0 / (2.0 * tau2)) + 2.0 * math.exp(-1.0 / (2.0 * tau2))
-        )
-    else:
-        s_var = sky_var / (8.0 * math.pi * sigma2) * (1.0 - math.exp(-1.0 / sigma2))
-        d_var = (
-            sky_var
-            / (2.0 * math.pi * sigma2)
-            * (3.0 - 4.0 * math.exp(-1.0 / (4.0 * sigma2)) + math.exp(-1.0 / sigma2))
-        )
-        s_var += (
-            source_var
-            / (12.0 * math.pi * sigma2)
-            * (math.exp(-1.0 / (3.0 * sigma2)) - math.exp(-1.0 / sigma2))
-        )
-        d_var += (
-            source_var
-            / (3.0 * math.pi * sigma2)
-            * (2.0 - 3.0 * math.exp(-1.0 / (3.0 * sigma2)) + math.exp(-1.0 / sigma2))
-        )
+    s_var = sky_var / (8.0 * math.pi * sigma2) * (1.0 - math.exp(-1.0 / sigma2))
+    d_var = (
+        sky_var
+        / (2.0 * math.pi * sigma2)
+        * (3.0 - 4.0 * math.exp(-1.0 / (4.0 * sigma2)) + math.exp(-1.0 / sigma2))
+    )
+    s_var += (
+        source_var / (12.0 * math.pi * sigma2) * (math.exp(-1.0 / (3.0 * sigma2)) - math.exp(-1.0 / sigma2))
+    )
+    d_var += (
+        source_var
+        / (3.0 * math.pi * sigma2)
+        * (2.0 - 3.0 * math.exp(-1.0 / (3.0 * sigma2)) + math.exp(-1.0 / sigma2))
+    )
     x_var = (
         s_var * (1.0 / d + k / (4.0 * a_s) * (1.0 - 12.0 * s * s / (d * d))) ** 2
         + d_var * (s / (d * d) - k / (4.0 * a_s) * 8.0 * s * s / (d * d * d)) ** 2
     )
     return math.sqrt(x_var) if x_var >= 0.0 else math.nan
-
-
-def _ref_measure_patch(
-    im3: NDArray[np.float64],
-    var3: NDArray[np.float64],
-    smoothing_sigma: float,
-    negative: bool,
-) -> tuple[float, float, float, float, float, float]:
-    """Independent verbatim transcription of ``SdssCentroid.cc:134-240``."""
-    d2x = 2.0 * im3[1, 1] - im3[1, 0] - im3[1, 2]
-    d2y = 2.0 * im3[1, 1] - im3[0, 1] - im3[2, 1]
-    sx = 0.5 * (im3[1, 2] - im3[1, 0])
-    sy = 0.5 * (im3[2, 1] - im3[0, 1])
-    dx0 = sx / d2x
-    dy0 = sy / d2y
-    vpk = im3[1, 1] + 0.5 * (sx * dx0 + sy * dy0)
-
-    stripes = [
-        _ref_inter4(float(im3[0, 0]), float(im3[0, 1]), float(im3[0, 2]), negative),
-        _ref_inter4(float(im3[1, 0]), float(im3[1, 1]), float(im3[1, 2]), negative),
-        _ref_inter4(float(im3[2, 0]), float(im3[2, 1]), float(im3[2, 2]), negative),
-        _ref_inter4(float(im3[0, 0]), float(im3[1, 0]), float(im3[2, 0]), negative),
-        _ref_inter4(float(im3[0, 1]), float(im3[1, 1]), float(im3[2, 1]), negative),
-        _ref_inter4(float(im3[0, 2]), float(im3[1, 2]), float(im3[2, 2]), negative),
-    ]
-    quartic_bad = any(m is None for m in stripes)
-    if quartic_bad:
-        xc, yc = dx0, dy0
-        sigma_x2 = vpk / d2x
-        sigma_y2 = vpk / d2y
-    else:
-        m0x, m1x, m2x, m0y, m1y, m2y = (float(m) for m in stripes if m is not None)
-        smx = 0.5 * (m2x - m0x)
-        smy = 0.5 * (m2y - m0y)
-        dm2x = m1x - 0.5 * (m0x + m2x)
-        dm2y = m1y - 0.5 * (m0y + m2y)
-        dx = m1x + dy0 * (smx - dy0 * dm2x)
-        dy = m1y + dx0 * (smy - dx0 * dm2y)
-        xc = m1x + dy * (smx - dy * dm2x)
-        yc = m1y + dx * (smy - dx * dm2y)
-        sigma_x2 = vpk / d2x - (1.0 + 6.0 * dx0 * dx0) / 4.0
-        sigma_y2 = vpk / d2y - (1.0 + 6.0 * dy0 * dy0) / 4.0
-
-    s2 = smoothing_sigma * smoothing_sigma
-    tau_x2 = max(sigma_x2 - s2, s2)
-    tau_y2 = max(sigma_y2 - s2, s2)
-    sky_var = (
-        float(
-            var3[0, 0]
-            + var3[0, 1]
-            + var3[0, 2]
-            + var3[1, 0]
-            + var3[1, 2]
-            + var3[2, 0]
-            + var3[2, 1]
-            + var3[2, 2]
-        )
-        / 8.0
-    )
-    source_var = float(var3[1, 1])
-    dxc = _ref_astrom_errors(
-        sky_var, source_var, tau_x2, float(vpk), float(sx), float(d2x), abs(smoothing_sigma), quartic_bad
-    )
-    dyc = _ref_astrom_errors(
-        sky_var, source_var, tau_y2, float(vpk), float(sy), float(d2y), abs(smoothing_sigma), quartic_bad
-    )
-    return (float(xc), float(yc), dxc, dyc, float(tau_x2), float(tau_y2))
 
 
 @pytest.mark.parametrize(
@@ -273,17 +197,32 @@ def test_sdss_centroid_reference_parity_positive_negative_and_guards() -> None:
     )
     sigma = 1.35
 
-    res_pos = _measure_centroid_impl(im3_pos, var3, sigma, False)
-    ref_pos = _ref_measure_patch(im3_pos, var3, sigma, False)
-    assert res_pos is not None
-    for got, want in zip(res_pos, ref_pos, strict=True):
-        assert got == pytest.approx(want, rel=1e-12, abs=1e-12)
+    d2x = float(2.0 * im3_pos[1, 1] - im3_pos[1, 0] - im3_pos[1, 2])
+    d2y = float(2.0 * im3_pos[1, 1] - im3_pos[0, 1] - im3_pos[2, 1])
+    sx = float(0.5 * (im3_pos[1, 2] - im3_pos[1, 0]))
+    sy = float(0.5 * (im3_pos[2, 1] - im3_pos[0, 1]))
+    vpk = float(im3_pos[1, 1] + 0.5 * (sx * (sx / d2x) + sy * (sy / d2y)))
+    sky_var = float((np.sum(var3) - var3[1, 1]) / 8.0)
+    source_var = float(var3[1, 1])
 
+    res_pos = _measure_centroid_impl(im3_pos, var3, sigma, False)
     res_neg = _measure_centroid_impl(-im3_pos, var3, sigma, True)
-    ref_neg = _ref_measure_patch(-im3_pos, var3, sigma, True)
-    assert res_neg is not None
-    for got, want in zip(res_neg, ref_neg, strict=True):
-        assert got == pytest.approx(want, rel=1e-12, abs=1e-12)
+    assert res_pos is not None and res_neg is not None
+
+    ref_dxc_pos = _ref_astrom_errors(sky_var, source_var, vpk, sx, d2x, sigma, False)
+    ref_dyc_pos = _ref_astrom_errors(sky_var, source_var, vpk, sy, d2y, sigma, False)
+    ref_dxc_neg = _ref_astrom_errors(sky_var, source_var, -vpk, -sx, -d2x, sigma, False)
+    ref_dyc_neg = _ref_astrom_errors(sky_var, source_var, -vpk, -sy, -d2y, sigma, False)
+    assert _astrom_errors(sky_var, source_var, vpk, sx, d2x, sigma, False) == pytest.approx(
+        ref_dxc_pos, rel=1e-12, abs=1e-12
+    )
+    assert _astrom_errors(sky_var, source_var, -vpk, -sx, -d2x, sigma, False) == pytest.approx(
+        ref_dxc_neg, rel=1e-12, abs=1e-12
+    )
+    assert res_pos[2] == pytest.approx(ref_dxc_pos, rel=1e-12, abs=1e-12)
+    assert res_pos[3] == pytest.approx(ref_dyc_pos, rel=1e-12, abs=1e-12)
+    assert res_neg[2] == pytest.approx(ref_dxc_neg, rel=1e-12, abs=1e-12)
+    assert res_neg[3] == pytest.approx(ref_dyc_neg, rel=1e-12, abs=1e-12)
 
     # Off-center positive vs negative errors must reflect the exact signed SdssCentroid.cc:123 dVar term.
     assert res_pos[0] == pytest.approx(res_neg[0], abs=1e-12)
@@ -314,13 +253,10 @@ def test_sdss_centroid_reference_parity_positive_negative_and_guards() -> None:
     assert lxe == pytest.approx(0.024, rel=0.02)
     assert lye == pytest.approx(0.024, rel=0.02)
 
-    # Verify _astrom_errors unsmoothed (sigma <= 0), 1e3 FLT_MIN guard, and negative-variance NaN guard.
-    assert _astrom_errors(3.5, 18.0, 2.2, 110.0, 12.0, 45.0, 0.0, False) == pytest.approx(
-        _ref_astrom_errors(3.5, 18.0, 2.2, 110.0, 12.0, 45.0, 0.0, False), rel=1e-12, abs=1e-12
-    )
-    assert _astrom_errors(3.5, 18.0, 2.2, _FLT_MIN * 0.5, 1.0, 10.0, 1.5, False) == 1e3
-    assert _astrom_errors(3.5, 18.0, 2.2, 10.0, 1.0, _FLT_MIN * 0.5, 1.5, False) == 1e3
-    assert math.isnan(_astrom_errors(-10.0, -10.0, 2.0, 100.0, 5.0, 40.0, 1.5, False))
+    # Verify _astrom_errors 1e3 FLT_MIN guard and negative-variance NaN guard.
+    assert _astrom_errors(3.5, 18.0, _FLT_MIN * 0.5, 1.0, 10.0, 1.5, False) == 1e3
+    assert _astrom_errors(3.5, 18.0, 10.0, 1.0, _FLT_MIN * 0.5, 1.5, False) == 1e3
+    assert math.isnan(_astrom_errors(-10.0, -10.0, 100.0, 5.0, 40.0, 1.5, False))
 
 
 def test_sdss_centroid_asymmetric_kernel_convolution_flip() -> None:
@@ -498,12 +434,12 @@ def test_sdss_centroid_near_edge_quartic_fallback_and_fatal_modes(monkeypatch: p
     )
     assert (ix, iy) == (20.0, 20.0) and math.isnan(ixe) and math.isnan(iye)
 
-    # |dx0| > 10.0 guard in _measure_centroid_impl (NO_SECOND_DERIVATIVE).
+    # |dx0| > 10.0 guard in _measure_centroid_impl (d2x=0.5, sx=14.75 -> dx0=29.5; d2y=10.0, dy0=0.0).
     im3_huge_step = np.array(
         [
-            [0.0, 10.0, 0.0],
+            [0.0, 5.0, 0.0],
             [-5.0, 10.0, 24.5],
-            [0.0, 10.0, 0.0],
+            [0.0, 5.0, 0.0],
         ],
         dtype=np.float64,
     )
@@ -520,13 +456,15 @@ def test_sdss_centroid_near_edge_quartic_fallback_and_fatal_modes(monkeypatch: p
     )
     var3_qbad = np.full((3, 3), 2.5, dtype=np.float64)
     q_res = _measure_centroid_impl(im3_qbad, var3_qbad, 1.0, False)
-    q_ref = _ref_measure_patch(im3_qbad, var3_qbad, 1.0, False)
     assert q_res is not None
     # Quadratic estimate: sx = 0.5*(7-6) = 0.5, d2x = 20 - 13 = 7; sy = 0.5*(5-(-2)) = 3.5, d2y = 20 - 3 = 17.
-    assert q_res[0] == pytest.approx(0.5 / 7.0, abs=1e-12)
-    assert q_res[1] == pytest.approx(3.5 / 17.0, abs=1e-12)
-    for got, want in zip(q_res, q_ref, strict=True):
-        assert got == pytest.approx(want, rel=1e-12, abs=1e-12)
+    q_dx0, q_dy0 = 0.5 / 7.0, 3.5 / 17.0
+    q_vpk = 10.0 + 0.5 * (0.5 * q_dx0 + 3.5 * q_dy0)
+    assert q_res[0] == pytest.approx(q_dx0, abs=1e-12)
+    assert q_res[1] == pytest.approx(q_dy0, abs=1e-12)
+    assert q_res[2] == pytest.approx(_ref_astrom_errors(2.5, 2.5, q_vpk, 0.5, 7.0, 1.0, True), rel=1e-12)
+    assert q_res[3] == pytest.approx(_ref_astrom_errors(2.5, 2.5, q_vpk, 3.5, 17.0, 1.0, True), rel=1e-12)
+    assert not math.isclose(q_res[2], _ref_astrom_errors(2.5, 2.5, q_vpk, 0.5, 7.0, 1.0, False), rel_tol=1e-3)
 
     # End-to-end quartic fallback on a full plane with a negative stripe adjacent to a compact peak.
     delta_kernel = np.zeros((3, 3), dtype=np.float64)

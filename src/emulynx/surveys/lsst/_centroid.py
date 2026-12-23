@@ -8,8 +8,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
-from ..._validation import require_bool, require_float, require_int
-
 if TYPE_CHECKING:
     from ...images.grid import ImagePlane
 
@@ -50,7 +48,6 @@ def _inter4(vm: float, v0: float, vp: float, is_negative: bool) -> float | None:
 def _astrom_errors(
     sky_var: float,
     source_var: float,
-    tau2: float,
     a_s: float,
     s: float,
     d: float,
@@ -64,18 +61,13 @@ def _astrom_errors(
     if abs(a_s) < _FLT_MIN or abs(d) < _FLT_MIN:
         return 1e3
 
-    if sigma <= 0.0:
-        exp_t = math.exp(-1.0 / (2.0 * tau2))
-        s_var = 0.5 * sky_var + 0.5 * source_var * exp_t
-        d_var = 6.0 * sky_var + source_var * (4.0 * exp_t + 2.0 * exp_t)
-    else:
-        exp_1 = math.exp(-1.0 / sigma2)
-        exp_q = math.exp(-1.0 / (4.0 * sigma2))
-        exp_t = math.exp(-1.0 / (3.0 * sigma2))
-        s_var = sky_var / (8.0 * math.pi * sigma2) * (1.0 - exp_1)
-        d_var = sky_var / (2.0 * math.pi * sigma2) * (3.0 - 4.0 * exp_q + exp_1)
-        s_var += source_var / (12.0 * math.pi * sigma2) * (exp_t - exp_1)
-        d_var += source_var / (3.0 * math.pi * sigma2) * (2.0 - 3.0 * exp_t + exp_1)
+    exp_1 = math.exp(-1.0 / sigma2)
+    exp_q = math.exp(-1.0 / (4.0 * sigma2))
+    exp_t = math.exp(-1.0 / (3.0 * sigma2))
+    s_var = sky_var / (8.0 * math.pi * sigma2) * (1.0 - exp_1)
+    d_var = sky_var / (2.0 * math.pi * sigma2) * (3.0 - 4.0 * exp_q + exp_1)
+    s_var += source_var / (12.0 * math.pi * sigma2) * (exp_t - exp_1)
+    d_var += source_var / (3.0 * math.pi * sigma2) * (2.0 - 3.0 * exp_t + exp_1)
 
     d2 = d * d
     s_term = 1.0 / d + k / (4.0 * a_s) * (1.0 - 12.0 * s * s / d2)
@@ -200,9 +192,8 @@ def _measure_centroid_impl(
         + float(var3[2, 1])
         + float(var3[2, 2])
     ) / 8.0
-    abs_sigma = abs(smoothing_sigma)
-    dxc = _astrom_errors(sky_var, source_var, tau_x2, vpk, sx, d2x, abs_sigma, quartic_bad)
-    dyc = _astrom_errors(sky_var, source_var, tau_y2, vpk, sy, d2y, abs_sigma, quartic_bad)
+    dxc = _astrom_errors(sky_var, source_var, vpk, sx, d2x, smoothing_sigma, quartic_bad)
+    dyc = _astrom_errors(sky_var, source_var, vpk, sy, d2y, smoothing_sigma, quartic_bad)
     return (xc, yc, dxc, dyc, tau_x2, tau_y2)
 
 
@@ -367,32 +358,19 @@ def sdss_centroid_pixel(
     Raises
     ------
     ValueError
-        If ``plane.variance`` is ``None``, ``psf_kernel`` is not non-empty 2D,
-        or numeric parameters are outside their valid bounds.
-    TypeError
-        If ``peak_i``, ``peak_j``, ``binmax``, or ``is_negative`` has an
-        invalid type.
+        If ``plane.variance`` is ``None``.
     """
     if plane.variance is None:
         raise ValueError("sdss_centroid_pixel requires plane.variance to be set.")
-    pk_i = require_int(peak_i, name="peak_i")
-    pk_j = require_int(peak_j, name="peak_j")
     kernel = np.asarray(psf_kernel, dtype=np.float64)
-    if kernel.ndim != 2 or kernel.shape[0] == 0 or kernel.shape[1] == 0:
-        raise ValueError(f"psf_kernel must be a non-empty 2D array, got shape {kernel.shape}.")
-    smoothing_sigma = require_float(psf_sigma_px, name="psf_sigma_px", min_val=0.0, strict_min=True)
-    neg = require_bool(is_negative, name="is_negative")
-    max_shift_val = require_float(max_shift, name="max_shift", min_val=0.0)
-    binmax_val = require_int(binmax, name="binmax", min_val=1)
-    wfac_val = require_float(wfac, name="wfac", min_val=0.0, strict_min=True)
 
     vj, vi = plane.valid_slices
     j0, j1 = int(vj.start), int(vj.stop)
     i0, i1 = int(vi.start), int(vi.stop)
     vh, vw = j1 - j0, i1 - i0
-    px, py = pk_i - i0, pk_j - j0
+    px, py = peak_i - i0, peak_j - j0
     if not (0 <= px < vw and 0 <= py < vh):
-        return (float(pk_i), float(pk_j), np.nan, np.nan)
+        return (float(peak_i), float(peak_j), np.nan, np.nan)
 
     refined = _refine_binned_centroid(
         plane.data[vj, vi],
@@ -400,21 +378,21 @@ def sdss_centroid_pixel(
         px,
         py,
         kernel,
-        smoothing_sigma,
-        is_negative=neg,
-        binmax=binmax_val,
-        wfac=wfac_val,
+        psf_sigma_px,
+        is_negative=is_negative,
+        binmax=binmax,
+        wfac=wfac,
     )
     if refined is None:
-        return (float(pk_i), float(pk_j), np.nan, np.nan)
+        return (float(peak_i), float(peak_j), np.nan, np.nan)
     xc, yc, dxc, dyc = refined
 
     x_c, y_c = _check_centroid_reset(
         xc + i0,
         yc + j0,
-        pk_i,
-        pk_j,
-        max_shift=max_shift_val,
+        peak_i,
+        peak_j,
+        max_shift=max_shift,
         origin_i=plane.origin_i,
         origin_j=plane.origin_j,
         fp_bounds_global=fp_bounds_global,
