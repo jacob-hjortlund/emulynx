@@ -192,6 +192,7 @@ def test_images_lazy_import_boundary() -> None:
         "assert 'emulynx.surveys.lsst.science_and_difference' in sys.modules\n"
         "assert 'emulynx.images.science_and_difference' in sys.modules\n"
         "assert lsst.ScienceAndDifference is ScienceAndDifference\n"
+        "ScienceAndDifference()\n"
         f"bad = [p for p in {_OPTIONAL_PACKAGES!r} if p in sys.modules]\n"
         "assert not bad, f'Unexpected optional imports after lsst.ScienceAndDifference: {bad}'\n"
         "assert sys.modules['cloudpickle'] is None\n"

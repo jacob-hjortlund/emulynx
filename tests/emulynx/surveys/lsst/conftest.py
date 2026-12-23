@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
+from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedFrame
+from numpy.typing import ArrayLike
 
 from emulynx.hats_io import _canonicalize_validated_arrays, _sky_to_unit_vectors_canon
 from emulynx.sampler import _sky_to_tangent_validated, _tangent_to_sky_validated
@@ -356,3 +358,45 @@ def run_update_visits(
         return work._get_internal("objects"), work, snapshots
 
     return _run
+
+
+@pytest.fixture
+def make_lsst_survey(make_passbands: Any) -> Callable[..., SurveyInfo]:
+    """Return a builder for lightweight ``SurveyInfo`` instances with pixel-variance metadata."""
+
+    def _build(
+        *,
+        filters: Sequence[str] = ("r", "r"),
+        times: Sequence[float] | None = None,
+        seeing: ArrayLike | None = None,
+        psf_footprint: ArrayLike | None = None,
+        airmass: ArrayLike | None = None,
+        ext_coeff: Any = None,
+        eff_time_zp_scale: ArrayLike | None = None,
+        pixel_scale: float = 0.2,
+        survey_values: Mapping[str, Any] | None = None,
+        extra_cols: Mapping[str, ArrayLike] | None = None,
+    ) -> SurveyInfo:
+        n = len(filters)
+        data: dict[str, Any] = {
+            "ra": np.full(n, 180.0, dtype=np.float64),
+            "dec": np.full(n, 0.0, dtype=np.float64),
+            "time": np.arange(n, dtype=np.float64) + 60000.0 if times is None else np.asarray(times, float),
+            "filter": list(filters),
+            "rotation": np.zeros(n, dtype=np.float64),
+        }
+        opt = {"seeing": seeing, "psf_footprint": psf_footprint, "airmass": airmass, "ext_coeff": ext_coeff}
+        opt["effTimeZeroPointScale"] = eff_time_zp_scale
+        data |= {k: np.asarray(v, dtype=np.float64) for k, v in opt.items() if v is not None}
+        if extra_cols is not None:
+            data |= {k: np.asarray(v, dtype=np.float64) for k, v in extra_cols.items()}
+        sv: dict[str, Any] = {"pixel_scale": pixel_scale, "zp": 1.0, "sky_bg_e": 100.0}
+        sv |= {"read_noise": 5.0, "dark_current": 0.0, "exptime": 30.0, "nexposure": 2}
+        if survey_values is not None:
+            sv.update(survey_values)
+        obs = ObsTable(pd.DataFrame(data), radius=1.75, survey_name="lsst", **sv)
+        bands = tuple(dict.fromkeys(filters)) or ("r",)
+        pb = make_passbands(bands, survey="lsst")
+        return SurveyInfo(obs, passbands=pb, noise_model=None, survey_name="lsst", validate=False)
+
+    return _build
