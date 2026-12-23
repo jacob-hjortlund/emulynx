@@ -15,9 +15,11 @@ from .summaries import expand_object_state
 from .vetting import ReliabilityStep
 
 if TYPE_CHECKING:
+    from .science_and_difference import ScienceAndDifference as ScienceAndDifference
     from .templates import Templates as Templates
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ScienceAndDifference": (".science_and_difference", "ScienceAndDifference"),
     "Templates": (".templates", "Templates"),
 }
 
@@ -29,6 +31,7 @@ __all__ = [
     "NearestNeighbourAssociation",
     "ObjectUpdate",
     "ReliabilityStep",
+    "ScienceAndDifference",
     "Templates",
     "expand_object_state",
 ]
