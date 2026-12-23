@@ -164,6 +164,8 @@ def evaluate_psf_photometry(
         [(nJy / px)^2].
     placement : PSFStampPlacement
         Precomputed stamp placement returned by :func:`prepare_psf_stamp`.
+        ``plane`` must share the pixel grid shape, ``pixel_scale``, ``rotation``,
+        and ``valid_slices`` of the plane passed to :func:`prepare_psf_stamp`.
     compute_chi2 : bool, default False
         When ``True`` and every pixel in the clipped box has ``v > 0``, compute
         the fit chi-squared; otherwise return ``nan`` for ``chi2``.
@@ -192,7 +194,7 @@ def evaluate_psf_photometry(
     denom = placement.denom
     flux = float(np.sum(d * p)) / denom
     var_sum = float(np.sum(placement.p2 * v))
-    fluxerr = math.sqrt(var_sum) / denom if var_sum >= 0.0 else np.nan
+    fluxerr = math.sqrt(var_sum) / denom
     if not (math.isfinite(flux) and math.isfinite(fluxerr)):
         return (np.nan, np.nan, np.nan)
 
@@ -214,10 +216,14 @@ def naive_circular_aperture_flux(
 
     Sums pixels whose centers satisfy ``(i - x_c)**2 + (j - y_c)**2 <= radius**2``
     with error ``sqrt(sum(v))``. Returns ``(nan, nan)`` when the circle extends
-    outside ``plane.valid_slices`` (``x_c - r < i_lo - 0.5``,
-    ``x_c + r > i_hi - 0.5``, ``y_c - r < j_lo - 0.5``, or
-    ``y_c + r > j_hi - 0.5``), selects zero pixels, encounters negative variance,
-    or receives non-finite coordinates, radius, data, or variance.
+    outside ``plane.valid_slices`` using strict half-pixel edges
+    (``x_c - r < i_lo - 0.5``, ``x_c + r > i_hi - 0.5``, ``y_c - r < j_lo - 0.5``,
+    or ``y_c + r > j_hi - 0.5``), so exact tangency at ``i_lo - 0.5``,
+    ``i_hi - 0.5``, ``j_lo - 0.5``, or ``j_hi - 0.5`` succeeds (matching Design
+    Spec §4.2, differing from LSST ``Box2I::EXPAND`` only on that measure-zero
+    equality boundary). Also returns ``(nan, nan)`` when ``radius <= 0``, the
+    aperture selects zero pixels, any selected pixel has negative variance, or
+    coordinates, radius, data, or variance are non-finite.
 
     Parameters
     ----------
@@ -227,7 +233,7 @@ def naive_circular_aperture_flux(
     x_c, y_c : float
         Image-local 0-based column (``x_c``) and row (``y_c``) aperture center [px].
     radius : float
-        Circular aperture radius [px].
+        Circular aperture radius [px]; non-positive values return ``(nan, nan)``.
 
     Returns
     -------
@@ -241,7 +247,7 @@ def naive_circular_aperture_flux(
     """
     if plane.variance is None:
         raise ValueError("naive_circular_aperture_flux requires plane.variance to be set.")
-    if not (math.isfinite(x_c) and math.isfinite(y_c) and math.isfinite(radius)):
+    if not (math.isfinite(x_c) and math.isfinite(y_c) and math.isfinite(radius) and radius > 0.0):
         return (np.nan, np.nan)
 
     vj, vi = plane.valid_slices
@@ -255,12 +261,10 @@ def naive_circular_aperture_flux(
     ):
         return (np.nan, np.nan)
 
-    sj0 = max(j_lo, math.ceil(y_c - radius))
-    sj1 = min(j_hi, math.floor(y_c + radius) + 1)
-    si0 = max(i_lo, math.ceil(x_c - radius))
-    si1 = min(i_hi, math.floor(x_c + radius) + 1)
-    if sj0 >= sj1 or si0 >= si1:
-        return (np.nan, np.nan)
+    sj0 = math.ceil(y_c - radius)
+    sj1 = math.floor(y_c + radius) + 1
+    si0 = math.ceil(x_c - radius)
+    si1 = math.floor(x_c + radius) + 1
 
     dy = np.arange(sj0, sj1, dtype=np.float64)[:, None] - y_c
     dx = np.arange(si0, si1, dtype=np.float64)[None, :] - x_c

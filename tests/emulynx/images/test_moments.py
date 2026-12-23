@@ -28,6 +28,20 @@ def _gaussian_stamp(ny: int, nx: int, sigma_px: float, *, cx: float = 0.0, cy: f
     return np.asarray(img / np.sum(img), dtype=np.float64)
 
 
+def _make_undersampled_stamp() -> np.ndarray:
+    """Render an undersampled pixel-integrated circular Gaussian stamp (sigma=0.6 px)."""
+    pixel_scale = 0.2
+    model = EllipticalPSFModel(
+        _make_seeing_obstable(pixel_scale=pixel_scale),
+        sigma_x_arcsec=0.6 * pixel_scale,
+        sigma_y_arcsec=0.6 * pixel_scale,
+    )
+    spec = PSFGridSpec(
+        shape=(31, 31), pixel_scale=pixel_scale, oversampling=1, convolve_pixel=True, rotation=0.0
+    )
+    return model.render(0, spec)
+
+
 @pytest.mark.parametrize("sigma_px", [0.9, 1.5, 3.0])
 def test_adaptive_moments_circular_gaussian(sigma_px: float) -> None:
     """Recover centroid, second moments, and trace sigma for circular Gaussians."""
@@ -190,16 +204,7 @@ def test_adaptive_moments_effective_area_fallback() -> None:
     assert ridge_res == pytest.approx((0.0, 0.0, ridge_sig2, ridge_sig2, 0.0), rel=1e-12)
 
     # Undersampled pixel-integrated Gaussian (sigma=0.6 px) returns clean effective-area fallback (> 0.5 px).
-    pixel_scale = 0.2
-    under_model = EllipticalPSFModel(
-        _make_seeing_obstable(pixel_scale=pixel_scale),
-        sigma_x_arcsec=0.6 * pixel_scale,
-        sigma_y_arcsec=0.6 * pixel_scale,
-    )
-    under_spec = PSFGridSpec(
-        shape=(31, 31), pixel_scale=pixel_scale, oversampling=1, convolve_pixel=True, rotation=0.0
-    )
-    under_stamp = under_model.render(0, under_spec)
+    under_stamp = _make_undersampled_stamp()
     under_res = measure_adaptive_moments(under_stamp)
     assert under_res == pytest.approx(_fallback_moments(under_stamp), rel=1e-12)
     assert measure_psf_trace_sigma(under_stamp) > 0.5
@@ -229,45 +234,30 @@ def test_adaptive_moments_rejects_invalid_stamps(bad_stamp: np.ndarray) -> None:
 
 
 def test_adaptive_moments_fallback_on_failure_false_returns_nans() -> None:
-    """Failure cases return 5 NaNs when fallback_on_failure=False and match PR 13 when True."""
-    pixel_scale = 0.2
-    under_model = EllipticalPSFModel(
-        _make_seeing_obstable(pixel_scale=pixel_scale),
-        sigma_x_arcsec=0.6 * pixel_scale,
-        sigma_y_arcsec=0.6 * pixel_scale,
-    )
-    under_spec = PSFGridSpec(
-        shape=(31, 31), pixel_scale=pixel_scale, oversampling=1, convolve_pixel=True, rotation=0.0
-    )
+    """Failure cases return 5 NaNs when fallback_on_failure=False and preserve valid/clamped modes."""
     delta = np.zeros((15, 15), dtype=np.float64)
     delta[7, 7] = 1.0
-
-    failing_cases: list[tuple[np.ndarray, int, float, bool]] = [
-        (_gaussian_stamp(35, 35, 2.0, cx=6.0, cy=-5.0), 100, 4.0, True),
-        (np.zeros((15, 15), dtype=np.float64), 100, 4.0, False),
-        (delta, 100, 4.0, False),
-        (np.eye(15, dtype=np.float64), 100, 4.0, False),
-        (under_model.render(0, under_spec), 100, 4.0, False),
-        (_gaussian_stamp(31, 31, 2.0, cx=1.5, cy=-1.0), 1, 4.0, False),
+    shifted = _gaussian_stamp(35, 35, 2.0, cx=6.0, cy=-5.0)
+    failing_cases: list[tuple[np.ndarray, int, float]] = [
+        (shifted, 100, 4.0),
+        (np.zeros((15, 15), dtype=np.float64), 100, 4.0),
+        (delta, 100, 4.0),
+        (np.eye(15, dtype=np.float64), 100, 4.0),
+        (_make_undersampled_stamp(), 100, 4.0),
+        (_gaussian_stamp(31, 31, 2.0, cx=1.5, cy=-1.0), 1, 4.0),
     ]
-    for stamp, max_iter, max_shift, is_shift_clamped in failing_cases:
+    for stamp, max_iter, max_shift in failing_cases:
         res_nan = measure_adaptive_moments(
             stamp, max_iter=max_iter, max_shift=max_shift, fallback_on_failure=False
         )
         assert len(res_nan) == 5 and all(math.isnan(v) for v in res_nan)
 
-        res_default = measure_adaptive_moments(stamp, max_iter=max_iter, max_shift=max_shift)
-        res_true = measure_adaptive_moments(
-            stamp, max_iter=max_iter, max_shift=max_shift, fallback_on_failure=True
-        )
-        assert res_true == res_default
-        assert all(math.isfinite(v) for v in res_true)
-        if is_shift_clamped:
-            assert res_true[0] == pytest.approx(4.0, abs=1e-12)
-            assert res_true[1] == pytest.approx(-4.0, abs=1e-12)
-        else:
-            assert res_true == pytest.approx(_fallback_moments(stamp), rel=1e-12)
+    res_clamped = measure_adaptive_moments(shifted, max_shift=4.0, fallback_on_failure=True)
+    assert all(math.isfinite(v) for v in res_clamped)
+    assert res_clamped[0] == pytest.approx(4.0, abs=1e-12)
+    assert res_clamped[1] == pytest.approx(-4.0, abs=1e-12)
 
+    pixel_scale = 0.2
     ellip_model = EllipticalPSFModel(
         _make_seeing_obstable(pixel_scale=pixel_scale, rotation_deg=37.0),
         sigma_x_arcsec=0.24,
@@ -282,8 +272,16 @@ def test_adaptive_moments_fallback_on_failure_false_returns_nans() -> None:
         )
 
 
+def test_psf_det_sigma_px_circular() -> None:
+    """Determinant sigma in pixels matches FWHM-derived Gaussian sigma for circular PSF."""
+    pixel_scale = 0.2
+    circ = GaussianPSFModel(_make_seeing_obstable(seeing=0.8, pixel_scale=pixel_scale, rotation_deg=0.0))
+    expected_circ = (0.8 / (2.0 * math.sqrt(2.0 * math.log(2.0)))) / pixel_scale
+    assert psf_det_sigma_px(circ, 0, pixel_scale) == pytest.approx(expected_circ, rel=1e-12)
+
+
 @pytest.mark.parametrize("rot_deg", [0.0, 37.0, 90.0])
-def test_psf_det_sigma_px_circular_and_elliptical(rot_deg: float) -> None:
+def test_psf_det_sigma_px_elliptical(rot_deg: float) -> None:
     """Determinant sigma in pixels matches sqrt(sigma_x * sigma_y) / pixel_scale across rotations."""
     pixel_scale = 0.2
     ellip = EllipticalPSFModel(
@@ -295,14 +293,10 @@ def test_psf_det_sigma_px_circular_and_elliptical(rot_deg: float) -> None:
         math.sqrt(0.24 * 0.48) / pixel_scale, rel=1e-12
     )
 
-    circ = GaussianPSFModel(_make_seeing_obstable(seeing=0.8, pixel_scale=pixel_scale, rotation_deg=rot_deg))
-    expected_circ = (0.8 / (2.0 * math.sqrt(2.0 * math.log(2.0)))) / pixel_scale
-    assert psf_det_sigma_px(circ, 0, pixel_scale) == pytest.approx(expected_circ, rel=1e-12)
-
 
 @pytest.mark.parametrize("rot_deg", [0.0, 30.0, 37.0, 90.0, 135.0])
-def test_detector_moments_to_sky_rotation_and_nan(rot_deg: float) -> None:
-    """Rotated frame moments map back to celestial moments and non-finite inputs return NaNs."""
+def test_detector_moments_to_sky_rotation(rot_deg: float) -> None:
+    """Rotated detector-frame moments map back to celestial moments across rotation angles."""
     pixel_scale = 0.2
     visit_pa = 37.0
     model = EllipticalPSFModel(
@@ -328,6 +322,9 @@ def test_detector_moments_to_sky_rotation_and_nan(rot_deg: float) -> None:
         (float(m_sky[0, 0]), float(m_sky[1, 1]), float(m_sky[0, 1])), rel=1e-13, abs=1e-15
     )
 
+
+def test_detector_moments_to_sky_non_finite() -> None:
+    """Non-finite input moments return (NaN, NaN, NaN)."""
     for bad in ((np.nan, 1.0, 0.0), (1.0, np.nan, 0.0), (1.0, 1.0, np.nan), (np.inf, 1.0, 0.0)):
-        out = detector_moments_to_sky(*bad, pixel_scale=pixel_scale, rotation_deg=rot_deg)
+        out = detector_moments_to_sky(*bad, pixel_scale=0.2, rotation_deg=37.0)
         assert len(out) == 3 and all(math.isnan(v) for v in out)

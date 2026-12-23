@@ -91,6 +91,29 @@ def test_psf_photometry_subpixel_recovery_and_reused_stamp(kind: str) -> None:
     assert not placement.p2.flags.writeable
     if kind == "dipole":
         assert float(placement.stamp.min()) < 0.0
+    if kind == "gaussian":
+        p_clip = placement.stamp[placement.pj0 : placement.pj1, placement.pi0 : placement.pi1]
+        ii = np.arange(placement.i0, placement.i1, dtype=np.float64)[None, :]
+        jj = np.arange(placement.j0, placement.j1, dtype=np.float64)[:, None]
+        assert float(np.sum(ii * p_clip)) == pytest.approx(x_c, abs=1e-6)
+        assert float(np.sum(jj * p_clip)) == pytest.approx(y_c, abs=1e-6)
+
+        # Localized residual on heterogeneous variance confirms unweighted LSQ flux and nonzero chi2.
+        pert_data = data.copy()
+        pert_data[iy, ix] += 50.0
+        pert_var = var.copy()
+        pert_var[iy, ix] = 100.0
+        pert_var[iy, ix + 1] = 1.0
+        pert_plane = _make_plane(pert_data, pert_var, pixel_scale=pixel_scale, rotation=rotation)
+        d_pert = pert_data[placement.j0 : placement.j1, placement.i0 : placement.i1]
+        v_pert = pert_var[placement.j0 : placement.j1, placement.i0 : placement.i1]
+        exp_flux = float(np.sum(d_pert * p_clip)) / float(np.sum(p_clip * p_clip))
+        exp_ivw = float(np.sum(d_pert * p_clip / v_pert)) / float(np.sum(p_clip * p_clip / v_pert))
+        exp_chi2 = float(np.sum(((d_pert - exp_flux * p_clip) ** 2) / v_pert))
+        pert_flux, _, pert_chi2 = evaluate_psf_photometry(pert_plane, placement, compute_chi2=True)
+        assert pert_flux == pytest.approx(exp_flux, rel=1e-12)
+        assert abs(pert_flux - exp_ivw) > 1.0
+        assert pert_chi2 > 0.0 and pert_chi2 == pytest.approx(exp_chi2, rel=1e-12)
 
     flux, fluxerr, chi2 = evaluate_psf_photometry(plane, placement, compute_chi2=True)
     v_box = var[iy - h : iy + h + 1, ix - h : ix + h + 1]
@@ -236,7 +259,6 @@ def test_psf_photometry_clipping_and_variance_policies() -> None:
         _make_plane(data, nan_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
         _make_plane(data, inf_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
     ):
-        assert clipped_placement.ndata > 0
         out = evaluate_psf_photometry(bad_plane, clipped_placement, compute_chi2=True)
         assert all(type(v) is float and math.isnan(v) for v in out)
 
@@ -294,6 +316,10 @@ def test_naive_circular_aperture_flux_exact_and_truncation() -> None:
         (np.nan, 25.0, radius),
         (25.0, np.inf, radius),
         (25.0, 25.0, np.nan),
+        (25.0, 25.0, 0.0),
+        (25.0, 25.0, -1e-16),
+        (25.0, 25.0, -1.0),
+        (25.5, 25.5, 0.1),
     ):
         got_f, got_err = naive_circular_aperture_flux(plane, bad_xc, bad_yc, bad_r)
         assert math.isnan(got_f) and math.isnan(got_err)

@@ -9,7 +9,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 if TYPE_CHECKING:
-    from emulynx.workspace import PSFModel
+    from ..workspace import PSFModel
 
 __all__ = [
     "detector_moments_to_sky",
@@ -60,7 +60,7 @@ def measure_adaptive_moments(
       ``sum(I**2) == 0`` or ``sum(I) == 0``), and clips centroid updates exceeding
       ``max_shift``.
     - When ``fallback_on_failure`` is ``False``, returns 5 ``NaN``s on any of those
-      failure conditions or when an undamped centroid update exceeds the shift limit.
+      failure conditions or when a damped, unclipped centroid update exceeds the shift limit.
 
     Parameters
     ----------
@@ -92,7 +92,8 @@ def measure_adaptive_moments(
     Raises
     ------
     ValueError
-        If ``stamp`` is not a non-empty 2D array or contains non-finite values.
+        If ``stamp`` is not a non-empty 2D array or contains non-finite values
+        (regardless of ``fallback_on_failure``).
     """
     arr = np.asarray(stamp, dtype=np.float64)
     if arr.ndim != 2 or arr.size == 0:
