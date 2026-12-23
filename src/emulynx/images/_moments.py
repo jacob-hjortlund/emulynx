@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 
+if TYPE_CHECKING:
+    from emulynx.workspace import PSFModel
+
 __all__ = [
+    "detector_moments_to_sky",
     "measure_adaptive_moments",
     "measure_psf_trace_sigma",
+    "psf_det_sigma_px",
 ]
 
 _MIN_DET: float = 1e-12
 _MIN_FALLBACK_VAR: float = 1e-4
+_NAN_MOMENTS: tuple[float, float, float, float, float] = (np.nan, np.nan, np.nan, np.nan, np.nan)
 _POSDEF_FACTOR: float = 1.0 + 1e-6
 
 
@@ -31,6 +38,7 @@ def measure_adaptive_moments(
     max_iter: int = 100,
     tol: float = 1e-5,
     max_shift: float = 4.0,
+    fallback_on_failure: bool = True,
 ) -> tuple[float, float, float, float, float]:
     """Measure damped iterative Gaussian-weighted adaptive moments on a 2D stamp.
 
@@ -44,10 +52,15 @@ def measure_adaptive_moments(
 
     If the weighted sum becomes non-positive or non-finite, the covariance collapses
     or loses strict positive-definiteness (``ixx * iyy <= (1 + 1e-6) * ixy**2``), or
-    iteration exhausts ``max_iter`` without reaching ``tol``, returns a deterministic
-    isotropic fallback ``(0.0, 0.0, sig2, sig2, 0.0)`` with
-    ``sig2 = max((sum(I)**2 / sum(I**2)) / (4 * pi), 1e-4)`` (or ``1.0`` when
-    ``sum(I**2) == 0`` or ``sum(I) == 0``).
+    iteration exhausts ``max_iter`` without reaching ``tol``:
+
+    - When ``fallback_on_failure`` is ``True``, returns a deterministic isotropic
+      fallback ``(0.0, 0.0, sig2, sig2, 0.0)`` with
+      ``sig2 = max((sum(I)**2 / sum(I**2)) / (4 * pi), 1e-4)`` (or ``1.0`` when
+      ``sum(I**2) == 0`` or ``sum(I) == 0``), and clips centroid updates exceeding
+      ``max_shift``.
+    - When ``fallback_on_failure`` is ``False``, returns 5 ``NaN``s on any of those
+      failure conditions or when an undamped centroid update exceeds the shift limit.
 
     Parameters
     ----------
@@ -62,6 +75,10 @@ def measure_adaptive_moments(
     max_shift : float, default 4.0
         Maximum allowed centroid excursion [px] from the stamp center along each
         axis, further capped by ``0.5 * min(ny, nx)``.
+    fallback_on_failure : bool, default True
+        If ``True``, return isotropic effective-area fallback moments and clip
+        centroid excursions; if ``False``, return 5 ``NaN``s on failure or shift
+        excursion.
 
     Returns
     -------
@@ -69,7 +86,8 @@ def measure_adaptive_moments(
         ``(cx, cy, ixx, iyy, ixy)`` where ``(cx, cy)`` is the centroid offset [px]
         relative to the stamp center ``((nx - 1) / 2, (ny - 1) / 2)`` (which equals
         ``(nx // 2, ny // 2)`` for odd-sized stamps) and ``(ixx, iyy, ixy)`` are the
-        adaptive second moments [px^2].
+        adaptive second moments [px^2], or 5 ``NaN``s when ``fallback_on_failure`` is
+        ``False`` and measurement fails.
 
     Raises
     ------
@@ -113,13 +131,17 @@ def measure_adaptive_moments(
         wi_x = np.sum(wi, axis=0)
         w_sum = float(np.sum(wi_x))
         if not math.isfinite(w_sum) or w_sum <= 0.0:
-            return _fallback_moments(arr)
+            return _fallback_moments(arr) if fallback_on_failure else _NAN_MOMENTS
         wi_y = np.sum(wi, axis=1)
 
         dcx = float(np.dot(wi_x, dx)) / w_sum
         dcy = float(np.dot(wi_y, dy)) / w_sum
-        cx_new = float(np.clip(cx + 0.5 * dcx, -shift_limit, shift_limit))
-        cy_new = float(np.clip(cy + 0.5 * dcy, -shift_limit, shift_limit))
+        cx_raw = cx + 0.5 * dcx
+        cy_raw = cy + 0.5 * dcy
+        if not fallback_on_failure and (abs(cx_raw) > shift_limit or abs(cy_raw) > shift_limit):
+            return _NAN_MOMENTS
+        cx_new = float(np.clip(cx_raw, -shift_limit, shift_limit))
+        cy_new = float(np.clip(cy_raw, -shift_limit, shift_limit))
 
         cxx = float(np.dot(wi_x, dx2)) / w_sum - dcx * dcx
         cyy = float(np.dot(wi_y, dy2)) / w_sum - dcy * dcy
@@ -138,7 +160,7 @@ def measure_adaptive_moments(
             and det_new > _MIN_DET
             and mxx_new * myy_new > _POSDEF_FACTOR * mxy_new * mxy_new
         ):
-            return _fallback_moments(arr)
+            return _fallback_moments(arr) if fallback_on_failure else _NAN_MOMENTS
 
         delta = max(
             abs(cx_new - cx),
@@ -151,7 +173,7 @@ def measure_adaptive_moments(
         if delta < tol:
             return (cx, cy, mxx, myy, mxy)
 
-    return _fallback_moments(arr)
+    return _fallback_moments(arr) if fallback_on_failure else _NAN_MOMENTS
 
 
 def measure_psf_trace_sigma(kernel: NDArray[np.float64]) -> float:
@@ -175,3 +197,67 @@ def measure_psf_trace_sigma(kernel: NDArray[np.float64]) -> float:
     """
     _, _, ixx, iyy, _ = measure_adaptive_moments(kernel)
     return math.sqrt(0.5 * (ixx + iyy))
+
+
+def psf_det_sigma_px(psf_est: PSFModel, obs_idx: int, pixel_scale: float) -> float:
+    """Compute the rotation-invariant PSF determinant radius ``det(M)**(1/4)`` in pixels.
+
+    Parameters
+    ----------
+    psf_est : PSFModel
+        Estimated PSF model providing celestial adaptive moments via
+        ``psf_est.adaptive_moments(obs_idx)`` [arcsec^2].
+    obs_idx : int
+        Visit index into the survey's ``ObsTable``.
+    pixel_scale : float
+        Native detector pixel scale [arcsec / px].
+
+    Returns
+    -------
+    float
+        Rotation-invariant determinant sigma ``(ixx * iyy - ixy**2)**0.25 / pixel_scale``
+        [px].
+    """
+    ixx, iyy, ixy = psf_est.adaptive_moments(obs_idx)
+    return float(((ixx * iyy - ixy * ixy) ** 0.25) / pixel_scale)
+
+
+def detector_moments_to_sky(
+    ixx_f: float,
+    iyy_f: float,
+    ixy_f: float,
+    *,
+    pixel_scale: float,
+    rotation_deg: float,
+) -> tuple[float, float, float]:
+    """Transform detector-frame second moments [px^2] to celestial ``(East, North)`` [arcsec^2].
+
+    Applies ``pixel_scale**2 * R(-rotation_deg) @ M_det @ R(-rotation_deg).T`` using the
+    East-of-North convention of :func:`emulynx.sampler.rotate_tangent_to_frame`.
+
+    Parameters
+    ----------
+    ixx_f, iyy_f, ixy_f : float
+        Adaptive second moments ``(Ixx, Iyy, Ixy)`` in the detector frame [px^2].
+    pixel_scale : float
+        Native detector pixel scale [arcsec / px].
+    rotation_deg : float
+        East-of-North rotation angle of the detector frame relative to celestial
+        ``(East, North)`` [deg].
+
+    Returns
+    -------
+    tuple[float, float, float]
+        Celestial ``(ixx, iyy, ixy)`` second moments [arcsec^2], or
+        ``(nan, nan, nan)`` if any input moment is non-finite.
+    """
+    if not (math.isfinite(ixx_f) and math.isfinite(iyy_f) and math.isfinite(ixy_f)):
+        return (np.nan, np.nan, np.nan)
+    rad = math.radians(rotation_deg)
+    c = math.cos(rad)
+    s = math.sin(rad)
+    ps2 = pixel_scale * pixel_scale
+    ixx = ps2 * (c * c * ixx_f + s * s * iyy_f + 2.0 * c * s * ixy_f)
+    iyy = ps2 * (s * s * ixx_f + c * c * iyy_f - 2.0 * c * s * ixy_f)
+    ixy = ps2 * (c * s * (iyy_f - ixx_f) + (c * c - s * s) * ixy_f)
+    return (ixx, iyy, ixy)
