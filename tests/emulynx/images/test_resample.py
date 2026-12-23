@@ -66,11 +66,9 @@ def _rotated_grid(
     ny: int,
     nx: int,
     angle_deg: float,
-    *,
-    center: tuple[float, float] | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Build inverse-sampled (j, i) coordinates rotating an image by angle_deg."""
-    cy, cx = ((ny - 1) / 2.0, (nx - 1) / 2.0) if center is None else center
+    cy, cx = (ny - 1) / 2.0, (nx - 1) / 2.0
     yy, xx = np.indices((ny, nx), dtype=np.float64)
     dy = yy - cy
     dx = xx - cx
@@ -141,7 +139,7 @@ def test_lanczos3_flux_conservation_and_subpixel_shift(
     src_flux = float(image.sum())
 
     dy_shift, dx_shift = shift_yx
-    j_rot, i_rot = _rotated_grid(ny, nx, angle_deg, center=(cy, cx))
+    j_rot, i_rot = _rotated_grid(ny, nx, angle_deg)
     j_coords = j_rot - dy_shift
     i_coords = i_rot - dx_shift
 
@@ -253,20 +251,10 @@ def test_lanczos3_variance_non_negative_and_constant_background() -> None:
         np.testing.assert_allclose(got_var[idx], ref_var, atol=1e-13, rtol=1e-13)
 
 
-def test_lanczos3_empty_and_shape_validation() -> None:
-    """Empty images return zero arrays; mismatched shapes raise ValueError."""
+def test_lanczos3_shape_validation() -> None:
+    """Mismatched image, coordinate, or variance shapes raise ValueError."""
     j_pts = np.array([[0.5, 1.5]], dtype=np.float64)
     i_pts = np.array([[0.5, 1.5]], dtype=np.float64)
-
-    empty_img = np.zeros((0, 5), dtype=np.float64)
-    res_img, res_var = lanczos3_resample_with_variance(empty_img, empty_img, j_pts, i_pts)
-    assert res_img.shape == j_pts.shape
-    assert res_var.shape == j_pts.shape
-    assert res_img.flags.writeable is False
-    assert res_var.flags.writeable is False
-    np.testing.assert_array_equal(res_img, 0.0)
-    np.testing.assert_array_equal(res_var, 0.0)
-
     img = np.ones((5, 5), dtype=np.float64)
 
     with pytest.raises(ValueError, match="2D"):

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import overload
-
 import numpy as np
 from numpy.typing import NDArray
 
@@ -22,30 +20,11 @@ _LANCZOS3_OFFSETS.flags.writeable = False
 def _lanczos3_weights_1d(frac: NDArray[np.float64]) -> NDArray[np.float64]:
     """Compute normalized 6-tap Lanczos3 weights for fractional offsets in [0, 1]."""
     t = frac[..., None] - _LANCZOS3_OFFSETS
-    w_frac = np.where(np.abs(t) < _LANCZOS3_ORDER, np.sinc(t) * np.sinc(t / _LANCZOS3_ORDER), 0.0)
+    w_frac = np.sinc(t) * np.sinc(t / _LANCZOS3_ORDER)
+    # Exact-integer identity override avoids np.sinc(int) ~ 1e-16 leakage and zeroes t = +/-3.
     w = np.where(t == np.floor(t), np.where(t == 0.0, 1.0, 0.0), w_frac)
     w /= np.sum(w, axis=-1, keepdims=True)
     return np.asarray(w, dtype=np.float64)
-
-
-@overload
-def _lanczos3_eval(
-    image: NDArray[np.float64],
-    j_coords: NDArray[np.float64],
-    i_coords: NDArray[np.float64],
-    *,
-    variance: None = None,
-) -> tuple[NDArray[np.float64], None]: ...
-
-
-@overload
-def _lanczos3_eval(
-    image: NDArray[np.float64],
-    j_coords: NDArray[np.float64],
-    i_coords: NDArray[np.float64],
-    *,
-    variance: NDArray[np.float64],
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
 
 def _lanczos3_eval(
@@ -73,12 +52,6 @@ def _lanczos3_eval(
 
     ny, nx = image_arr.shape
     out_img = np.zeros(j_arr.shape, dtype=np.float64)
-    out_var = np.zeros(j_arr.shape, dtype=np.float64) if var_arr is not None else None
-    if ny == 0 or nx == 0:
-        out_img.flags.writeable = False
-        if out_var is not None:
-            out_var.flags.writeable = False
-        return out_img, out_var
 
     j0 = np.floor(j_arr).astype(np.int64)
     i0 = np.floor(i_arr).astype(np.int64)
@@ -92,15 +65,15 @@ def _lanczos3_eval(
     jj_c = np.clip(jj, 0, ny - 1)
     ii_c = np.clip(ii, 0, nx - 1)
 
-    var_state: (
-        tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]] | None
-    ) = None
-    if var_arr is not None and out_var is not None:
+    out_var: NDArray[np.float64] | None = None
+    wy_var: NDArray[np.float64] | None = None
+    wx_var: NDArray[np.float64] | None = None
+    if var_arr is not None:
+        out_var = np.zeros(j_arr.shape, dtype=np.float64)
         wy_var = wy * wy
         wy_var /= np.sum(wy_var, axis=-1, keepdims=True)
         wx_var = wx * wx
         wx_var /= np.sum(wx_var, axis=-1, keepdims=True)
-        var_state = (var_arr, out_var, wy_var, wx_var)
 
     # Accumulate row-by-row over the 6 taps to avoid allocating a (..., 6, 6) temporary.
     for a in range(_LANCZOS3_OFFSETS.shape[0]):
@@ -108,10 +81,9 @@ def _lanczos3_eval(
         mask_a = vy[..., a, None] & vx
         row_img = np.where(mask_a, image_arr[ja, ii_c], 0.0)
         out_img += np.sum(row_img * wx, axis=-1) * wy[..., a]
-        if var_state is not None:
-            v_arr, v_out, v_wy, v_wx = var_state
-            row_var = np.where(mask_a, v_arr[ja, ii_c], 0.0)
-            v_out += np.sum(row_var * v_wx, axis=-1) * v_wy[..., a]
+        if var_arr is not None and out_var is not None and wy_var is not None and wx_var is not None:
+            row_var = np.where(mask_a, var_arr[ja, ii_c], 0.0)
+            out_var += np.sum(row_var * wx_var, axis=-1) * wy_var[..., a]
 
     out_img.flags.writeable = False
     if out_var is not None:
@@ -197,4 +169,6 @@ def lanczos3_resample_with_variance(
         If ``image`` is not 2D, ``j_coords.shape != i_coords.shape``, or
         ``variance.shape != image.shape``.
     """
-    return _lanczos3_eval(image, j_coords, i_coords, variance=variance)
+    out_img, out_var = _lanczos3_eval(image, j_coords, i_coords, variance=variance)
+    assert out_var is not None
+    return out_img, out_var
