@@ -62,6 +62,15 @@ class ScienceAndDifference(BaseScienceAndDifference):
     match_estimated_psf : bool, default False
         If ``True``, fit the Alard-Lupton kernel between ``(template.psf, psf.estimated)``;
         otherwise match ``(template.true_psf or template.psf, psf)``.
+
+    Raises
+    ------
+    TypeError
+        If any integer argument is boolean or non-integer, or if ``do_decorrelation``
+        or ``match_estimated_psf`` is not a strict ``bool``.
+    ValueError
+        If any numeric or Alard-Lupton sequence argument is non-finite, even-sized,
+        not strictly increasing, mismatched in length, or out of bounds.
     """
 
     def __init__(

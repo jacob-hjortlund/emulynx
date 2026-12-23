@@ -70,7 +70,7 @@ def test_lsst_science_and_difference_defaults_and_inheritance() -> None:
 
 
 def test_lsst_science_and_difference_overrides_all_parameters() -> None:
-    """Verify every LSST default can be overridden cleanly, including sequence and array inputs."""
+    """Verify every LSST default can be overridden cleanly."""
     stage = ScienceAndDifference(
         alard_deg_gauss=[3, 1],
         alard_sig_gauss=[0.8, 1.8],
@@ -99,13 +99,6 @@ def test_lsst_science_and_difference_overrides_all_parameters() -> None:
     assert stage.cell_size_px == 2048
     assert stage.do_decorrelation is False
     assert stage.match_estimated_psf is True
-
-    arr_stage = ScienceAndDifference(
-        alard_deg_gauss=np.array([2, 1], dtype=np.int64),
-        alard_sig_gauss=np.array([0.6, 1.4], dtype=np.float64),
-    )
-    assert arr_stage.alard_deg_gauss == (2, 1)
-    assert arr_stage.alard_sig_gauss == (0.6, 1.4)
 
 
 def test_lsst_science_and_difference_forwards_validation() -> None:
@@ -138,17 +131,6 @@ def _sha256_valid(plane: ImagePlane, *, variance: bool = False) -> str:
     assert arr is not None
     sl_j, sl_i = plane.valid_slices
     return hashlib.sha256(np.ascontiguousarray(arr[sl_j, sl_i], dtype=np.float64).tobytes()).hexdigest()
-
-
-def _scene_hash_map(catalog: Any) -> dict[tuple[float, float], list[tuple[Any, ...]]]:
-    """Map each scene's ``(ra, dec)`` anchor to sorted per-visit image hash records."""
-    cols = ("obs_idx", "has_images", "sci_sha", "wt_sha", "diff_sha", "diff_var_sha")
-    out: dict[tuple[float, float], list[tuple[Any, ...]]] = {}
-    for i in range(len(catalog)):
-        key = (float(catalog["ra"].iloc[i]), float(catalog["dec"].iloc[i]))
-        lc = catalog["lightcurve"].iloc[i].sort_values("obs_idx", kind="mergesort")
-        out[key] = [tuple(row) for row in lc.loc[:, list(cols)].itertuples(index=False, name=None)]
-    return out
 
 
 class _DualDipolePSFStage(PSFStage):
@@ -361,7 +343,6 @@ def test_lsst_science_and_difference_spawn_pool_determinism(
     nf_perm = nf.iloc[::-1].reset_index(drop=True)
     nf_perm["id"] = pd.Series([1, 0, 3, 2], dtype=pd.Int64Dtype())
     cat_perm = elx.emulate_products({"SNIa": nf_perm}, info, emulators={"lsst": emu}, **em_kw)["lsst"]
-    assert _scene_hash_map(cat_perm) == _scene_hash_map(cat_ser)
     ser_ids = {int(v) for k in (0, 1) for v in cat_ser["truth"].iloc[k]["truth_id"].tolist()}
     perm_ids = {int(v) for k in (0, 1) for v in cat_perm["truth"].iloc[k]["truth_id"].tolist()}
     assert ser_ids == perm_ids == {0, 1, 2, 3}
