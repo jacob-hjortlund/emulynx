@@ -448,8 +448,8 @@ class PerfectTemplates(TemplatesStage):
 
 
 @dataclass
-class _BandAccumulator:
-    """Mutable per-band unnormalized coadd accumulator for incremental updates."""
+class _BandAccumState:
+    """Mutable per-band unnormalized coadd sums prior to template finalization."""
 
     selected_obs_arr: NDArray[np.int64]
     w_sum: float
@@ -460,7 +460,15 @@ class _BandAccumulator:
     psf_half: int
     sum_w_err_e: float
     sum_w_err_n: float
-    template: Template
+    sum_w_true_psf: NDArray[np.float64] | None = None
+    true_psf_half: int = -1
+
+
+@dataclass
+class _BandAccumulator(_BandAccumState):
+    """Mutable per-band unnormalized coadd accumulator for incremental updates."""
+
+    template: Template = field(kw_only=True)
 
 
 @dataclass
@@ -665,14 +673,14 @@ def _add_visit_transients(
 
 
 def _add_weighted_psf(
-    sum_w_psf: NDArray[np.float64],
+    sum_w_psf: NDArray[np.float64] | None,
     psf_half: int,
     canon_psf: NDArray[np.float64],
     half_v: int,
     weight: float,
 ) -> tuple[NDArray[np.float64], int]:
     """Add ``weight * canon_psf`` into ``sum_w_psf``, center-padding only when widening."""
-    if psf_half < 0:
+    if sum_w_psf is None or psf_half < 0:
         return weight * canon_psf, half_v
     if half_v > psf_half:
         sum_w_psf = _center_pad_kernel(sum_w_psf, half_v)
@@ -685,57 +693,130 @@ def _add_weighted_psf(
     return sum_w_psf, psf_half
 
 
-def _finalize_band_accumulator(
-    cache: _SceneTemplateCache,
+def _init_band_state(
     selected_arr: NDArray[np.int64],
-    w_sum: float,
-    weights_raw: list[float],
-    sum_w_img: NDArray[np.float64],
-    sum_w2_var: NDArray[np.float64],
-    sum_w_psf: NDArray[np.float64],
-    psf_half: int,
-    sum_w_err_e: float,
-    sum_w_err_n: float,
+    prev: _BandAccumulator | None,
+    shape: tuple[int, int],
+) -> tuple[_BandAccumState, NDArray[np.int64]]:
+    """Return ``(state, delta_obs)`` extending strict-prefix ``prev`` or starting fresh."""
+    if (
+        prev is not None
+        and selected_arr.size > prev.selected_obs_arr.size
+        and np.array_equal(selected_arr[: prev.selected_obs_arr.size], prev.selected_obs_arr)
+    ):
+        state = _BandAccumState(
+            selected_arr,
+            prev.w_sum,
+            prev.weights_raw,
+            prev.sum_w_img,
+            prev.sum_w2_var,
+            prev.sum_w_psf,
+            prev.psf_half,
+            prev.sum_w_err_e,
+            prev.sum_w_err_n,
+            prev.sum_w_true_psf,
+            prev.true_psf_half,
+        )
+        return state, selected_arr[prev.selected_obs_arr.size :]
+    state = _BandAccumState(
+        selected_arr,
+        0.0,
+        [],
+        np.zeros(shape, dtype=np.float64),
+        np.zeros(shape, dtype=np.float64),
+        np.empty((0, 0), dtype=np.float64),
+        -1,
+        0.0,
+        0.0,
+    )
+    return state, selected_arr
+
+
+def _finalize_band_accumulator(
+    state: _BandAccumState,
+    cache: _SceneTemplateCache,
     astrometric_error: float,
     cell_size_px: int,
+    psf_is_isotropic: bool,
+    true_psf_is_isotropic: bool = False,
 ) -> _BandAccumulator:
-    """Normalize running coadd sums into a frozen ``Template`` and wrap in ``_BandAccumulator``."""
+    """Normalize running coadd state into a frozen ``Template`` and ``_BandAccumulator``."""
     grid = cache.grid
     _, _, origin_i_nat, origin_j_nat, _, _ = cache.layout
+    w_sum = state.w_sum
+    native_scale = grid.native_pixel_scale
     image = ImagePlane(
-        np.asarray(sum_w_img / w_sum, dtype=np.float64),
-        np.asarray(sum_w2_var / (w_sum * w_sum), dtype=np.float64),
+        np.asarray(state.sum_w_img / w_sum, dtype=np.float64),
+        np.asarray(state.sum_w2_var / (w_sum * w_sum), dtype=np.float64),
         grid.ra0,
         grid.dec0,
         0.0,
-        grid.native_pixel_scale,
+        native_scale,
         origin_i_nat,
         origin_j_nat,
     )
-    psf_kernel = np.asarray(sum_w_psf / float(sum_w_psf.sum()), dtype=np.float64)
-    err_tmpl = (0.0, 0.0) if astrometric_error == 0.0 else (sum_w_err_e / w_sum, sum_w_err_n / w_sum)
+    psf_kernel = np.asarray(state.sum_w_psf / float(state.sum_w_psf.sum()), dtype=np.float64)
+    est_tpsf = TemplatePSF._from_trusted(psf_kernel, native_scale, is_isotropic=psf_is_isotropic)
+    true_tpsf: TemplatePSF | None = None
+    if state.sum_w_true_psf is not None:
+        true_kernel = np.asarray(state.sum_w_true_psf / float(state.sum_w_true_psf.sum()), dtype=np.float64)
+        true_tpsf = TemplatePSF._from_trusted(true_kernel, native_scale, is_isotropic=true_psf_is_isotropic)
+    err_tmpl = (
+        (0.0, 0.0) if astrometric_error == 0.0 else (state.sum_w_err_e / w_sum, state.sum_w_err_n / w_sum)
+    )
     template = Template._from_trusted(
         image,
-        TemplatePSF._from_trusted(psf_kernel, grid.native_pixel_scale),
+        est_tpsf,
         1.0 / w_sum,
         err_tmpl,
-        tuple(selected_arr.tolist()),
-        tuple(w / w_sum for w in weights_raw),
+        tuple(state.selected_obs_arr.tolist()),
+        tuple(w / w_sum for w in state.weights_raw),
         astrometric_error,
         cell_size_px,
+        true_psf=true_tpsf,
     )
     return _BandAccumulator(
-        selected_arr,
+        state.selected_obs_arr,
         w_sum,
-        weights_raw,
-        sum_w_img,
-        sum_w2_var,
-        sum_w_psf,
-        psf_half,
-        sum_w_err_e,
-        sum_w_err_n,
-        template,
+        state.weights_raw,
+        state.sum_w_img,
+        state.sum_w2_var,
+        state.sum_w_psf,
+        state.psf_half,
+        state.sum_w_err_e,
+        state.sum_w_err_n,
+        state.sum_w_true_psf,
+        state.true_psf_half,
+        template=template,
     )
+
+
+def _accumulate_visit_psfs(
+    state: _BandAccumState,
+    psf: PSFModel,
+    psf_est: PSFModel,
+    obs_idx: int,
+    native_scale: float,
+    true_canon_v: NDArray[np.float64],
+    true_half_v: int,
+    weight: float,
+) -> None:
+    """Update estimated and (when distinct) true PSF coadd sums for a single visit."""
+    if psf_est is not psf:
+        est_half_v = psf_native_half_width(psf_est, obs_idx, rotation=0.0)
+        est_canon_v = render_native_psf_stamp(
+            psf_est, obs_idx, native_scale, half_width=est_half_v, rotation=0.0
+        )
+        state.sum_w_psf, state.psf_half = _add_weighted_psf(
+            state.sum_w_psf, state.psf_half, est_canon_v, est_half_v, weight
+        )
+        state.sum_w_true_psf, state.true_psf_half = _add_weighted_psf(
+            state.sum_w_true_psf, state.true_psf_half, true_canon_v, true_half_v, weight
+        )
+    else:
+        state.sum_w_psf, state.psf_half = _add_weighted_psf(
+            state.sum_w_psf, state.psf_half, true_canon_v, true_half_v, weight
+        )
 
 
 def _accumulate_coadd_visits(
@@ -751,21 +832,7 @@ def _accumulate_coadd_visits(
     """Extend a strict-prefix ``_BandAccumulator`` or rebuild from scratch for ``selected_arr``."""
     grid, layout = cache.grid, cache.layout
     native_scale = grid.native_pixel_scale
-    if (
-        prev is not None
-        and selected_arr.size > prev.selected_obs_arr.size
-        and np.array_equal(selected_arr[: prev.selected_obs_arr.size], prev.selected_obs_arr)
-    ):
-        delta = selected_arr[prev.selected_obs_arr.size :]
-        w_sum, weights_raw = prev.w_sum, prev.weights_raw
-        sum_w_img, sum_w2_var = prev.sum_w_img, prev.sum_w2_var
-        sum_w_psf, psf_half = prev.sum_w_psf, prev.psf_half
-        sum_w_err_e, sum_w_err_n = prev.sum_w_err_e, prev.sum_w_err_n
-    else:
-        delta, w_sum, weights_raw = selected_arr, 0.0, []
-        shape = (layout[0], layout[1])
-        sum_w_img, sum_w2_var = np.zeros(shape, dtype=np.float64), np.zeros(shape, dtype=np.float64)
-        sum_w_psf, psf_half, sum_w_err_e, sum_w_err_n = np.empty((0, 0), dtype=np.float64), -1, 0.0, 0.0
+    state, delta = _init_band_state(selected_arr, prev, (layout[0], layout[1]))
 
     band_bg_vars, band_zps, band_err = cache.band_metadata(work, band, astrometric_error, cell_size_px)
     delta_list = delta.tolist()
@@ -774,12 +841,16 @@ def _accumulate_coadd_visits(
         raise ValueError("CoaddTemplates requires strictly positive finite visit background variance.")
 
     psf, static_light = work["psf"], work["static_light"]
+    psf_est = psf.estimated
+    track_true = psf_est is not psf
     static_fft = None if static_light is None else static_light.fourier(band)
     for obs_idx, pos in zip(delta_list, delta_pos, strict=True):
         bg_v, zp_v = float(band_bg_vars[pos]), float(band_zps[pos])
         w_v = 1.0 / bg_v
-        half_v = psf_native_half_width(psf, obs_idx)
-        canon_psf_v = render_native_psf_stamp(psf, obs_idx, native_scale, half_width=half_v)
+        true_half_v = psf_native_half_width(psf, obs_idx, rotation=0.0)
+        true_canon_v = render_native_psf_stamp(
+            psf, obs_idx, native_scale, half_width=true_half_v, rotation=0.0
+        )
         img_v = _convolve_static_light_native(static_fft, psf, obs_idx, grid, layout)
         transients_v = cache.transients_by_obs.get(obs_idx)
         if transients_v is not None:
@@ -789,8 +860,8 @@ def _accumulate_coadd_visits(
                 psf,
                 obs_idx,
                 native_scale,
-                half_width=half_v,
-                canon_psf=canon_psf_v,
+                half_width=true_half_v,
+                canon_psf=true_canon_v,
             )
         var_v = bg_v + np.maximum(img_v, 0.0) * zp_v
         z_v = _draw_visit_unit_noise_grid(
@@ -805,28 +876,22 @@ def _accumulate_coadd_visits(
             stream=TEMPLATE_NOISE_STREAM,
         )
 
-        w_sum += w_v
-        weights_raw.append(w_v)
-        sum_w_img += w_v * (img_v + np.sqrt(var_v) * z_v)
-        sum_w2_var += (w_v * w_v) * var_v
-        sum_w_psf, psf_half = _add_weighted_psf(sum_w_psf, psf_half, canon_psf_v, half_v, w_v)
+        state.w_sum += w_v
+        state.weights_raw.append(w_v)
+        state.sum_w_img += w_v * (img_v + np.sqrt(var_v) * z_v)
+        state.sum_w2_var += (w_v * w_v) * var_v
+        _accumulate_visit_psfs(state, psf, psf_est, obs_idx, native_scale, true_canon_v, true_half_v, w_v)
         if band_err is not None:
-            sum_w_err_e += w_v * float(band_err[0][pos])
-            sum_w_err_n += w_v * float(band_err[1][pos])
+            state.sum_w_err_e += w_v * float(band_err[0][pos])
+            state.sum_w_err_n += w_v * float(band_err[1][pos])
 
     return _finalize_band_accumulator(
+        state,
         cache,
-        selected_arr,
-        w_sum,
-        weights_raw,
-        sum_w_img,
-        sum_w2_var,
-        sum_w_psf,
-        psf_half,
-        sum_w_err_e,
-        sum_w_err_n,
         astrometric_error,
         cell_size_px,
+        psf_est.is_isotropic,
+        psf.is_isotropic if track_true else False,
     )
 
 
@@ -837,7 +902,10 @@ class CoaddTemplates(TemplatesStage):
     visit epoch, accumulates each visit's expected native image plus keyed visit
     noise weighted by inverse background variance ``w_v = 1 / bg_var_v``, and
     caches running unnormalized sums per band in a private ``scene``-lifetime
-    workspace product for :math:`O(V)` incremental updates.
+    workspace product for :math:`O(V)` incremental updates. Forward pixels use
+    the true ``psf``; ``Template.psf`` stores the weighted ``psf.estimated``
+    stamp, and ``Template.true_psf`` is ``None`` when ``psf.estimated is psf``
+    or otherwise the weighted true ``psf`` stamp.
 
     Survey-specific subclasses override ``_select_visits(candidate_obs_idx, work)``
     to apply seeing, transparency, or release-calendar cuts while inheriting the

@@ -16,6 +16,7 @@ from emulynx.images import (
     DEFAULT_DETECTOR_CELL_PX,
     TEMPLATE_NOISE_STREAM,
     CoaddTemplates,
+    Gaussian,
     ImagePlane,
     Moffat,
     SceneGrid,
@@ -38,8 +39,10 @@ from emulynx.images.templates import (
 from emulynx.sampler import sky_to_tangent, tangent_to_sky
 
 from .conftest import (
+    DipolePSFModel,
     EllipticalPSFModel,
     FakeStaticLightPlane,
+    NoisyEstimatedPSFModel,
     make_survey_from_obstable,
     make_visit_context,
 )
@@ -289,6 +292,13 @@ def _assert_templates_equal(actual: Template | None, expected: Template | None) 
     np.testing.assert_array_equal(actual.image.data, expected.image.data)
     np.testing.assert_array_equal(actual.image.variance, expected.image.variance)
     np.testing.assert_array_equal(actual.psf.kernel, expected.psf.kernel)
+    assert actual.psf.is_isotropic is expected.psf.is_isotropic
+    if expected.true_psf is None:
+        assert actual.true_psf is None
+    else:
+        assert actual.true_psf is not None
+        assert actual.true_psf.is_isotropic is expected.true_psf.is_isotropic
+        np.testing.assert_array_equal(actual.true_psf.kernel, expected.true_psf.kernel)
 
 
 def _expected_transient_plane(
@@ -982,3 +992,216 @@ def test_coadd_templates_expands_grid_for_cutout_size_and_psf_support(
     assert (tmpl.image.origin_i, tmpl.image.origin_j) == (origin_i_nat, origin_j_nat)
     assert tmpl.image.shape[0] > base_tmpl.image.shape[0]
     assert tmpl.image.shape[1] > base_tmpl.image.shape[1]
+
+
+class _VaryingHalfWidthDipolePSF(DipolePSFModel):
+    """DipolePSFModel with per-visit native stamp half-widths for widening tests."""
+
+    def __init__(self, obs: ObsTable, half_widths: dict[int, int], **kwargs: Any) -> None:
+        super().__init__(obs, fixed_half_width=max(half_widths.values()), **kwargs)
+        self._half_widths = dict(half_widths)
+
+    def native_stamp_half_width(self, obs_idx: int, *, rotation: float = 0.0) -> int | None:
+        _ = rotation
+        return self._half_widths[obs_idx]
+
+
+def _run_coadd_with_psf(
+    work: Workspace,
+    run_stage: Callable[..., None],
+    psf: Any,
+    static_light: Any,
+    obs_idx: int,
+    *,
+    stage: CoaddTemplates | None = None,
+) -> Template:
+    """Inject ``psf`` and ``static_light`` once, then run CoaddTemplates for ``obs_idx``."""
+    with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
+        work["psf"] = psf
+    with work._stage_scope(
+        1, Stage(), reads=frozenset(), writes=frozenset({"static_light"}), nested_specs={}
+    ):
+        work["static_light"] = static_light
+    work._set_visit(make_visit_context(obs_idx, 60000.0 + obs_idx, "r", pixel_scale=0.2))
+    run_stage(work, CoaddTemplates() if stage is None else stage, stage_idx=2)
+    with work._stage_scope(3, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}):
+        tmpl = work["template"]
+    assert isinstance(tmpl, Template)
+    return tmpl
+
+
+@pytest.mark.parametrize("profile", [Gaussian(), Moffat(beta=2.5)], ids=["gaussian", "moffat_2p5"])
+def test_coadd_templates_dual_psf_analytic_is_isotropic_no_extra_render(
+    monkeypatch: pytest.MonkeyPatch,
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_components: Callable[..., ComponentTable],
+    profile: Any,
+) -> None:
+    """Analytic isotropic PSFs set is_isotropic=True, true_psf=None, and render once per visit."""
+    from emulynx.images.templates import _COADD_CACHE_PRODUCT
+
+    obs = _make_coadd_obstable(
+        seeing=[0.7, 1.0, 0.85, 0.9],
+        sky_bg_e=[350.0, 600.0, 450.0, 500.0],
+        times=[60000.0, 60001.0, 60002.0, 60003.0],
+    )
+    comps = make_components([(180.0, 0.0, [(0, 60000.0, 500.0, "r")])])
+    work = make_workspace(
+        survey_info=make_survey_from_obstable(obs),
+        components=comps,
+        extra_lifetimes={_COADD_CACHE_PRODUCT: "scene"},
+    )
+    psf = profile.bind(obs)
+    assert psf.estimated is psf and psf.is_isotropic is True
+    render_calls = 0
+    orig_render = psf.render
+
+    def _counting_render(obs_idx: int, grid_spec: Any) -> np.ndarray:
+        nonlocal render_calls
+        render_calls += 1
+        return orig_render(obs_idx, grid_spec)
+
+    monkeypatch.setattr(psf, "render", _counting_render)
+    tmpl = _run_coadd_with_psf(work, run_stage_in_workspace, psf, None, 3)
+
+    assert tmpl.obs_indices == (0, 1, 2)
+    assert tmpl.psf.is_isotropic is True
+    assert tmpl.true_psf is None
+    assert render_calls == 3
+
+
+@pytest.mark.parametrize("est_kind", ["dipole", "gaussian"], ids=["dipole_est", "gaussian_est"])
+def test_coadd_templates_dual_psf_independent_widening_and_immutability(
+    monkeypatch: pytest.MonkeyPatch,
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_components: Callable[..., ComponentTable],
+    est_kind: str,
+) -> None:
+    """Dual-PSF CoaddTemplates tracks widened true_psf/psf independently with bit-identical snapshots."""
+    from emulynx.images.templates import _COADD_CACHE_PRODUCT
+
+    native_scale = 0.2
+    obs = _make_coadd_obstable(
+        seeing=[0.60, 1.00, 0.70, 0.85],
+        sky_bg_e=[350.0, 700.0, 450.0, 500.0],
+        zp=[1.0, 1.2, 0.9, 1.0],
+        times=[60000.0, 60001.0, 60002.0, 60003.0],
+    )
+    survey = make_survey_from_obstable(obs)
+    grid = SceneGrid(180.0, 0.0, native_scale, 2, 128, 128, -64, -64, 0)
+    fake_static = _make_fake_static(grid, ((-grid.origin_j, -grid.origin_i, 1500.0),))
+    # Transient placed at integer native pixel (0, 0) verifies true_canon reuse during stamping.
+    comps = make_components([(180.0, 0.0, [(0, 60000.0, 600.0, "r")])])
+
+    true_model = _VaryingHalfWidthDipolePSF(
+        obs,
+        {0: 10, 1: 15, 2: 11, 3: 12},
+        sigma_arcsec=0.40,
+        lobe_offset_arcsec=0.50,
+        lobe_amp=0.30,
+        neg_ring_amp=0.05,
+    )
+    est_model: Any = (
+        _VaryingHalfWidthDipolePSF(
+            obs,
+            {0: 12, 1: 14, 2: 11, 3: 12},
+            sigma_arcsec=0.28,
+            lobe_offset_arcsec=0.32,
+            lobe_amp=0.14,
+            neg_ring_amp=0.06,
+        )
+        if est_kind == "dipole"
+        else Gaussian().bind(obs)
+    )
+    wrapped = NoisyEstimatedPSFModel(true_model, est_model)
+    native_true_renders: list[int] = []
+    orig_true_render = true_model.render
+
+    def _spy_true_render(obs_idx: int, grid_spec: Any) -> np.ndarray:
+        if grid_spec.oversampling == 1:
+            native_true_renders.append(obs_idx)
+        return orig_true_render(obs_idx, grid_spec)
+
+    monkeypatch.setattr(true_model, "render", _spy_true_render)
+
+    def _make_work() -> Workspace:
+        return make_workspace(
+            survey_info=survey,
+            components=comps,
+            extra_lifetimes={_COADD_CACHE_PRODUCT: "scene"},
+        )
+
+    stage = CoaddTemplates()
+    work_inc = _make_work()
+    tmpls_inc: list[Template] = []
+    snaps: list[tuple[np.ndarray, np.ndarray]] = []
+    for visit_idx in (1, 2, 3):
+        t = _run_coadd_with_psf(
+            work_inc, run_stage_in_workspace, wrapped, fake_static, visit_idx, stage=stage
+        )
+        assert t.true_psf is not None and t.true_psf is not t.psf
+        tmpls_inc.append(t)
+        snaps.append((t.psf.kernel.copy(), t.true_psf.kernel.copy()))
+
+    # Exactly one native-scale true PSF render per accumulated visit (reused for transient stamping).
+    assert native_true_renders == [0, 1, 2]
+
+    # Earlier snapshots remain untouched after subsequent widening prefix extensions.
+    for t_snap, (prev_est, prev_true) in zip(tmpls_inc, snaps, strict=True):
+        assert t_snap.true_psf is not None
+        assert not t_snap.psf.kernel.flags.writeable and not t_snap.true_psf.kernel.flags.writeable
+        np.testing.assert_array_equal(t_snap.psf.kernel, prev_est)
+        np.testing.assert_array_equal(t_snap.true_psf.kernel, prev_true)
+
+    # Check independent half-width progression for dipole_est (est: 12->14->14, true: 10->15->15).
+    if est_kind == "dipole":
+        assert [t.psf.half_width for t in tmpls_inc] == [12, 14, 14]
+        assert [t.true_psf.half_width for t in tmpls_inc if t.true_psf is not None] == [10, 15, 15]
+
+    tmpl_inc = tmpls_inc[-1]
+    assert tmpl_inc.obs_indices == (0, 1, 2)
+    assert tmpl_inc.true_psf is not None
+    assert tmpl_inc.psf.is_isotropic is est_model.is_isotropic
+    assert tmpl_inc.true_psf.is_isotropic is true_model.is_isotropic
+    assert float(tmpl_inc.true_psf.kernel.min()) < 0.0
+    if est_kind == "dipole":
+        assert float(tmpl_inc.psf.kernel.min()) < 0.0
+
+    # Incremental-vs-fresh parity and accumulator buffer isolation.
+    work_fresh = _make_work()
+    tmpl_fresh = _run_coadd_with_psf(work_fresh, run_stage_in_workspace, wrapped, fake_static, 3)
+    _assert_templates_equal(tmpl_inc, tmpl_fresh)
+    with work_inc._stage_scope(
+        4, Stage(), reads=frozenset({_COADD_CACHE_PRODUCT}), writes=frozenset(), nested_specs={}
+    ):
+        acc = work_inc[_COADD_CACHE_PRODUCT].accumulators["r"]
+        assert not np.shares_memory(tmpl_inc.psf.kernel, acc.sum_w_psf)
+        assert acc.sum_w_true_psf is not None
+        assert not np.shares_memory(tmpl_inc.true_psf.kernel, acc.sum_w_true_psf)
+
+    # Forward pixels match a single-PSF coadd run with true_model bit-for-bit.
+    work_true = _make_work()
+    tmpl_true_only = _run_coadd_with_psf(work_true, run_stage_in_workspace, true_model, fake_static, 3)
+    assert tmpl_true_only.true_psf is None
+    assert tmpl_inc.image.variance is not None and tmpl_true_only.image.variance is not None
+    np.testing.assert_array_equal(tmpl_inc.image.data, tmpl_true_only.image.data)
+    np.testing.assert_array_equal(tmpl_inc.image.variance, tmpl_true_only.image.variance)
+    np.testing.assert_array_equal(tmpl_inc.true_psf.kernel, tmpl_true_only.psf.kernel)
+
+    # Compare both kernels against independent inverse-variance-weighted stamp averages.
+    contributing = (0, 1, 2)
+    bg_vars = np.array([float(visit_background_variance(obs, v)) for v in contributing], dtype=np.float64)
+    w_tilde = (1.0 / bg_vars) / float(np.sum(1.0 / bg_vars))
+    for model, actual_tpsf in ((est_model, tmpl_inc.psf), (true_model, tmpl_inc.true_psf)):
+        halves = [psf_native_half_width(model, v, rotation=0.0) for v in contributing]
+        max_half = max(halves)
+        exp_k = np.zeros((2 * max_half + 1, 2 * max_half + 1), dtype=np.float64)
+        for k, v in enumerate(contributing):
+            exp_k += w_tilde[k] * _center_pad_kernel(
+                render_native_psf_stamp(model, v, native_scale, half_width=halves[k], rotation=0.0), max_half
+            )
+        exp_k /= float(exp_k.sum())
+        assert float(actual_tpsf.kernel.sum()) == pytest.approx(1.0, rel=1e-14, abs=1e-14)
+        np.testing.assert_allclose(actual_tpsf.kernel, exp_k, rtol=1e-14, atol=1e-14)
