@@ -31,6 +31,7 @@ from emulynx.images import (
 )
 from emulynx.images import templates as _templates_mod
 from emulynx.images.templates import (
+    _COADD_CACHE_PRODUCT,
     _center_pad_kernel,
     _convolve_static_light_native,
     _native_grid_layout,
@@ -953,8 +954,6 @@ def test_coadd_templates_expands_grid_for_cutout_size_and_psf_support(
     make_components: Callable[..., ComponentTable],
 ) -> None:
     """CoaddTemplates expands its native grid for image_cutout_size=102 and wide PSF support."""
-    from emulynx.images.templates import _COADD_CACHE_PRODUCT
-
     obs = _make_coadd_obstable(seeing=[0.8, 0.9], times=[60000.0, 60001.0])
     survey = make_survey_from_obstable(obs)
     comps = make_components([(180.0, 0.0, [(0, 60000.0, 0.0, "r")])])
@@ -1039,8 +1038,6 @@ def test_coadd_templates_dual_psf_analytic_is_isotropic_no_extra_render(
     profile: Any,
 ) -> None:
     """Analytic isotropic PSFs set is_isotropic=True, true_psf=None, and render once per visit."""
-    from emulynx.images.templates import _COADD_CACHE_PRODUCT
-
     obs = _make_coadd_obstable(
         seeing=[0.7, 1.0, 0.85, 0.9],
         sky_bg_e=[350.0, 600.0, 450.0, 500.0],
@@ -1080,8 +1077,6 @@ def test_coadd_templates_dual_psf_independent_widening_and_immutability(
     est_kind: str,
 ) -> None:
     """Dual-PSF CoaddTemplates tracks widened true_psf/psf independently with bit-identical snapshots."""
-    from emulynx.images.templates import _COADD_CACHE_PRODUCT
-
     native_scale = 0.2
     obs = _make_coadd_obstable(
         seeing=[0.60, 1.00, 0.70, 0.85],
@@ -1241,8 +1236,6 @@ def test_coadd_templates_failed_psf_render_retry_matches_fresh(
     make_components: Callable[..., ComponentTable],
 ) -> None:
     """Mid-extension psf_est.render failure discards mutated buffers so retry matches fresh build."""
-    from emulynx.images.templates import _COADD_CACHE_PRODUCT
-
     obs = _make_coadd_obstable(
         seeing=[0.60, 1.00, 0.70, 0.85],
         sky_bg_e=[350.0, 700.0, 450.0, 500.0],

@@ -165,7 +165,8 @@ class Template:
     ------
     TypeError
         If ``obs_indices`` or ``cell_size_px`` contains non-integer or boolean values,
-        or if ``true_psf`` is neither ``None`` nor a :class:`TemplatePSF`.
+        if ``psf`` is not a :class:`TemplatePSF`, or if ``true_psf`` is neither
+        ``None`` nor a :class:`TemplatePSF`.
     ValueError
         If ``image`` is rotated, lacks ``variance``, mismatches ``psf.pixel_scale`` or
         ``true_psf.pixel_scale``, or if any numeric metadata field violates its physical
@@ -188,12 +189,13 @@ class Template:
             raise ValueError(f"Template image must be north-up (rotation == 0.0), got {self.image.rotation}.")
         if self.image.variance is None:
             raise ValueError("Template image must carry a non-None variance array.")
-        if self.true_psf is not None and not isinstance(self.true_psf, TemplatePSF):
-            raise TypeError(
-                f"Template.true_psf must be a TemplatePSF or None, got {type(self.true_psf).__name__}."
-            )
         for name, psf_item in (("psf", self.psf), ("true_psf", self.true_psf)):
-            if psf_item is not None and not math.isclose(
+            if name == "true_psf" and psf_item is None:
+                continue
+            if not isinstance(psf_item, TemplatePSF):
+                expected = "TemplatePSF or None" if name == "true_psf" else "TemplatePSF"
+                raise TypeError(f"Template.{name} must be a {expected}, got {type(psf_item).__name__}.")
+            if not math.isclose(
                 self.image.pixel_scale, psf_item.pixel_scale, rel_tol=_UNIFORM_SCALE_RTOL, abs_tol=0.0
             ):
                 raise ValueError(
@@ -780,7 +782,6 @@ def _accumulate_coadd_visits(
     psf_est = psf.estimated
     track_true = psf_est is not psf
     static_fft = None if static_light is None else static_light.fourier(band)
-    evicted = False
     for obs_idx, pos in zip(delta_list, delta_pos, strict=True):
         bg_v, zp_v = float(band_bg_vars[pos]), float(band_zps[pos])
         w_v = 1.0 / bg_v
@@ -816,9 +817,7 @@ def _accumulate_coadd_visits(
         )
 
         # Evict cached entry before mutating prev's buffers so mid-extension failures cannot poison retries.
-        if not evicted:
-            cache.accumulators.pop(band, None)
-            evicted = True
+        cache.accumulators.pop(band, None)
         state.w_sum += w_v
         state.weights_raw.append(w_v)
         state.sum_w_img += w_v * (img_v + np.sqrt(var_v) * z_v)

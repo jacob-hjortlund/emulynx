@@ -635,6 +635,17 @@ def test_template_psf_is_isotropic_and_template_true_psf_validation() -> None:
     )
     assert tmpl_dual.true_psf is close_true_psf
 
+    for bad_psf in (None, kernel):
+        with pytest.raises(TypeError, match=r"Template\.psf"):
+            Template(
+                image=plane,
+                psf=bad_psf,  # type: ignore[arg-type]
+                mean_variance=0.0,
+                err_tmpl=(0.0, 0.0),
+                obs_indices=(0,),
+                weights=(1.0,),
+            )
+
     with pytest.raises(TypeError, match="true_psf"):
         Template(
             image=plane,
@@ -806,7 +817,7 @@ def test_render_native_psf_stamp_and_perfect_templates_reject_wrong_shape(
 
     obs = make_seeing_obstable(0.8, pixel_scale=0.2)
     bad_psf = _WrongShapePSFModel(obs, fixed_half_width=5)
-    with pytest.raises(ValueError, match="shape"):
+    with pytest.raises(ValueError, match="PSFModel.render returned shape"):
         render_native_psf_stamp(bad_psf, 0, 0.2, rotation=0.0)
 
     visit = make_visit_context(0, 60000.0, "r", pixel_scale=0.2)
@@ -814,5 +825,5 @@ def test_render_native_psf_stamp_and_perfect_templates_reject_wrong_shape(
     with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
         work["psf"] = bad_psf
     run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
-    with pytest.raises(ValueError, match="shape"):
+    with pytest.raises(ValueError, match="PSFModel.render returned shape"):
         run_stage_in_workspace(work, PerfectTemplates(), stage_idx=2)
