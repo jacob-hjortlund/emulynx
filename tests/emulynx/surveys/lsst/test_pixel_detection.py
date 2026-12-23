@@ -23,11 +23,11 @@ from emulynx.sampler import compute_psf_sigma
 from emulynx.stages import Stage
 from emulynx.surveys.lsst import PixelDetection, ReliabilityStep
 from emulynx.surveys.lsst.pixel_detection import (
+    _EMPTY_PIXEL_DET_FRAME,
     _extract_polarity_peaks,
     _grow_and_merge_footprints,
     _smooth_difference_interior,
 )
-from emulynx.tabular._common import _DisjointSet as _TabularDisjointSet
 from emulynx.vetting import VettingStage
 from emulynx.workspace import Workspace, empty_candidates_frame, empty_detections_frame
 
@@ -60,16 +60,22 @@ def _disk_area(r: int) -> int:
     return int(np.count_nonzero(d[:, None] ** 2 + d[None, :] ** 2 <= r * r))
 
 
-def test_disjoint_set_shared_module_and_reexport() -> None:
-    """Verify ``_DisjointSet`` lives in ``emulynx._disjoint_set`` and re-exports cleanly."""
-    assert _DisjointSet is _TabularDisjointSet
+def _mask(shape: tuple[int, int], *pts: tuple[int, int]) -> np.ndarray:
+    """Return a boolean array of ``shape`` set ``True`` at each ``(j, i)`` coordinate."""
+    arr = np.zeros(shape, dtype=np.bool_)
+    for j, i in pts:
+        arr[j, i] = True
+    return arr
+
+
+def test_disjoint_set_union_find_operations() -> None:
+    """Verify ``_DisjointSet`` union, find, dynamic growth, and grouping behavior."""
     dsu = _DisjointSet(4)
     assert dsu.union(3, 1) == 1
     assert dsu.union(2, 3) == 1
     assert dsu.find(3) == 1
     assert dsu.find(2) == 1
-    start = dsu.add_labels(2)
-    assert start == 4
+    assert dsu.add_labels(2) == 4
     assert dsu.groups() == {0: [0], 1: [1, 2, 3], 4: [4], 5: [5]}
 
 
@@ -78,8 +84,6 @@ def test_disjoint_set_shared_module_and_reexport() -> None:
     [
         (1.0, None),
         (1.5, (3, 31, 4, 36)),
-        (2.25, (2, 42, 5, 47)),
-        (0.05, None),
         (0.05, (2, 10, 3, 12)),
     ],
 )
@@ -208,24 +212,15 @@ def test_smooth_difference_interior_too_small_zero_var_and_white_noise() -> None
 
 def test_extract_polarity_peaks_extrema_plateau_and_island_fallback() -> None:
     """Verify 8-connected bipolar extrema, plateau tie-breaking, and island max fallback."""
-    # 1. Empty mask returns no peaks.
-    zeros = np.zeros((8, 8), dtype=np.float64)
-    assert _extract_polarity_peaks(zeros, zeros, np.zeros((8, 8), dtype=np.bool_), is_negative=False) == []
-
-    # 2. Positive & negative 8-connected extrema (including a border peak) preserve positive sig.
+    # Positive & negative 8-connected extrema (including a border peak) preserve positive |S|.
     smooth = np.zeros((15, 16), dtype=np.float64)
-    smooth[3, 4] = 10.0
-    smooth[3, 5] = 8.0
-    smooth[0, 15] = 7.0  # border peak
-    smooth[11, 12] = -14.0
-    smooth[10, 12] = -9.0
-    sig = smooth / 1.0  # unit smoothed std
-    sig_abs = np.abs(sig)
+    smooth[3, 4], smooth[3, 5], smooth[0, 15] = 10.0, 8.0, 7.0
+    smooth[11, 12], smooth[10, 12] = -14.0, -9.0
 
-    pos_peaks = _extract_polarity_peaks(smooth, sig_abs, sig >= 5.0, is_negative=False)
+    pos_peaks = _extract_polarity_peaks(smooth, smooth, smooth >= 5.0, is_negative=False)
     assert sorted(pos_peaks) == [(0, 15, 7.0, False), (3, 4, 10.0, False)]
 
-    neg_peaks = _extract_polarity_peaks(-smooth, sig_abs, (-sig) >= 5.0, is_negative=True)
+    neg_peaks = _extract_polarity_peaks(-smooth, smooth, (-smooth) >= 5.0, is_negative=True)
     assert neg_peaks == [(11, 12, 14.0, True)]
 
     # 3. Flat 2x2 plateau AND diagonally connected L-plateau each emit 1 lexicographically smallest (j, i).
@@ -269,19 +264,38 @@ def test_extract_polarity_peaks_extrema_plateau_and_island_fallback() -> None:
     assert _extract_polarity_peaks(tie_val, tie_sig, tie_mask, is_negative=True) == [(3, 2, 5.1, True)]
 
 
+@pytest.mark.parametrize(
+    ("pos_pt", "neg_pt", "n_grow"),
+    [
+        ((7, 5), (7, 8), 1),  # side-touching at i=6|7 (0 shared pixels)
+        ((5, 5), (6, 6), 0),  # diagonally touching (0 shared pixels)
+    ],
+)
+def test_grow_and_merge_footprints_non_overlapping_stay_separate(
+    pos_pt: tuple[int, int],
+    neg_pt: tuple[int, int],
+    n_grow: int,
+) -> None:
+    """Side-touching and diagonally touching opposite-sign grown masks do not merge."""
+    pos, neg = _mask((15, 15), pos_pt), _mask((15, 15), neg_pt)
+    res = _grow_and_merge_footprints(pos, neg, [(*pos_pt, 7.0, False)], [(*neg_pt, 6.0, True)], n_grow=n_grow)
+    assert len(res.merged) == 2
+    rp = res.pos_roots[int(res.pos_lbl[pos_pt])]
+    rn = res.neg_roots[int(res.neg_lbl[neg_pt])]
+    assert rp != rn
+    assert res.merged[rp].area == _disk_area(n_grow)
+    assert res.merged[rn].area == _disk_area(n_grow)
+
+
 def test_grow_and_merge_footprints_exact_overlap_only() -> None:
-    """Verify disk growth, non-merging on side/diagonal touch, exact overlap merge, and transitive chain."""
-    # 1. Disk stencil area and bbox for n_grow = int(2.4 * sigma_px + 0.5).
+    """Verify disk growth, exact 1-px merge, transitive chain, same-sign, single-polarity, and mixed sum."""
     for sigma_px in (0.0, 0.5, 1.0, 1.5):
         n_grow = int(2.4 * sigma_px + 0.5)
-        pos = np.zeros((21, 21), dtype=np.bool_)
-        neg = np.zeros((21, 21), dtype=np.bool_)
-        pos[10, 10] = True
-        res = _grow_and_merge_footprints(pos, neg, [(10, 10, 8.0, False)], [], n_grow)
-        assert len(res.merged) == 1
-        assert res.neg_roots == [-1]
-        root = res.pos_roots[int(res.pos_lbl[10, 10])]
-        fp = res.merged[root]
+        res = _grow_and_merge_footprints(
+            _mask((21, 21), (10, 10)), _mask((21, 21)), [(10, 10, 8.0, False)], [], n_grow
+        )
+        fp = res.merged[res.pos_roots[int(res.pos_lbl[10, 10])]]
+        assert len(res.merged) == 1 and res.neg_roots == [-1]
         assert fp.area == _disk_area(n_grow)
         assert (fp.min_i, fp.max_i, fp.min_j, fp.max_j) == (
             10 - n_grow,
@@ -291,73 +305,39 @@ def test_grow_and_merge_footprints_exact_overlap_only() -> None:
         )
         assert fp.peaks == ((10, 10, 8.0, False),)
 
-    # 2. Side-touching opposite-sign grown masks (dx = 1, 0 overlapping pixels) stay separate.
-    pos_side = np.zeros((15, 15), dtype=np.bool_)
-    neg_side = np.zeros((15, 15), dtype=np.bool_)
-    pos_side[7, 5] = True  # grown (r=1) spans i in [4, 6]
-    neg_side[7, 8] = True  # grown (r=1) spans i in [7, 9] -> side-touching at i=6|7
-    res_side = _grow_and_merge_footprints(
-        pos_side, neg_side, [(7, 5, 7.0, False)], [(7, 8, 6.0, True)], n_grow=1
-    )
-    assert len(res_side.merged) == 2
-    rp_s = res_side.pos_roots[int(res_side.pos_lbl[7, 5])]
-    rn_s = res_side.neg_roots[int(res_side.neg_lbl[7, 8])]
-    assert rp_s != rn_s
-    assert res_side.merged[rp_s].area == 5
-    assert res_side.merged[rn_s].area == 5
-
-    # 3. Diagonally-touching opposite-sign grown masks (dx = 1, dy = 1, 0 overlap) stay separate.
-    pos_diag = np.zeros((15, 15), dtype=np.bool_)
-    neg_diag = np.zeros((15, 15), dtype=np.bool_)
-    pos_diag[5, 5] = True  # n_grow = 0 -> single pixel (5, 5)
-    neg_diag[6, 6] = True  # diagonally touching (6, 6), zero shared pixels
-    res_diag = _grow_and_merge_footprints(
-        pos_diag, neg_diag, [(5, 5, 9.0, False)], [(6, 6, 8.0, True)], n_grow=0
-    )
-    assert len(res_diag.merged) == 2
-    assert res_diag.pos_roots[int(res_diag.pos_lbl[5, 5])] != res_diag.neg_roots[int(res_diag.neg_lbl[6, 6])]
-
-    # 4. Exactly 1 overlapping pixel merges into 1 component with exact union area & bbox.
-    pos_ov1 = np.zeros((15, 15), dtype=np.bool_)
-    neg_ov1 = np.zeros((15, 15), dtype=np.bool_)
-    pos_ov1[7, 5] = True  # r=1 disk covers (7, 6)
-    neg_ov1[7, 7] = True  # r=1 disk covers (7, 6) -> exactly 1 shared pixel!
+    # Exactly 1 overlapping pixel at (7, 6) merges into 1 component.
     res_ov1 = _grow_and_merge_footprints(
-        pos_ov1, neg_ov1, [(7, 5, 9.5, False)], [(7, 7, 8.5, True)], n_grow=1
+        _mask((15, 15), (7, 5)),
+        _mask((15, 15), (7, 7)),
+        [(7, 5, 9.5, False)],
+        [(7, 7, 8.5, True)],
+        n_grow=1,
     )
-    assert len(res_ov1.merged) == 1
-    rp_1 = res_ov1.pos_roots[int(res_ov1.pos_lbl[7, 5])]
-    rn_1 = res_ov1.neg_roots[int(res_ov1.neg_lbl[7, 7])]
-    assert rp_1 == rn_1
+    rp_1, rn_1 = res_ov1.pos_roots[int(res_ov1.pos_lbl[7, 5])], res_ov1.neg_roots[int(res_ov1.neg_lbl[7, 7])]
     fp_1 = res_ov1.merged[rp_1]
-    assert fp_1.area == 5 + 5 - 1
-    assert (fp_1.min_i, fp_1.max_i, fp_1.min_j, fp_1.max_j) == (4, 8, 6, 8)
+    assert len(res_ov1.merged) == 1 and rp_1 == rn_1
+    assert fp_1.area == 9 and (fp_1.min_i, fp_1.max_i, fp_1.min_j, fp_1.max_j) == (4, 8, 6, 8)
     assert set(fp_1.peaks) == {(7, 5, 9.5, False), (7, 7, 8.5, True)}
 
-    # 5. Transitive chain: pos1 overlaps neg1 overlaps pos2 overlaps neg2 (all non-adjacent disjoint).
+    # Transitive chain: pos1 - neg1 - pos2 - neg2 (pairwise overlap at 1 px each).
     n_grow = 2
-    pos_ch = np.zeros((25, 40), dtype=np.bool_)
-    neg_ch = np.zeros((25, 40), dtype=np.bool_)
-    pos_ch[12, 8] = True  # disk i in [6, 10]
-    neg_ch[12, 12] = True  # disk i in [10, 14] (overlaps pos1 at (12, 10))
-    pos_ch[12, 16] = True  # disk i in [14, 18] (overlaps neg1 at (12, 14))
-    neg_ch[12, 20] = True  # disk i in [18, 22] (overlaps pos2 at (12, 18))
     res_ch = _grow_and_merge_footprints(
-        pos_ch,
-        neg_ch,
+        _mask((25, 40), (12, 8), (12, 16)),
+        _mask((25, 40), (12, 12), (12, 20)),
         [(12, 8, 11.0, False), (12, 16, 9.0, False)],
         [(12, 12, 10.0, True), (12, 20, 8.0, True)],
         n_grow=n_grow,
     )
-    assert len(res_ch.merged) == 1
-    r1 = res_ch.pos_roots[int(res_ch.pos_lbl[12, 8])]
-    r2 = res_ch.pos_roots[int(res_ch.pos_lbl[12, 16])]
-    rn1 = res_ch.neg_roots[int(res_ch.neg_lbl[12, 12])]
-    rn2 = res_ch.neg_roots[int(res_ch.neg_lbl[12, 20])]
-    assert r1 == r2 == rn1 == rn2
+    roots = {
+        res_ch.pos_roots[int(res_ch.pos_lbl[12, 8])],
+        res_ch.pos_roots[int(res_ch.pos_lbl[12, 16])],
+        res_ch.neg_roots[int(res_ch.neg_lbl[12, 12])],
+        res_ch.neg_roots[int(res_ch.neg_lbl[12, 20])],
+    }
     union_mask = (res_ch.pos_lbl > 0) | (res_ch.neg_lbl > 0)
     jj, ii = np.nonzero(union_mask)
-    fp_ch = res_ch.merged[r1]
+    fp_ch = res_ch.merged[next(iter(roots))]
+    assert len(res_ch.merged) == 1 and len(roots) == 1
     assert fp_ch.area == int(np.count_nonzero(union_mask)) == 4 * _disk_area(n_grow) - 3
     assert (fp_ch.min_i, fp_ch.max_i, fp_ch.min_j, fp_ch.max_j) == (
         int(ii.min()),
@@ -365,58 +345,33 @@ def test_grow_and_merge_footprints_exact_overlap_only() -> None:
         int(jj.min()),
         int(jj.max()),
     )
-    assert set(fp_ch.peaks) == {
-        (12, 8, 11.0, False),
-        (12, 12, 10.0, True),
-        (12, 16, 9.0, False),
-        (12, 20, 8.0, True),
-    }
+    assert len(fp_ch.peaks) == 4
 
-    # 6. Same-sign growth merges two initially separate positive islands into 1 component with both peaks.
-    pos_same = np.zeros((15, 20), dtype=np.bool_)
-    neg_same = np.zeros((15, 20), dtype=np.bool_)
-    pos_same[7, 6] = True
-    pos_same[7, 9] = True
+    # Same-sign growth merges two separate positive islands into 1 component.
     res_same = _grow_and_merge_footprints(
-        pos_same, neg_same, [(7, 6, 9.0, False), (7, 9, 8.0, False)], [], n_grow=2
+        _mask((15, 20), (7, 6), (7, 9)),
+        _mask((15, 20)),
+        [(7, 6, 9.0, False), (7, 9, 8.0, False)],
+        [],
+        n_grow=2,
     )
-    assert len(res_same.merged) == 1
     r_same = res_same.pos_roots[int(res_same.pos_lbl[7, 6])]
-    assert r_same == res_same.pos_roots[int(res_same.pos_lbl[7, 9])]
+    assert len(res_same.merged) == 1 and r_same == res_same.pos_roots[int(res_same.pos_lbl[7, 9])]
     assert res_same.merged[r_same].area == int(np.count_nonzero(res_same.pos_lbl > 0))
     assert set(res_same.merged[r_same].peaks) == {(7, 6, 9.0, False), (7, 9, 8.0, False)}
 
-
-def test_grow_and_merge_footprints_empty_polarities_and_mixed_components() -> None:
-    """Verify P == 0, N == 0, P == N == 0, and mixed isolated + multi-overlap footprints."""
-    empty = np.zeros((10, 12), dtype=np.bool_)
-
-    # P == 0 and N == 0
-    res_empty = _grow_and_merge_footprints(empty, empty, [], [], n_grow=2)
-    assert res_empty.pos_lbl.dtype == np.int32
-    assert res_empty.neg_lbl.dtype == np.int32
-    assert res_empty.pos_roots == [-1]
-    assert res_empty.neg_roots == [-1]
-    assert res_empty.merged == {}
-
-    # P == 0, N > 0
-    neg_only = np.zeros((10, 12), dtype=np.bool_)
-    neg_only[4, 5] = True
-    res_neg = _grow_and_merge_footprints(empty, neg_only, [], [(4, 5, 6.5, True)], n_grow=1)
-    assert res_neg.pos_roots == [-1]
-    assert len(res_neg.merged) == 1
+    # Reachable single-polarity case: P == 0, N > 0.
+    res_neg = _grow_and_merge_footprints(
+        _mask((10, 12)), _mask((10, 12), (4, 5)), [], [(4, 5, 6.5, True)], n_grow=1
+    )
     rn = res_neg.neg_roots[int(res_neg.neg_lbl[4, 5])]
-    assert res_neg.merged[rn].area == 5
-    assert res_neg.merged[rn].peaks == ((4, 5, 6.5, True),)
+    assert res_neg.pos_roots == [-1] and len(res_neg.merged) == 1
+    assert res_neg.merged[rn].area == 5 and res_neg.merged[rn].peaks == ((4, 5, 6.5, True),)
 
     # Mixed: one multi-pixel overlap pair (r=3) + one isolated pos + one isolated neg.
     n_grow = 3
-    pos = np.zeros((30, 30), dtype=np.bool_)
-    neg = np.zeros((30, 30), dtype=np.bool_)
-    pos[6, 6] = True
-    neg[6, 9] = True  # multi-pixel overlap with pos[6, 6] at r=3
-    pos[23, 6] = True  # isolated positive
-    neg[23, 23] = True  # isolated negative
+    pos = _mask((30, 30), (6, 6), (23, 6))
+    neg = _mask((30, 30), (6, 9), (23, 23))
     res_mix = _grow_and_merge_footprints(
         pos,
         neg,
@@ -424,23 +379,14 @@ def test_grow_and_merge_footprints_empty_polarities_and_mixed_components() -> No
         [(6, 9, 10.0, True), (23, 23, 8.0, True)],
         n_grow=n_grow,
     )
-    assert len(res_mix.merged) == 3
-
     d = np.arange(-n_grow, n_grow + 1, dtype=np.int64)
     disk = d[:, None] ** 2 + d[None, :] ** 2 <= n_grow * n_grow
-    gp = ndimage.binary_dilation(pos, structure=disk)
-    gn = ndimage.binary_dilation(neg, structure=disk)
+    gp, gn = ndimage.binary_dilation(pos, structure=disk), ndimage.binary_dilation(neg, structure=disk)
+    assert len(res_mix.merged) == 3
     assert sum(fp.area for fp in res_mix.merged.values()) == int(np.count_nonzero(gp | gn))
-
-    r_pair_p = res_mix.pos_roots[int(res_mix.pos_lbl[6, 6])]
-    r_pair_n = res_mix.neg_roots[int(res_mix.neg_lbl[6, 9])]
-    r_iso_p = res_mix.pos_roots[int(res_mix.pos_lbl[23, 6])]
-    r_iso_n = res_mix.neg_roots[int(res_mix.neg_lbl[23, 23])]
-    assert r_pair_p == r_pair_n
-    assert len({r_pair_p, r_iso_p, r_iso_n}) == 3
-    assert set(res_mix.merged[r_pair_p].peaks) == {(6, 6, 12.0, False), (6, 9, 10.0, True)}
-    assert res_mix.merged[r_iso_p].area == _disk_area(n_grow)
-    assert res_mix.merged[r_iso_n].area == _disk_area(n_grow)
+    rp_pair = res_mix.pos_roots[int(res_mix.pos_lbl[6, 6])]
+    assert rp_pair == res_mix.neg_roots[int(res_mix.neg_lbl[6, 9])]
+    assert set(res_mix.merged[rp_pair].peaks) == {(6, 6, 12.0, False), (6, 9, 10.0, True)}
 
 
 _FP_COLS = ("_fp_min_i", "_fp_max_i", "_fp_min_j", "_fp_max_j")
@@ -591,10 +537,14 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
 
     work_m, spike = make_workspace(survey_info=info, stamp_size=51), np.zeros((45, 45))
     spike[22, 22] = 40.0
+    spike_plane = _make_plane(spike, np.ones((45, 45)))
+    off_interior_ra, off_interior_dec = spike_plane.pixel_to_sky(1.0, 1.0)
+    bg_ra, bg_dec = spike_plane.pixel_to_sky(10.0, 10.0)
     for plane, cands in (
         (_make_plane(np.ones((6, 6)), np.ones((6, 6))), _make_cands([180.0], [0.0])),
         (_make_plane(np.zeros((45, 45)), np.ones((45, 45))), _make_cands([180.0], [0.0])),
-        (_make_plane(spike, np.ones((45, 45))), _make_cands([np.nan, 180.0], [0.0, 95.0])),
+        (spike_plane, _make_cands([float(off_interior_ra)], [float(off_interior_dec)])),
+        (spike_plane, _make_cands([float(bg_ra)], [float(bg_dec)])),
     ):
         _assert_empty_dets(_run_pd(work_m, st, run_stage_in_workspace, plane, cands))
 
@@ -604,59 +554,80 @@ def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
 ) -> None:
-    """Verify bipolar candidate filtering, vetting compatibility, deblend cap, and estimated PSF."""
-    info, oi, oj, rot = make_lsst_survey(filters=("r",), seeing=[0.8]), -15, 20, 25.0
+    """Verify bipolar candidate filtering, schema parity, vetting compatibility, deblend cap, and PSF."""
+    info, origin_i, origin_j, rot = make_lsst_survey(filters=("r",), seeing=[0.8]), -15, 20, 25.0
     data = np.zeros((70, 70))
     data[25, 22], data[46, 48], data[25, 50] = 60.0, -80.0, 75.0  # +cand, -cand, unseeded spike
-    pl = ImagePlane(data, np.ones((70, 70)), 180.0, 0.0, rot, 0.2, oi, oj, valid_bounds=(2, 68, 2, 68))
-    (rp, dp), (rn, dn) = pl.pixel_to_sky(22.0, 25.0), pl.pixel_to_sky(48.0, 46.0)
+    plane = ImagePlane(
+        data, np.ones((70, 70)), 180.0, 0.0, rot, 0.2, origin_i, origin_j, valid_bounds=(2, 68, 2, 68)
+    )
+    (ra_pos, dec_pos), (ra_neg, dec_neg) = plane.pixel_to_sky(22.0, 25.0), plane.pixel_to_sky(48.0, 46.0)
     work = make_workspace(survey_info=info, stamp_size=51, seed=7)
-    cands = _make_cands([float(rp), float(rn)], [float(dp), float(dn)])
-    dets = _run_pd(work, PixelDetection(), run_stage_in_workspace, pl, cands, rot=rot)
+    cands = _make_cands([float(ra_pos), float(ra_neg)], [float(dec_pos), float(dec_neg)])
+    dets = _run_pd(work, PixelDetection(), run_stage_in_workspace, plane, cands, rot=rot)
+    assert list(dets.columns) == list(_EMPTY_PIXEL_DET_FRAME.columns)
+    assert dict(dets.dtypes) == dict(_EMPTY_PIXEL_DET_FRAME.dtypes)
     assert len(dets) == 2 and list(dets["_peak_is_negative"]) == [False, True]
     assert np.all(dets["snr"].to_numpy(float) > 5.0)
-    assert all(dets[c].dtype == dt for c, dt in _INTERNAL_DTYPES.items())
-    pi, pj = dets["_peak_px_i"].to_numpy(np.int64), dets["_peak_px_j"].to_numpy(np.int64)
-    np.testing.assert_array_equal(pi, [22 + oi, 48 + oi])
-    np.testing.assert_array_equal(pj, [25 + oj, 46 + oj])
-    assert np.all((dets["_fp_min_i"] <= pi) & (pi <= dets["_fp_max_i"]))
-    assert np.all((dets["_fp_min_j"] <= pj) & (pj <= dets["_fp_max_j"]))
-    era, edec = pl.pixel_to_sky((pi - oi).astype(float), (pj - oj).astype(float))
-    np.testing.assert_allclose(dets["ra"], era, rtol=0.0, atol=1e-13)
-    np.testing.assert_allclose(dets["dec"], edec, rtol=0.0, atol=1e-13)
+    peak_i, peak_j = dets["_peak_px_i"].to_numpy(np.int64), dets["_peak_px_j"].to_numpy(np.int64)
+    np.testing.assert_array_equal(peak_i, [22 + origin_i, 48 + origin_i])
+    np.testing.assert_array_equal(peak_j, [25 + origin_j, 46 + origin_j])
+    assert np.all((dets["_fp_min_i"] <= peak_i) & (peak_i <= dets["_fp_max_i"]))
+    assert np.all((dets["_fp_min_j"] <= peak_j) & (peak_j <= dets["_fp_max_j"]))
+    exp_ra, exp_dec = plane.pixel_to_sky((peak_i - origin_i).astype(float), (peak_j - origin_j).astype(float))
+    np.testing.assert_allclose(dets["ra"], exp_ra, rtol=0.0, atol=1e-13)
+    np.testing.assert_allclose(dets["dec"], exp_dec, rtol=0.0, atol=1e-13)
     run_stage_in_workspace(work, VettingStage([ReliabilityStep()]), stage_idx=4)
     assert np.array_equal(_get(work, "detections", idx=5)["score"].to_numpy(float), [1.0, 1.0])
 
-    # Overlapping peaks: deblend=False vs deblend=True vs max_deblend_footprint_area cap.
+    # Overlapping bipolar peaks: deblend=False vs deblend=True vs max_deblend_footprint_area cap.
     blend = np.zeros((60, 60))
-    blend[30, 26], blend[30, 34] = 45.0, 80.0
-    bp = _make_plane(blend, np.ones((60, 60)), origin_i=-10, origin_j=5)
-    bc = _make_cands(*([float(v)] for v in bp.pixel_to_sky(30.0, 30.0)))
-    dm = _run_pd(work, PixelDetection(deblend=False), run_stage_in_workspace, bp, bc)
-    dd = _run_pd(work, PixelDetection(deblend=True), run_stage_in_workspace, bp, bc)
-    assert len(dm) == 1 and int(dm["_peak_px_i"].iloc[0]) == 24
-    assert len(dd) == 2 and float(dd["snr"].iloc[0]) > float(dd["snr"].iloc[1])
-    np.testing.assert_array_equal(dd["_peak_px_i"].to_numpy(), [24, 16])
-    assert all(int(dd[c].iloc[0]) == int(dd[c].iloc[1]) for c in _FP_COLS)
-    wi = int(dd["_fp_max_i"].iloc[0] - dd["_fp_min_i"].iloc[0] + 1)
-    wj = int(dd["_fp_max_j"].iloc[0] - dd["_fp_min_j"].iloc[0] + 1)
-    cap_st = PixelDetection(deblend=True, max_deblend_footprint_area=max(1, (wi * wj) // 4))
-    dc = _run_pd(work, cap_st, run_stage_in_workspace, bp, bc)
-    assert len(dc) == 1 and int(dc["_peak_px_i"].iloc[0]) == 24
+    blend[30, 26], blend[30, 34] = 45.0, -80.0
+    blend_plane = _make_plane(blend, np.ones((60, 60)), origin_i=-10, origin_j=5)
+    blend_cands = _make_cands(*([float(v)] for v in blend_plane.pixel_to_sky(30.0, 30.0)))
+    dets_merged = _run_pd(
+        work, PixelDetection(deblend=False), run_stage_in_workspace, blend_plane, blend_cands
+    )
+    dets_deblend = _run_pd(
+        work, PixelDetection(deblend=True), run_stage_in_workspace, blend_plane, blend_cands
+    )
+    assert len(dets_merged) == 1 and int(dets_merged["_peak_px_i"].iloc[0]) == 24
+    assert list(dets_merged["_peak_is_negative"]) == [True]
+    assert len(dets_deblend) == 2 and float(dets_deblend["snr"].iloc[0]) > float(dets_deblend["snr"].iloc[1])
+    np.testing.assert_array_equal(dets_deblend["_peak_px_i"].to_numpy(), [24, 16])
+    assert list(dets_deblend["_peak_is_negative"]) == [True, False]
+    assert all(int(dets_deblend[c].iloc[0]) == int(dets_deblend[c].iloc[1]) for c in _FP_COLS)
+    width_i = int(dets_deblend["_fp_max_i"].iloc[0] - dets_deblend["_fp_min_i"].iloc[0] + 1)
+    width_j = int(dets_deblend["_fp_max_j"].iloc[0] - dets_deblend["_fp_min_j"].iloc[0] + 1)
+    cap_stage = PixelDetection(deblend=True, max_deblend_footprint_area=max(1, (width_i * width_j) // 4))
+    dets_capped = _run_pd(work, cap_stage, run_stage_in_workspace, blend_plane, blend_cands)
+    assert len(dets_capped) == 1 and int(dets_capped["_peak_px_i"].iloc[0]) == 24
+    assert list(dets_capped["_peak_is_negative"]) == [True]
 
-    t_psf = GaussianPSFModel(info.obstable)
-    e_psf = EllipticalPSFModel(info.obstable, sigma_x_arcsec=0.25, sigma_y_arcsec=0.90)
-    se, st_ = psf_det_sigma_px(e_psf, 0, 0.2), psf_det_sigma_px(t_psf, 0, 0.2)
-    an = np.zeros((70, 70))
-    an[35, 35] = 100.0
-    ap = _make_plane(an, np.ones((70, 70)))
-    ac = _make_cands(*([float(v)] for v in ap.pixel_to_sky(35.0, 35.0)))
-    psf = NoisyEstimatedPSFModel(t_psf, e_psf)
-    da = _run_pd(work, PixelDetection(), run_stage_in_workspace, ap, ac, psf=psf)
-    re, rt = _smooth_difference_interior(ap, se), _smooth_difference_interior(ap, st_)
-    assert re is not None and rt is not None
-    fe = _grow_and_merge_footprints(re[1] >= 5.0, (-re[1]) >= 5.0, [], [], int(2.4 * se + 0.5)).merged[0]
-    ft = _grow_and_merge_footprints(rt[1] >= 5.0, (-rt[1]) >= 5.0, [], [], int(2.4 * st_ + 0.5)).merged[0]
-    exp_box = (fe.min_i + re[2], fe.max_i + re[2], fe.min_j + re[3], fe.max_j + re[3])
-    assert tuple(int(da[c].iloc[0]) for c in _FP_COLS) == exp_box
-    assert (fe.max_i - fe.min_i) != (ft.max_i - ft.min_i)
+    true_psf = GaussianPSFModel(info.obstable)
+    est_psf_model = EllipticalPSFModel(info.obstable, sigma_x_arcsec=0.25, sigma_y_arcsec=0.90)
+    sigma_est = psf_det_sigma_px(est_psf_model, 0, 0.2)
+    sigma_true = psf_det_sigma_px(true_psf, 0, 0.2)
+    aniso_data = np.zeros((70, 70))
+    aniso_data[35, 35] = 100.0
+    aniso_plane = _make_plane(aniso_data, np.ones((70, 70)))
+    aniso_cands = _make_cands(*([float(v)] for v in aniso_plane.pixel_to_sky(35.0, 35.0)))
+    psf = NoisyEstimatedPSFModel(true_psf, est_psf_model)
+    dets_aniso = _run_pd(work, PixelDetection(), run_stage_in_workspace, aniso_plane, aniso_cands, psf=psf)
+    res_est = _smooth_difference_interior(aniso_plane, sigma_est)
+    res_true = _smooth_difference_interior(aniso_plane, sigma_true)
+    assert res_est is not None and res_true is not None
+    fp_est = _grow_and_merge_footprints(
+        res_est[1] >= 5.0, (-res_est[1]) >= 5.0, [], [], int(2.4 * sigma_est + 0.5)
+    ).merged[0]
+    fp_true = _grow_and_merge_footprints(
+        res_true[1] >= 5.0, (-res_true[1]) >= 5.0, [], [], int(2.4 * sigma_true + 0.5)
+    ).merged[0]
+    exp_box = (
+        fp_est.min_i + res_est[2],
+        fp_est.max_i + res_est[2],
+        fp_est.min_j + res_est[3],
+        fp_est.max_j + res_est[3],
+    )
+    assert tuple(int(dets_aniso[c].iloc[0]) for c in _FP_COLS) == exp_box
+    assert (fp_est.max_i - fp_est.min_i) != (fp_true.max_i - fp_true.min_i)

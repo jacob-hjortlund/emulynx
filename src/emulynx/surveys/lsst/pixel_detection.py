@@ -1,4 +1,4 @@
-"""LSST bipolar pixel-domain detection smoothing, peak finding, and footprint merging helpers."""
+"""LSST bipolar pixel-domain difference-image detection stage and helpers."""
 
 from __future__ import annotations
 
@@ -112,30 +112,26 @@ def _smooth_difference_interior(
 
 def _extract_polarity_peaks(
     val: NDArray[np.float64],
-    sig_abs: NDArray[np.float64],
+    sig_map: NDArray[np.float64],
     thresh_mask: NDArray[np.bool_],
     *,
     is_negative: bool,
 ) -> list[_Peak]:
     """Extract 8-connected smoothed-image extrema with plateau tie-breaking and island fallback."""
-    if not bool(np.any(thresh_mask)):
-        return []
-
     local_max = (val == ndimage.maximum_filter(val, size=3, mode="nearest")) & thresh_mask
     island_lbl, n_islands = ndimage.label(thresh_mask, structure=_STRUCT_8)
     has_peak = np.zeros(int(n_islands) + 1, dtype=np.bool_)
     peaks: list[_Peak] = []
 
     plateau_lbl, n_plateaus = ndimage.label(local_max, structure=_STRUCT_8)
-    if n_plateaus > 0:
-        plateau_slices = ndimage.find_objects(plateau_lbl)
-        for k in range(1, int(n_plateaus) + 1):
-            sl_j, sl_i = plateau_slices[k - 1]
-            sub = plateau_lbl[sl_j, sl_i] == k
-            dj, di = divmod(int(np.argmax(sub)), sub.shape[1])
-            pj, pi = int(sl_j.start) + dj, int(sl_i.start) + di
-            peaks.append((pj, pi, abs(float(sig_abs[pj, pi])), is_negative))
-            has_peak[int(island_lbl[pj, pi])] = True
+    plateau_slices = ndimage.find_objects(plateau_lbl)
+    for k in range(1, int(n_plateaus) + 1):
+        sl_j, sl_i = plateau_slices[k - 1]
+        sub = plateau_lbl[sl_j, sl_i] == k
+        dj, di = divmod(int(np.argmax(sub)), sub.shape[1])
+        pj, pi = int(sl_j.start) + dj, int(sl_i.start) + di
+        peaks.append((pj, pi, abs(float(sig_map[pj, pi])), is_negative))
+        has_peak[int(island_lbl[pj, pi])] = True
 
     if not bool(np.all(has_peak[1:])):
         island_slices = ndimage.find_objects(island_lbl)
@@ -146,7 +142,7 @@ def _extract_polarity_peaks(
             masked_val = np.where(island_lbl[sl_j, sl_i] == k, val[sl_j, sl_i], -np.inf)
             dj, di = divmod(int(np.argmax(masked_val)), masked_val.shape[1])
             pj, pi = int(sl_j.start) + dj, int(sl_i.start) + di
-            peaks.append((pj, pi, abs(float(sig_abs[pj, pi])), is_negative))
+            peaks.append((pj, pi, abs(float(sig_map[pj, pi])), is_negative))
 
     return peaks
 
@@ -216,8 +212,6 @@ def _grow_and_merge_footprints(
     disk = _build_disk_stencil(n_grow)
     pos_lbl, n_pos = _grow_and_label_mask(pos_thresh, disk)
     neg_lbl, n_neg = _grow_and_label_mask(neg_thresh, disk)
-    if n_pos == 0 and n_neg == 0:
-        return _FootprintMergeResult(pos_lbl, neg_lbl, [-1], [-1], {})
 
     dsu = _DisjointSet(n_pos + n_neg)
     ov_pos_counts: NDArray[np.intp] | None = None
@@ -278,32 +272,27 @@ def _select_emitted_detections(
     """Filter merged footprints by candidate containment and emit canonical detection rows."""
     ra = candidates["ra"].to_numpy(dtype=np.float64, copy=False)
     dec = candidates["dec"].to_numpy(dtype=np.float64, copy=False)
-    valid = np.isfinite(ra) & np.isfinite(dec) & (dec >= -90.0) & (dec <= 90.0)
-    if not bool(np.any(valid)):
-        return None
-    cx, cy = diff_plane.sky_to_pixel(ra[valid], dec[valid])
+    cx, cy = diff_plane.sky_to_pixel(ra, dec)
     det_h, det_w = merge_res.pos_lbl.shape
     ci = np.floor(cx + 0.5).astype(np.int64) - i_det0
     cj = np.floor(cy + 0.5).astype(np.int64) - j_det0
     in_det = (ci >= 0) & (ci < det_w) & (cj >= 0) & (cj < det_h)
-    if not bool(np.any(in_det)):
-        return None
     ci_in, cj_in = ci[in_det], cj[in_det]
-    hit_roots = {
-        roots[k]
-        for lbl, roots in (
-            (merge_res.pos_lbl, merge_res.pos_roots),
-            (merge_res.neg_lbl, merge_res.neg_roots),
-        )
-        for k in np.unique(lbl[cj_in, ci_in][lbl[cj_in, ci_in] > 0]).tolist()
-    }
+    hit_roots: set[int] = set()
+    for lbl, roots in (
+        (merge_res.pos_lbl, merge_res.pos_roots),
+        (merge_res.neg_lbl, merge_res.neg_roots),
+    ):
+        hits = lbl[cj_in, ci_in]
+        for k in hits[hits > 0].tolist():
+            hit_roots.add(roots[k])
     if not hit_roots:
         return None
     off_i, off_j = i_det0 + diff_plane.origin_i, j_det0 + diff_plane.origin_j
     rows: list[tuple[int, int, float, bool, int, int, int, int]] = []
     for root in sorted(hit_roots):
         fp = merge_res.merged[root]
-        ordered = sorted(fp.peaks, key=lambda pk: (-pk[2], pk[0] + off_j, pk[1] + off_i))
+        ordered = sorted(fp.peaks, key=lambda pk: (-pk[2], pk[0], pk[1]))
         chosen = ordered if (deblend and fp.area <= max_deblend_area) else ordered[:1]
         box = (fp.min_i + off_i, fp.max_i + off_i, fp.min_j + off_j, fp.max_j + off_j)
         rows.extend((pi, pj, sig, is_neg, *box) for pj, pi, sig, is_neg in chosen)
@@ -312,28 +301,24 @@ def _select_emitted_detections(
     j_det = np.array([r[1] for r in rows], dtype=np.int64)
     det_ra, det_dec = diff_plane.pixel_to_sky((i_det + i_det0).astype(float), (j_det + j_det0).astype(float))
     nan_c = np.full(n_det, np.nan, dtype=np.float64)
-    oid_c = pd.arrays.IntegerArray(np.zeros(n_det, np.int64), np.ones(n_det, np.bool_), copy=False)
-    tail_nan = ("ap_flux", "ap_fluxerr", "ixx", "iyy", "ixy", "ixx_psf", "iyy_psf", "ixy_psf")
-    return pd.DataFrame(
-        {
-            "scene_id": np.full(n_det, scene_id, dtype=np.int64),
-            "obs_idx": np.full(n_det, obs_idx, dtype=np.int64),
-            "ra": det_ra,
-            "dec": det_dec,
-            **dict.fromkeys(("ra_err", "dec_err", "flux", "fluxerr"), nan_c),
-            "snr": np.array([r[2] for r in rows], dtype=np.float64),
-            **dict.fromkeys(tail_nan, nan_c),
-            "local_object_id": oid_c,
-            "_peak_px_i": i_det + off_i,
-            "_peak_px_j": j_det + off_j,
-            "_peak_is_negative": np.array([r[3] for r in rows], dtype=np.bool_),
-            **{
-                c: np.array([r[4 + k] for r in rows], dtype=np.int64)
-                for k, c in enumerate(("_fp_min_i", "_fp_max_i", "_fp_min_j", "_fp_max_j"))
-            },
+    populated: dict[str, object] = {
+        "scene_id": np.full(n_det, scene_id, dtype=np.int64),
+        "obs_idx": np.full(n_det, obs_idx, dtype=np.int64),
+        "ra": det_ra,
+        "dec": det_dec,
+        "snr": np.array([r[2] for r in rows], dtype=np.float64),
+        "local_object_id": pd.arrays.IntegerArray(
+            np.zeros(n_det, np.int64), np.ones(n_det, np.bool_), copy=False
+        ),
+        "_peak_px_i": i_det + off_i,
+        "_peak_px_j": j_det + off_j,
+        "_peak_is_negative": np.array([r[3] for r in rows], dtype=np.bool_),
+        **{
+            c: np.array([r[4 + k] for r in rows], dtype=np.int64)
+            for k, c in enumerate(("_fp_min_i", "_fp_max_i", "_fp_min_j", "_fp_max_j"))
         },
-        copy=True,
-    )
+    }
+    return pd.DataFrame({col: populated.get(col, nan_c) for col in _EMPTY_PIXEL_DET_FRAME.columns}, copy=True)
 
 
 class PixelDetection(DetectionStage):
@@ -350,6 +335,27 @@ class PixelDetection(DetectionStage):
         otherwise emit only the highest-``|S|`` peak per merged footprint.
     max_deblend_footprint_area : int, default 10_000
         Strictly positive merged-footprint area cap [px] for multi-peak emission.
+
+    Raises
+    ------
+    TypeError
+        If ``deblend`` is not a ``bool`` or ``max_deblend_footprint_area`` is not an ``int``.
+    ValueError
+        If numeric parameters are non-finite, boolean, or outside their valid bounds.
+
+    Notes
+    -----
+    Intentional emulation simplifications relative to a full LSST detection stack:
+
+    - Only footprints containing a ``candidates`` entry are emitted (zero pure-noise detections).
+    - ``snr`` reports positive ``|S|`` at the smoothed detection peak.
+    - ``deblend=True`` emits all peaks of the merged footprint without heavy-footprint flux
+      apportionment, applying ``max_deblend_footprint_area`` post-merge; per-peak polarity is
+      recorded in ``_peak_is_negative``.
+    - Footprint growth is clipped to the kernel-shrunk full-support interior; background
+      re-subtraction and pixel/mask planes are omitted.
+    - Internal ``_peak_px_i``, ``_peak_px_j``, and ``_fp_min_i.._fp_max_j`` columns are
+      visit-pointing global ``int64`` coordinates with inclusive footprint bounds.
     """
 
     reads: tuple[str, ...] = ("candidates", "psf", "difference_image")
