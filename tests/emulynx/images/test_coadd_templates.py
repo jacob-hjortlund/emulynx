@@ -36,14 +36,23 @@ from emulynx.images.templates import (
 )
 from emulynx.sampler import sky_to_tangent, tangent_to_sky
 
-from .conftest import FakeStaticLightPlane, make_survey_from_obstable, make_visit_context
+from .conftest import (
+    EllipticalPSFModel,
+    FakeStaticLightPlane,
+    make_survey_from_obstable,
+    make_visit_context,
+)
 
 
 def _init_scene_cache(work: Workspace, run_stage: Callable[..., None]) -> _SceneTemplateCache:
     """Populate static_light=None and build _SceneTemplateCache within a declared stage scope."""
     run_stage(work, StaticLightStage(), stage_idx=0)
     with work._stage_scope(
-        1, Stage(), reads=frozenset({"components", "static_light"}), writes=frozenset(), nested_specs={}
+        1,
+        Stage(),
+        reads=frozenset({"components", "psf", "static_light"}),
+        writes=frozenset(),
+        nested_specs={},
     ):
         return _SceneTemplateCache.from_workspace(work)
 
@@ -925,3 +934,58 @@ def test_coadd_templates_detected_visit_excluded_from_transient_leakage(
     np.testing.assert_allclose(tmpl_after.image.data, exp_img, rtol=1e-13, atol=1e-12)
     assert float(tmpl_before.image.variance.max()) > float(tmpl_after.image.variance.max())
     assert float(exp_var_inc.max()) > 0.0
+
+
+@pytest.mark.parametrize(
+    ("image_cutout_size", "use_wide_psf"),
+    [(102, False), (51, True)],
+    ids=["cutout_size_102", "psf_support_32"],
+)
+def test_coadd_templates_expands_grid_for_cutout_size_and_psf_support(
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_components: Callable[..., ComponentTable],
+    image_cutout_size: int,
+    use_wide_psf: bool,
+) -> None:
+    """CoaddTemplates expands its native grid for image_cutout_size=102 and wide PSF support."""
+    from emulynx.images.grid import scene_grid_for
+    from emulynx.images.templates import _COADD_CACHE_PRODUCT
+
+    obs = _make_coadd_obstable(seeing=[0.8, 0.9], times=[60000.0, 60001.0])
+    survey = make_survey_from_obstable(obs)
+    comps = make_components([(180.0, 0.0, [(0, 60000.0, 0.0, "r")])])
+    visit = make_visit_context(1, 60001.0, "r", pixel_scale=0.2)
+
+    def _run_coadd(*, cutout_size: int, wide_psf: bool) -> tuple[Template, SceneGrid]:
+        work = make_workspace(
+            survey_info=survey,
+            components=comps,
+            visit=visit,
+            extra_lifetimes={_COADD_CACHE_PRODUCT: "scene"},
+            stamp_size=51,
+            image_cutout_size=cutout_size,
+        )
+        if wide_psf:
+            with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
+                work["psf"] = EllipticalPSFModel(obs, fixed_half_width=32)
+        run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
+        run_stage_in_workspace(work, CoaddTemplates(), stage_idx=2)
+        with work._stage_scope(
+            3,
+            Stage(),
+            reads=frozenset({"components", "psf", "template"}),
+            writes=frozenset(),
+            nested_specs={},
+        ):
+            tmpl = work["template"]
+            assert isinstance(tmpl, Template)
+            return tmpl, scene_grid_for(work)
+
+    base_tmpl, _ = _run_coadd(cutout_size=51, wide_psf=False)
+    tmpl, expected_grid = _run_coadd(cutout_size=image_cutout_size, wide_psf=use_wide_psf)
+    ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = _native_grid_layout(expected_grid)
+    assert tmpl.image.shape == (ny_nat, nx_nat)
+    assert (tmpl.image.origin_i, tmpl.image.origin_j) == (origin_i_nat, origin_j_nat)
+    assert tmpl.image.shape[0] > base_tmpl.image.shape[0]
+    assert tmpl.image.shape[1] > base_tmpl.image.shape[1]

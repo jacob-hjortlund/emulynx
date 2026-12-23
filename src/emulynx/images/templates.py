@@ -30,7 +30,7 @@ from .grid import (
     ImagePlane,
     SceneGrid,
     _survey_grid_summary,
-    build_scene_grid,
+    scene_grid_for,
 )
 from .noise import (
     TEMPLATE_NOISE_STREAM,
@@ -292,7 +292,7 @@ class PerfectTemplates(TemplatesStage):
     included) and decimated without sub-pixel shift to native pixel scale. When
     ``work["static_light"]`` is ``None`` (point-source pipelines paired with
     :class:`~emulynx.stages.StaticLightStage`), the stage constructs the scene grid via
-    :func:`~emulynx.images.build_scene_grid` and emits a zero-flux template carrying the
+    :func:`~emulynx.images.scene_grid_for` and emits a zero-flux template carrying the
     visit's native :class:`TemplatePSF`.
 
     Attributes
@@ -352,7 +352,7 @@ class PerfectTemplates(TemplatesStage):
         ----------
         work : Workspace
             Per-scene workspace with an active visit supplying ``components``, ``psf``,
-            ``static_light``, ``survey_info``, and ``stamp_size``.
+            ``static_light``, ``survey_info``, and ``image_cutout_size``.
 
         Raises
         ------
@@ -368,7 +368,7 @@ class PerfectTemplates(TemplatesStage):
         psf = work["psf"]
         static_light = work["static_light"]
         if static_light is None:
-            grid = build_scene_grid(work["components"], work.survey_info, stamp_size=work.stamp_size)
+            grid = scene_grid_for(work)
             static_fft = None
         else:
             grid = static_light.grid
@@ -442,11 +442,7 @@ class _SceneTemplateCache:
     def from_workspace(cls, work: Workspace) -> _SceneTemplateCache:
         """Build the scene cache once per scene using a single ``obstable.range_search`` call."""
         static_light = work["static_light"]
-        grid = (
-            build_scene_grid(work["components"], work.survey_info, stamp_size=work.stamp_size)
-            if static_light is None
-            else static_light.grid
-        )
+        grid = scene_grid_for(work) if static_light is None else static_light.grid
         layout = _native_grid_layout(grid)
         ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = layout
         rel_i_2d, rel_j_2d = np.meshgrid(
@@ -914,7 +910,7 @@ class CoaddTemplates(TemplatesStage):
         ----------
         work : Workspace
             Per-scene workspace with an active visit supplying ``components``, ``psf``,
-            ``static_light``, ``history``, ``survey_info``, ``sampler``, and ``stamp_size``.
+            ``static_light``, ``history``, ``survey_info``, ``sampler``, and ``image_cutout_size``.
 
         Raises
         ------

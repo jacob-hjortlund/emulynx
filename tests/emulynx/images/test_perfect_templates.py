@@ -42,7 +42,12 @@ from emulynx.images.templates import (
     _native_grid_layout,
 )
 
-from .conftest import FakeStaticLightPlane, make_survey_from_obstable, make_visit_context
+from .conftest import (
+    EllipticalPSFModel,
+    FakeStaticLightPlane,
+    make_survey_from_obstable,
+    make_visit_context,
+)
 
 
 def _make_unit_kernel(size: int = 5) -> np.ndarray:
@@ -547,3 +552,57 @@ def test_perfect_templates_on_demand_laziness_in_pipeline_emulator(
         assert tmpl.obs_indices == (obs_idx,)
         assert tmpl.weights == (1.0,)
         np.testing.assert_array_equal(tmpl.image.data, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("image_cutout_size", "use_wide_psf"),
+    [(102, False), (51, True)],
+    ids=["cutout_size_102", "psf_support_32"],
+)
+def test_perfect_templates_expands_grid_for_cutout_size_and_psf_support(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    image_cutout_size: int,
+    use_wide_psf: bool,
+) -> None:
+    """PerfectTemplates expands its native grid for image_cutout_size=102 and wide PSF support."""
+    from emulynx.images.grid import scene_grid_for
+
+    obs = make_seeing_obstable(0.8, pixel_scale=0.2)
+    survey = make_survey_from_obstable(obs)
+    visit = make_visit_context(0, 60000.0, "r", pixel_scale=0.2)
+
+    base_work = make_workspace(survey_info=survey, visit=visit, stamp_size=51, image_cutout_size=51)
+    run_stage_in_workspace(base_work, UsePSF(Gaussian()), stage_idx=0)
+    run_stage_in_workspace(base_work, StaticLightStage(), stage_idx=1)
+    run_stage_in_workspace(base_work, PerfectTemplates(), stage_idx=2)
+    with base_work._stage_scope(
+        3, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}
+    ):
+        base_tmpl = base_work["template"]
+
+    work = make_workspace(survey_info=survey, visit=visit, stamp_size=51, image_cutout_size=image_cutout_size)
+    if use_wide_psf:
+        with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
+            work["psf"] = EllipticalPSFModel(obs, fixed_half_width=32)
+    else:
+        run_stage_in_workspace(work, UsePSF(Gaussian()), stage_idx=0)
+    run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
+    run_stage_in_workspace(work, PerfectTemplates(), stage_idx=2)
+    with work._stage_scope(
+        3,
+        Stage(),
+        reads=frozenset({"components", "psf", "template"}),
+        writes=frozenset(),
+        nested_specs={},
+    ):
+        tmpl = work["template"]
+        expected_grid = scene_grid_for(work)
+
+    ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = _native_grid_layout(expected_grid)
+    assert isinstance(tmpl, Template) and isinstance(base_tmpl, Template)
+    assert tmpl.image.shape == (ny_nat, nx_nat)
+    assert (tmpl.image.origin_i, tmpl.image.origin_j) == (origin_i_nat, origin_j_nat)
+    assert tmpl.image.shape[0] > base_tmpl.image.shape[0]
+    assert tmpl.image.shape[1] > base_tmpl.image.shape[1]

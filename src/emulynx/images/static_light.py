@@ -29,7 +29,7 @@ from ._sersic import (
     parse_galaxy_columns,
     validate_galaxy_identifier,
 )
-from .grid import SceneGrid, _survey_grid_summary, build_scene_grid
+from .grid import SceneGrid, _survey_grid_summary, scene_grid_for
 
 __all__ = ["StaticLight"]
 
@@ -287,7 +287,7 @@ def _build_galaxy_job(
 class StaticLight(StaticLightStage):
     """Lazy per-scene stage rendering noise-free static galaxy light onto the scene grid.
 
-    Declares ``scope = "scene"``, ``on_demand = True``, ``reads = ("components",)``, and
+    Declares ``scope = "scene"``, ``on_demand = True``, ``reads = ("components", "psf")``, and
     ``writes = ("static_light",)``. Constructing or importing this stage without ``lenses``
     never imports optional ``[images]`` dependencies (including ``cloudpickle``).
 
@@ -327,7 +327,7 @@ class StaticLight(StaticLightStage):
         If a provided ``LensSpec`` targets a non-``"torch"`` ``caustics`` backend.
     """
 
-    reads: tuple[str, ...] = ("components",)
+    reads: tuple[str, ...] = ("components", "psf")
 
     def __init__(
         self,
@@ -418,8 +418,9 @@ class StaticLight(StaticLightStage):
     def run(self, work: Workspace) -> None:
         """Build a lazy ``StaticLightPlane`` for active ``'sky'``, ``'lens'``, and ``'lensed'`` galaxies.
 
-        Reads ``work["components"]``, builds the deterministic north-up oversampled
-        :class:`~emulynx.images.SceneGrid`, deduplicates each class by ``group_id`` using
+        Reads ``work["components"]`` and ``work["psf"]``, builds the deterministic north-up
+        oversampled :class:`~emulynx.images.SceneGrid` via
+        :func:`~emulynx.images.scene_grid_for`, deduplicates each class by ``group_id`` using
         the first ``truth_id`` in canonical ascending order, validates finite fluxes,
         morphology, role centers, and dynamic lens parameters, projects sky positions via
         ``sky_to_tangent``, and writes a lazy :class:`~emulynx.images.StaticLightPlane`
@@ -428,8 +429,8 @@ class StaticLight(StaticLightStage):
         Parameters
         ----------
         work : Workspace
-            Per-scene workspace supplying ``components``, ``survey_info``, and
-            ``stamp_size``, and receiving ``static_light``.
+            Per-scene workspace supplying ``components``, ``psf``, ``survey_info``, and
+            ``image_cutout_size``, and receiving ``static_light``.
 
         Raises
         ------
@@ -446,7 +447,7 @@ class StaticLight(StaticLightStage):
             metadata needed to build the scene grid.
         """
         components = work["components"]
-        grid = build_scene_grid(components, work.survey_info, stamp_size=work.stamp_size)
+        grid = scene_grid_for(work)
         survey_bands = _survey_filter_names(work.survey_info.obstable)
 
         jobs: list[_GalaxyJob] = []

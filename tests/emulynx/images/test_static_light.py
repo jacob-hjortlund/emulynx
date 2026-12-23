@@ -33,7 +33,12 @@ from emulynx.stages import Stage
 from emulynx.tabular import GaussianCandidates, GaussianDetection, GaussianMeasurement
 from emulynx.workspace import STANDARD_CORE_COLUMNS, ColumnSpec, Workspace
 
-from .conftest import make_diagnostic_objects_frame, make_survey_from_obstable, pa_diff_deg
+from .conftest import (
+    EllipticalPSFModel,
+    make_diagnostic_objects_frame,
+    make_survey_from_obstable,
+    pa_diff_deg,
+)
 
 
 def test_static_light_params_and_group_invariant_params_separation() -> None:
@@ -44,7 +49,7 @@ def test_static_light_params_and_group_invariant_params_separation() -> None:
     )
     assert stage.scope == "scene"
     assert stage.on_demand is True
-    assert stage.reads == ("components",)
+    assert stage.reads == ("components", "psf")
     assert stage.writes == ("static_light",)
     assert stage.params["sn"] == ("host.*",)
     assert stage.group_invariant_params["sn"] == ("host.*",)
@@ -665,3 +670,49 @@ def test_static_light_run_band_varying_and_invalid_center(
     bad_ct = build_component_table({"sn": bad_nf}, survey_idx=0, params=stage.params)
     with pytest.raises(ValueError, match="host"):
         run_stage_in_workspace(make_workspace(survey_info=si, components=bad_ct), stage)
+
+
+@pytest.mark.parametrize(
+    ("image_cutout_size", "use_wide_psf"),
+    [(102, False), (51, True)],
+    ids=["cutout_size_102", "psf_support_32"],
+)
+def test_static_light_expands_grid_for_cutout_size_and_psf_support(
+    make_survey_info: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    image_cutout_size: int,
+    use_wide_psf: bool,
+) -> None:
+    """StaticLight builds its SceneGrid from work.image_cutout_size and PSF support width."""
+    from emulynx.images.grid import scene_grid_for
+
+    si = make_survey_info(name="none", n_visits=1, filters=["r"], pixel_scale=0.2, seeing=0.8)
+    nf = make_nested_frame(
+        [comp_row(row_id=0, ra=180.0, dec=0.0, lc=[obs_dict(obs_idx=0, mjd=60000.0, flux=10.0, band="r")])]
+    )
+    ct = build_component_table({"sn": nf}, survey_idx=0)
+    stage = StaticLight({})
+
+    base_work = make_workspace(survey_info=si, components=ct, stamp_size=51, image_cutout_size=51)
+    run_stage_in_workspace(base_work, stage)
+    base_plane = base_work._get_internal("static_light")
+    assert base_plane is not None
+
+    work = make_workspace(survey_info=si, components=ct, stamp_size=51, image_cutout_size=image_cutout_size)
+    if use_wide_psf:
+        with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
+            work["psf"] = EllipticalPSFModel(si.obstable, fixed_half_width=32)
+    run_stage_in_workspace(work, stage, stage_idx=1)
+    plane = work._get_internal("static_light")
+    assert plane is not None
+    with work._stage_scope(
+        2, Stage(), reads=frozenset({"components", "psf"}), writes=frozenset(), nested_specs={}
+    ):
+        expected_grid = scene_grid_for(work)
+    assert plane.grid == expected_grid
+    assert plane.grid.nx > base_plane.grid.nx
+    assert plane.grid.ny > base_plane.grid.ny
