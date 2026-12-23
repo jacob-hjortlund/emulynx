@@ -1,22 +1,35 @@
-"""Unit tests for LSST pixel detection smoothing, bipolar peaks, and footprint merging."""
+"""Unit tests for LSST pixel detection smoothing, peaks, footprint merging, and ``PixelDetection``."""
 
 from __future__ import annotations
 
 import math
 import warnings
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
+import pandas as pd
 import pytest
+from _psf_fixtures import EllipticalPSFModel, NoisyEstimatedPSFModel
+from lightcurvelynx.obstable.obs_table import ObsTable
+from lightcurvelynx.survey_info import SurveyInfo
 from scipy import ndimage
 
+from emulynx import GaussianPSFModel, VisitContext
 from emulynx._disjoint_set import _DisjointSet
+from emulynx.images._moments import psf_det_sigma_px
 from emulynx.images.grid import ImagePlane
+from emulynx.sampler import compute_psf_sigma
+from emulynx.stages import Stage
+from emulynx.surveys.lsst import PixelDetection, ReliabilityStep
 from emulynx.surveys.lsst.pixel_detection import (
     _extract_polarity_peaks,
     _grow_and_merge_footprints,
     _smooth_difference_interior,
 )
 from emulynx.tabular._common import _DisjointSet as _TabularDisjointSet
+from emulynx.vetting import VettingStage
+from emulynx.workspace import Workspace, empty_candidates_frame, empty_detections_frame
 
 
 def _make_plane(
@@ -428,3 +441,222 @@ def test_grow_and_merge_footprints_empty_polarities_and_mixed_components() -> No
     assert set(res_mix.merged[r_pair_p].peaks) == {(6, 6, 12.0, False), (6, 9, 10.0, True)}
     assert res_mix.merged[r_iso_p].area == _disk_area(n_grow)
     assert res_mix.merged[r_iso_n].area == _disk_area(n_grow)
+
+
+_FP_COLS = ("_fp_min_i", "_fp_max_i", "_fp_min_j", "_fp_max_j")
+_INTERNAL_DTYPES = {
+    "_peak_px_i": np.dtype(np.int64),
+    "_peak_px_j": np.dtype(np.int64),
+    "_peak_is_negative": np.dtype(np.bool_),
+    **dict.fromkeys(_FP_COLS, np.dtype(np.int64)),
+}
+
+
+def _put(work: Workspace, idx: int, name: str, val: Any) -> None:
+    """Write ``val`` to ``work[name]`` in a write-only stage scope."""
+    with work._stage_scope(idx, Stage(), reads=frozenset(), writes=frozenset({name}), nested_specs={}):
+        work[name] = val
+
+
+def _get(work: Workspace, name: str, idx: int = 4) -> Any:
+    """Read ``work[name]`` in a read-only stage scope."""
+    with work._stage_scope(idx, Stage(), reads=frozenset({name}), writes=frozenset(), nested_specs={}):
+        return work[name]
+
+
+def _make_cands(ra: list[float], dec: list[float]) -> pd.DataFrame:
+    """Build a minimal canonical ``candidates`` frame."""
+    z, n = np.zeros(len(ra), dtype=np.int64), len(ra)
+    cols = {"scene_id": z, "obs_idx": z, "ra": np.asarray(ra, float), "dec": np.asarray(dec, float)}
+    cols |= {"snr_perfect": np.full(n, 10.0), "_draw_cell_i": z, "_draw_cell_j": z}
+    return pd.DataFrame(cols | {"_draw_slot": np.arange(n, dtype=np.int64)})
+
+
+def _assert_empty_dets(df: pd.DataFrame) -> None:
+    """Assert canonical empty ``detections`` schema, dtypes, and ``RangeIndex(0)``."""
+    base = empty_detections_frame()
+    assert tuple(df.columns) == tuple(base.columns) + tuple(_INTERNAL_DTYPES) and len(df) == 0
+    pd.testing.assert_index_equal(df.index, pd.RangeIndex(0), exact=True)
+    assert all(df[c].dtype == base[c].dtype for c in base.columns)
+    assert all(df[c].dtype == dt for c, dt in _INTERNAL_DTYPES.items())
+
+
+def _run_pd(
+    work: Workspace,
+    stage: PixelDetection,
+    run_stage: Callable[..., None],
+    plane: ImagePlane | None,
+    cands: pd.DataFrame,
+    *,
+    psf: Any = None,
+    rot: float = 0.0,
+) -> pd.DataFrame:
+    """Run ``PixelDetection`` on ``work`` and return ``detections``."""
+    work._set_visit(VisitContext(0, 60000.0, "r", 0.2, rot, None, None))
+    if psf is not None:
+        _put(work, 0, "psf", psf)
+    _put(work, 1, "difference_image", plane)
+    _put(work, 2, "candidates", cands)
+    run_stage(work, stage, stage_idx=3)
+    return _get(work, "detections")
+
+
+def test_pixel_detection_config_validation_and_interaction_radius(
+    make_lsst_survey: Callable[..., SurveyInfo],
+) -> None:
+    """Verify defaults, read-only properties, validation, and interaction radius."""
+    st = PixelDetection()
+    cfg = (st.detection_threshold, st.footprint_grow_nsigma, st.deblend, st.max_deblend_footprint_area)
+    assert cfg == (5.0, 2.4, False, 10_000)
+    assert st.params == {} and st.reads == ("candidates", "psf", "difference_image")
+    assert st.writes == ("detections",)
+    assert st.provides_columns == {"detections": ("scene_id", "obs_idx", "ra", "dec", "snr")}
+    for attr in ("detection_threshold", "footprint_grow_nsigma", "deblend", "max_deblend_footprint_area"):
+        with pytest.raises(AttributeError):
+            setattr(st, attr, 1)
+    bad_cases = (
+        ("detection_threshold", (0.0, -1.0, np.nan, np.inf, True), ValueError),
+        ("footprint_grow_nsigma", (-0.1, np.nan, False), ValueError),
+        ("deblend", (1, "true", None), TypeError),
+        ("max_deblend_footprint_area", (0, -5), ValueError),
+        ("max_deblend_footprint_area", (True, 1.5), TypeError),
+    )
+    for name, bads, exc in bad_cases:
+        for val in bads:
+            with pytest.raises(exc):
+                PixelDetection(**{name: val})  # type: ignore[arg-type]
+    for info in (
+        make_lsst_survey(filters=("r", "r"), seeing=[0.7, 1.1]),
+        make_lsst_survey(filters=("r", "r"), psf_footprint=[25.0, 49.0]),
+    ):
+        exp = 4.8 * float(np.max(compute_psf_sigma(info.obstable, [0, 1])))
+        assert st.required_interaction_radius(info) == pytest.approx(exp, rel=1e-12)
+        assert PixelDetection(deblend=True).required_interaction_radius(info) == 0.0
+        assert PixelDetection(footprint_grow_nsigma=0.0).required_interaction_radius(info) == 0.0
+    assert st.required_interaction_radius(make_lsst_survey(filters=(), seeing=[])) == 0.0
+    assert st.required_interaction_radius(make_lsst_survey(filters=("r",))) == 0.0
+
+
+def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
+    make_lsst_survey: Callable[..., SurveyInfo],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+) -> None:
+    """Empty candidates, None diff, tiny valid region, and sub-threshold planes emit clean empties."""
+    info, st = make_lsst_survey(filters=("r",), seeing=[0.8]), PixelDetection()
+
+    class _SpyPSF(GaussianPSFModel):
+        def __init__(self, obs: ObsTable, calls: list[str]) -> None:
+            super().__init__(obs)
+            self._calls = calls
+
+        @property
+        def estimated(self) -> GaussianPSFModel:
+            self._calls.append("psf.estimated")
+            return self
+
+    dw = frozenset({"difference_image"})
+    for cands, exp in ((empty_candidates_frame(), []), (_make_cands([180.0], [0.0]), ["difference_image"])):
+        work = make_workspace(survey_info=info, stamp_size=51)
+        calls: list[str] = []
+        work._set_visit(VisitContext(0, 60000.0, "r", 0.2, 0.0, None, None))
+        _put(work, 0, "psf", _SpyPSF(info.obstable, calls))
+
+        class _DiffSpy(Stage):
+            scope, on_demand, writes, log = "visit", True, ("difference_image",), calls
+
+            def run(self, w: Workspace) -> None:
+                self.log.append("difference_image")
+                w["difference_image"] = None
+
+        work._register_on_demand(
+            "difference_image",
+            stage_index=1,
+            stage=_DiffSpy(),
+            reads=frozenset(),
+            writes=dw,
+            nested_specs={},
+            scope="visit",
+        )
+        _put(work, 2, "candidates", cands)
+        run_stage_in_workspace(work, st, stage_idx=3)
+        _assert_empty_dets(_get(work, "detections"))
+        assert calls == exp
+        det_rw = frozenset({"detections"})
+        with work._stage_scope(5, Stage(), reads=det_rw, writes=det_rw, nested_specs={}):
+            work["detections"].loc[0, "scene_id"], work["detections"]["extra"] = 99, 1.0
+        run_stage_in_workspace(work, st, stage_idx=3)
+        _assert_empty_dets(_get(work, "detections"))
+        assert calls == exp
+
+    work_m, spike = make_workspace(survey_info=info, stamp_size=51), np.zeros((45, 45))
+    spike[22, 22] = 40.0
+    for plane, cands in (
+        (_make_plane(np.ones((6, 6)), np.ones((6, 6))), _make_cands([180.0], [0.0])),
+        (_make_plane(np.zeros((45, 45)), np.ones((45, 45))), _make_cands([180.0], [0.0])),
+        (_make_plane(spike, np.ones((45, 45))), _make_cands([np.nan, 180.0], [0.0, 95.0])),
+    ):
+        _assert_empty_dets(_run_pd(work_m, st, run_stage_in_workspace, plane, cands))
+
+
+def test_pixel_detection_bipolar_candidate_filter_and_deblend(
+    make_lsst_survey: Callable[..., SurveyInfo],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+) -> None:
+    """Verify bipolar candidate filtering, vetting compatibility, deblend cap, and estimated PSF."""
+    info, oi, oj, rot = make_lsst_survey(filters=("r",), seeing=[0.8]), -15, 20, 25.0
+    data = np.zeros((70, 70))
+    data[25, 22], data[46, 48], data[25, 50] = 60.0, -80.0, 75.0  # +cand, -cand, unseeded spike
+    pl = ImagePlane(data, np.ones((70, 70)), 180.0, 0.0, rot, 0.2, oi, oj, valid_bounds=(2, 68, 2, 68))
+    (rp, dp), (rn, dn) = pl.pixel_to_sky(22.0, 25.0), pl.pixel_to_sky(48.0, 46.0)
+    work = make_workspace(survey_info=info, stamp_size=51, seed=7)
+    cands = _make_cands([float(rp), float(rn)], [float(dp), float(dn)])
+    dets = _run_pd(work, PixelDetection(), run_stage_in_workspace, pl, cands, rot=rot)
+    assert len(dets) == 2 and list(dets["_peak_is_negative"]) == [False, True]
+    assert np.all(dets["snr"].to_numpy(float) > 5.0)
+    assert all(dets[c].dtype == dt for c, dt in _INTERNAL_DTYPES.items())
+    pi, pj = dets["_peak_px_i"].to_numpy(np.int64), dets["_peak_px_j"].to_numpy(np.int64)
+    np.testing.assert_array_equal(pi, [22 + oi, 48 + oi])
+    np.testing.assert_array_equal(pj, [25 + oj, 46 + oj])
+    assert np.all((dets["_fp_min_i"] <= pi) & (pi <= dets["_fp_max_i"]))
+    assert np.all((dets["_fp_min_j"] <= pj) & (pj <= dets["_fp_max_j"]))
+    era, edec = pl.pixel_to_sky((pi - oi).astype(float), (pj - oj).astype(float))
+    np.testing.assert_allclose(dets["ra"], era, rtol=0.0, atol=1e-13)
+    np.testing.assert_allclose(dets["dec"], edec, rtol=0.0, atol=1e-13)
+    run_stage_in_workspace(work, VettingStage([ReliabilityStep()]), stage_idx=4)
+    assert np.array_equal(_get(work, "detections", idx=5)["score"].to_numpy(float), [1.0, 1.0])
+
+    # Overlapping peaks: deblend=False vs deblend=True vs max_deblend_footprint_area cap.
+    blend = np.zeros((60, 60))
+    blend[30, 26], blend[30, 34] = 45.0, 80.0
+    bp = _make_plane(blend, np.ones((60, 60)), origin_i=-10, origin_j=5)
+    bc = _make_cands(*([float(v)] for v in bp.pixel_to_sky(30.0, 30.0)))
+    dm = _run_pd(work, PixelDetection(deblend=False), run_stage_in_workspace, bp, bc)
+    dd = _run_pd(work, PixelDetection(deblend=True), run_stage_in_workspace, bp, bc)
+    assert len(dm) == 1 and int(dm["_peak_px_i"].iloc[0]) == 24
+    assert len(dd) == 2 and float(dd["snr"].iloc[0]) > float(dd["snr"].iloc[1])
+    np.testing.assert_array_equal(dd["_peak_px_i"].to_numpy(), [24, 16])
+    assert all(int(dd[c].iloc[0]) == int(dd[c].iloc[1]) for c in _FP_COLS)
+    wi = int(dd["_fp_max_i"].iloc[0] - dd["_fp_min_i"].iloc[0] + 1)
+    wj = int(dd["_fp_max_j"].iloc[0] - dd["_fp_min_j"].iloc[0] + 1)
+    cap_st = PixelDetection(deblend=True, max_deblend_footprint_area=max(1, (wi * wj) // 4))
+    dc = _run_pd(work, cap_st, run_stage_in_workspace, bp, bc)
+    assert len(dc) == 1 and int(dc["_peak_px_i"].iloc[0]) == 24
+
+    t_psf = GaussianPSFModel(info.obstable)
+    e_psf = EllipticalPSFModel(info.obstable, sigma_x_arcsec=0.25, sigma_y_arcsec=0.90)
+    se, st_ = psf_det_sigma_px(e_psf, 0, 0.2), psf_det_sigma_px(t_psf, 0, 0.2)
+    an = np.zeros((70, 70))
+    an[35, 35] = 100.0
+    ap = _make_plane(an, np.ones((70, 70)))
+    ac = _make_cands(*([float(v)] for v in ap.pixel_to_sky(35.0, 35.0)))
+    psf = NoisyEstimatedPSFModel(t_psf, e_psf)
+    da = _run_pd(work, PixelDetection(), run_stage_in_workspace, ap, ac, psf=psf)
+    re, rt = _smooth_difference_interior(ap, se), _smooth_difference_interior(ap, st_)
+    assert re is not None and rt is not None
+    fe = _grow_and_merge_footprints(re[1] >= 5.0, (-re[1]) >= 5.0, [], [], int(2.4 * se + 0.5)).merged[0]
+    ft = _grow_and_merge_footprints(rt[1] >= 5.0, (-rt[1]) >= 5.0, [], [], int(2.4 * st_ + 0.5)).merged[0]
+    exp_box = (fe.min_i + re[2], fe.max_i + re[2], fe.min_j + re[3], fe.max_j + re[3])
+    assert tuple(int(da[c].iloc[0]) for c in _FP_COLS) == exp_box
+    assert (fe.max_i - fe.min_i) != (ft.max_i - ft.min_i)

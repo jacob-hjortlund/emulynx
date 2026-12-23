@@ -2,23 +2,44 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
+import pandas as pd
 from numpy.typing import NDArray
 from scipy import ndimage
 
 from ..._disjoint_set import _DisjointSet
+from ..._validation import require_bool, require_float, require_int
+from ...images._moments import psf_det_sigma_px
+from ...sampler import compute_psf_sigma
+from ...stages import DetectionStage
+from ...workspace import empty_detections_frame
 
 if TYPE_CHECKING:
+    from lightcurvelynx.survey_info import SurveyInfo
+
     from ...images.grid import ImagePlane
+    from ...workspace import Workspace
+
+__all__ = ["PixelDetection"]
 
 _Peak = tuple[int, int, float, bool]
 
 _STRUCT_8: NDArray[np.int8] = np.ones((3, 3), dtype=np.int8)
 _STRUCT_8.flags.writeable = False
+
+_EMPTY_PIXEL_DET_FRAME: pd.DataFrame = empty_detections_frame().assign(
+    _peak_px_i=pd.Series([], dtype=np.int64),
+    _peak_px_j=pd.Series([], dtype=np.int64),
+    _peak_is_negative=pd.Series([], dtype=np.bool_),
+    _fp_min_i=pd.Series([], dtype=np.int64),
+    _fp_max_i=pd.Series([], dtype=np.int64),
+    _fp_min_j=pd.Series([], dtype=np.int64),
+    _fp_max_j=pd.Series([], dtype=np.int64),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,12 +244,10 @@ def _grow_and_merge_footprints(
     peaks_by_root: dict[int, list[_Peak]] = {root: [] for root in areas}
     for peak in pos_peaks:
         p = int(pos_lbl[peak[0], peak[1]])
-        if p > 0:
-            peaks_by_root[pos_roots[p]].append(peak)
+        peaks_by_root[pos_roots[p]].append(peak)
     for peak in neg_peaks:
         n = int(neg_lbl[peak[0], peak[1]])
-        if n > 0:
-            peaks_by_root[neg_roots[n]].append(peak)
+        peaks_by_root[neg_roots[n]].append(peak)
 
     merged = {
         root: _MergedFootprint(
@@ -242,3 +261,216 @@ def _grow_and_merge_footprints(
         for root in areas
     }
     return _FootprintMergeResult(pos_lbl, neg_lbl, pos_roots, neg_roots, merged)
+
+
+def _select_emitted_detections(
+    candidates: pd.DataFrame,
+    diff_plane: ImagePlane,
+    merge_res: _FootprintMergeResult,
+    i_det0: int,
+    j_det0: int,
+    *,
+    scene_id: int,
+    obs_idx: int,
+    deblend: bool,
+    max_deblend_area: int,
+) -> pd.DataFrame | None:
+    """Filter merged footprints by candidate containment and emit canonical detection rows."""
+    ra = candidates["ra"].to_numpy(dtype=np.float64, copy=False)
+    dec = candidates["dec"].to_numpy(dtype=np.float64, copy=False)
+    valid = np.isfinite(ra) & np.isfinite(dec) & (dec >= -90.0) & (dec <= 90.0)
+    if not bool(np.any(valid)):
+        return None
+    cx, cy = diff_plane.sky_to_pixel(ra[valid], dec[valid])
+    det_h, det_w = merge_res.pos_lbl.shape
+    ci = np.floor(cx + 0.5).astype(np.int64) - i_det0
+    cj = np.floor(cy + 0.5).astype(np.int64) - j_det0
+    in_det = (ci >= 0) & (ci < det_w) & (cj >= 0) & (cj < det_h)
+    if not bool(np.any(in_det)):
+        return None
+    ci_in, cj_in = ci[in_det], cj[in_det]
+    hit_roots = {
+        roots[k]
+        for lbl, roots in (
+            (merge_res.pos_lbl, merge_res.pos_roots),
+            (merge_res.neg_lbl, merge_res.neg_roots),
+        )
+        for k in np.unique(lbl[cj_in, ci_in][lbl[cj_in, ci_in] > 0]).tolist()
+    }
+    if not hit_roots:
+        return None
+    off_i, off_j = i_det0 + diff_plane.origin_i, j_det0 + diff_plane.origin_j
+    rows: list[tuple[int, int, float, bool, int, int, int, int]] = []
+    for root in sorted(hit_roots):
+        fp = merge_res.merged[root]
+        ordered = sorted(fp.peaks, key=lambda pk: (-pk[2], pk[0] + off_j, pk[1] + off_i))
+        chosen = ordered if (deblend and fp.area <= max_deblend_area) else ordered[:1]
+        box = (fp.min_i + off_i, fp.max_i + off_i, fp.min_j + off_j, fp.max_j + off_j)
+        rows.extend((pi, pj, sig, is_neg, *box) for pj, pi, sig, is_neg in chosen)
+    n_det = len(rows)
+    i_det = np.array([r[0] for r in rows], dtype=np.int64)
+    j_det = np.array([r[1] for r in rows], dtype=np.int64)
+    det_ra, det_dec = diff_plane.pixel_to_sky((i_det + i_det0).astype(float), (j_det + j_det0).astype(float))
+    nan_c = np.full(n_det, np.nan, dtype=np.float64)
+    oid_c = pd.arrays.IntegerArray(np.zeros(n_det, np.int64), np.ones(n_det, np.bool_), copy=False)
+    tail_nan = ("ap_flux", "ap_fluxerr", "ixx", "iyy", "ixy", "ixx_psf", "iyy_psf", "ixy_psf")
+    return pd.DataFrame(
+        {
+            "scene_id": np.full(n_det, scene_id, dtype=np.int64),
+            "obs_idx": np.full(n_det, obs_idx, dtype=np.int64),
+            "ra": det_ra,
+            "dec": det_dec,
+            **dict.fromkeys(("ra_err", "dec_err", "flux", "fluxerr"), nan_c),
+            "snr": np.array([r[2] for r in rows], dtype=np.float64),
+            **dict.fromkeys(tail_nan, nan_c),
+            "local_object_id": oid_c,
+            "_peak_px_i": i_det + off_i,
+            "_peak_px_j": j_det + off_j,
+            "_peak_is_negative": np.array([r[3] for r in rows], dtype=np.bool_),
+            **{
+                c: np.array([r[4 + k] for r in rows], dtype=np.int64)
+                for k, c in enumerate(("_fp_min_i", "_fp_max_i", "_fp_min_j", "_fp_max_j"))
+            },
+        },
+        copy=True,
+    )
+
+
+class PixelDetection(DetectionStage):
+    """LSST bipolar pixel-domain difference-image detection stage.
+
+    Parameters
+    ----------
+    detection_threshold : float, default 5.0
+        Strictly positive finite significance threshold ``|S| >= threshold`` [sigma].
+    footprint_grow_nsigma : float, default 2.4
+        Non-negative finite isotropic growth multiplier [PSF sigma].
+    deblend : bool, default False
+        Emit all peaks in merged footprints with area ``<= max_deblend_footprint_area``;
+        otherwise emit only the highest-``|S|`` peak per merged footprint.
+    max_deblend_footprint_area : int, default 10_000
+        Strictly positive merged-footprint area cap [px] for multi-peak emission.
+    """
+
+    reads: tuple[str, ...] = ("candidates", "psf", "difference_image")
+    writes: tuple[str, ...] = ("detections",)
+    provides_columns: Mapping[str, tuple[str, ...]] = {
+        "detections": ("scene_id", "obs_idx", "ra", "dec", "snr")
+    }
+
+    def __init__(
+        self,
+        *,
+        detection_threshold: float = 5.0,
+        footprint_grow_nsigma: float = 2.4,
+        deblend: bool = False,
+        max_deblend_footprint_area: int = 10_000,
+    ) -> None:
+        self._detection_threshold = require_float(
+            detection_threshold, name="detection_threshold", min_val=0.0, strict_min=True
+        )
+        self._footprint_grow_nsigma = require_float(
+            footprint_grow_nsigma, name="footprint_grow_nsigma", min_val=0.0
+        )
+        self._deblend = require_bool(deblend, name="deblend")
+        self._max_deblend_footprint_area = require_int(
+            max_deblend_footprint_area, name="max_deblend_footprint_area", min_val=1
+        )
+
+    @property
+    def detection_threshold(self) -> float:
+        """Return the bipolar detection significance threshold [sigma]."""
+        return self._detection_threshold
+
+    @property
+    def footprint_grow_nsigma(self) -> float:
+        """Return the isotropic footprint growth multiplier [PSF sigma]."""
+        return self._footprint_grow_nsigma
+
+    @property
+    def deblend(self) -> bool:
+        """Return whether multi-peak emission is enabled within the area cap."""
+        return self._deblend
+
+    @property
+    def max_deblend_footprint_area(self) -> int:
+        """Return the maximum merged-footprint area [px] eligible for deblending."""
+        return self._max_deblend_footprint_area
+
+    def required_interaction_radius(self, survey_info: SurveyInfo, *, stamp_size: int | None = None) -> float:
+        """Return baseline footprint-merge interaction radius [arcsec] for ``survey_info``.
+
+        Parameters
+        ----------
+        survey_info : SurveyInfo
+            Target survey metadata and observation table.
+        stamp_size : int, optional
+            Unused square cutout width [px].
+
+        Returns
+        -------
+        float
+            ``2 * footprint_grow_nsigma * max(psf_sigma)`` [arcsec], or ``0.0`` when
+            ``deblend=True``, growth is ``0.0``, empty, or seeing columns are absent.
+        """
+        _ = stamp_size
+        obs = survey_info.obstable
+        if (
+            self._deblend
+            or self._footprint_grow_nsigma == 0.0
+            or len(obs) == 0
+            or ("psf_footprint" not in obs and "seeing" not in obs)
+        ):
+            return 0.0
+        return (
+            2.0
+            * self._footprint_grow_nsigma
+            * float(np.max(compute_psf_sigma(obs, np.arange(len(obs), dtype=np.int64))))
+        )
+
+    def _detect_visit(self, work: Workspace) -> pd.DataFrame | None:
+        """Run detection pipeline for one visit, returning ``None`` when no peaks are emitted."""
+        candidates = work["candidates"]
+        if len(candidates) == 0:
+            return None
+        diff_plane = work["difference_image"]
+        if diff_plane is None:
+            return None
+        visit = work.visit
+        assert visit is not None
+        sigma_px = psf_det_sigma_px(work["psf"].estimated, visit.obs_idx, diff_plane.pixel_scale)
+        smoothed = _smooth_difference_interior(diff_plane, sigma_px)
+        if smoothed is None:
+            return None
+        smooth_data, sig_map, i_det0, j_det0 = smoothed
+        pos_t, neg_t = sig_map >= self._detection_threshold, (-sig_map) >= self._detection_threshold
+        has_p, has_n = bool(np.any(pos_t)), bool(np.any(neg_t))
+        if not has_p and not has_n:
+            return None
+        pos_pk = _extract_polarity_peaks(smooth_data, sig_map, pos_t, is_negative=False) if has_p else []
+        neg_pk = _extract_polarity_peaks(-smooth_data, sig_map, neg_t, is_negative=True) if has_n else []
+        n_grow = int(self._footprint_grow_nsigma * sigma_px + 0.5)
+        merge_res = _grow_and_merge_footprints(pos_t, neg_t, pos_pk, neg_pk, n_grow)
+        return _select_emitted_detections(
+            candidates,
+            diff_plane,
+            merge_res,
+            i_det0,
+            j_det0,
+            scene_id=work.scene.scene_id,
+            obs_idx=visit.obs_idx,
+            deblend=self._deblend,
+            max_deblend_area=self._max_deblend_footprint_area,
+        )
+
+    def run(self, work: Workspace) -> None:
+        """Detect candidate-bearing bipolar footprints on ``work["difference_image"]``.
+
+        Parameters
+        ----------
+        work : Workspace
+            Active per-scene workspace containing ``candidates``, ``psf``, and
+            ``difference_image``.
+        """
+        out = self._detect_visit(work)
+        work["detections"] = _EMPTY_PIXEL_DET_FRAME.copy(deep=True) if out is None else out

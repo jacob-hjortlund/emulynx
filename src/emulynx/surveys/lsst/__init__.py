@@ -15,10 +15,12 @@ from .summaries import expand_object_state
 from .vetting import ReliabilityStep
 
 if TYPE_CHECKING:
+    from .pixel_detection import PixelDetection as PixelDetection
     from .science_and_difference import ScienceAndDifference as ScienceAndDifference
     from .templates import Templates as Templates
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "PixelDetection": (".pixel_detection", "PixelDetection"),
     "ScienceAndDifference": (".science_and_difference", "ScienceAndDifference"),
     "Templates": (".templates", "Templates"),
 }
@@ -30,6 +32,7 @@ __all__ = [
     "LSSTAlertEmulator",
     "NearestNeighbourAssociation",
     "ObjectUpdate",
+    "PixelDetection",
     "ReliabilityStep",
     "ScienceAndDifference",
     "Templates",
