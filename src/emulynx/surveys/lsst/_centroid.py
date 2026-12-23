@@ -1,0 +1,424 @@
+"""Faithful C++->Python port of LSST ``base_SdssCentroid`` and ``CentroidChecker``."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+import numpy as np
+from numpy.typing import NDArray
+
+from ..._validation import require_bool, require_float, require_int
+
+if TYPE_CHECKING:
+    from ...images.grid import ImagePlane
+
+__all__ = ["sdss_centroid_pixel"]
+
+_AMPAST4: float = 1.33
+_FLT_MIN: float = float(np.finfo(np.float32).tiny)
+_NEAR_EDGE_SIGMA: float = 0.5
+
+
+def _build_near_edge_kernel() -> NDArray[np.float64]:
+    """Build read-only unit-sum 5x5 Gaussian fallback kernel (``sigma=0.5``) for ``NEAR_EDGE``."""
+    u = np.arange(-2, 3, dtype=np.float64)
+    g = np.exp(-0.5 * (u / _NEAR_EDGE_SIGMA) ** 2)
+    kernel = np.outer(g, g)
+    kernel /= float(np.sum(kernel))
+    kernel.flags.writeable = False
+    return np.asarray(kernel, dtype=np.float64)
+
+
+_NEAR_EDGE_KERNEL: NDArray[np.float64] = _build_near_edge_kernel()
+
+
+def _inter4(vm: float, v0: float, vp: float, is_negative: bool) -> float | None:
+    """Evaluate 1D quartic peak offset on ``(-1, 0, +1)`` samples per ``SdssCentroid.cc:70-83``."""
+    sp = v0 - vp
+    sm = v0 - vm
+    d2 = sp + sm
+    s = 0.5 * (vp - vm)
+
+    if (not is_negative and (d2 <= 0.0 or v0 <= 0.0)) or (is_negative and (d2 >= 0.0 or v0 >= 0.0)):
+        return None
+
+    cen = (s / d2) * (1.0 + _AMPAST4 * sp * sm / (d2 * v0))
+    return cen if abs(cen) < 1.0 else None
+
+
+def _astrom_errors(
+    sky_var: float,
+    source_var: float,
+    tau2: float,
+    a_s: float,
+    s: float,
+    d: float,
+    sigma: float,
+    quartic_bad: bool,
+) -> float:
+    """Compute 1D SDSS centroid uncertainty [binned px] per ``SdssCentroid.cc:89-126``."""
+    k = 0.0 if quartic_bad else _AMPAST4
+    sigma2 = sigma * sigma
+
+    if abs(a_s) < _FLT_MIN or abs(d) < _FLT_MIN:
+        return 1e3
+
+    if sigma <= 0.0:
+        exp_t = math.exp(-1.0 / (2.0 * tau2))
+        s_var = 0.5 * sky_var + 0.5 * source_var * exp_t
+        d_var = 6.0 * sky_var + source_var * (4.0 * exp_t + 2.0 * exp_t)
+    else:
+        exp_1 = math.exp(-1.0 / sigma2)
+        exp_q = math.exp(-1.0 / (4.0 * sigma2))
+        exp_t = math.exp(-1.0 / (3.0 * sigma2))
+        s_var = sky_var / (8.0 * math.pi * sigma2) * (1.0 - exp_1)
+        d_var = sky_var / (2.0 * math.pi * sigma2) * (3.0 - 4.0 * exp_q + exp_1)
+        s_var += source_var / (12.0 * math.pi * sigma2) * (exp_t - exp_1)
+        d_var += source_var / (3.0 * math.pi * sigma2) * (2.0 - 3.0 * exp_t + exp_1)
+
+    d2 = d * d
+    s_term = 1.0 / d + k / (4.0 * a_s) * (1.0 - 12.0 * s * s / d2)
+    d_term = s / d2 - k / (4.0 * a_s) * 8.0 * s * s / (d2 * d)
+    x_var = s_var * (s_term * s_term) + d_var * (d_term * d_term)
+    return math.sqrt(x_var) if x_var >= 0.0 else np.nan
+
+
+def _smooth_and_bin_patch(
+    data_v: NDArray[np.float64],
+    var_v: NDArray[np.float64],
+    px: int,
+    py: int,
+    kernel: NDArray[np.float64],
+    smoothing_sigma: float,
+    bin_x: int,
+    bin_y: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+    """Mean-bin and convolve the central 3x3 patch around ``(px, py)`` per ``SdssCentroid.cc:242-282``."""
+    vh, vw = data_v.shape
+    kh, kw = kernel.shape
+    x0 = px - bin_x * (2 + kw // 2)
+    y0 = py - bin_y * (2 + kh // 2)
+    bw = bin_x * (kw + 4)
+    bh = bin_y * (kh + 4)
+    if x0 < 0 or y0 < 0 or x0 + bw > vw or y0 + bh > vh:
+        return None
+
+    sub_d = data_v[y0 : y0 + bh, x0 : x0 + bw]
+    sub_v = var_v[y0 : y0 + bh, x0 : x0 + bw]
+    if bin_x == 1 and bin_y == 1:
+        binned_d, binned_v = sub_d, sub_v
+    else:
+        n_bin = float(bin_x * bin_y)
+        binned_d = sub_d.reshape(kh + 4, bin_y, kw + 4, bin_x).mean(axis=(1, 3))
+        binned_v = sub_v.reshape(kh + 4, bin_y, kw + 4, bin_x).sum(axis=(1, 3)) / (n_bin * n_bin)
+
+    k_flip = kernel[::-1, ::-1]
+    k_flip2 = k_flip * k_flip
+    oy0 = 2 * (kh // 2) + 2 - kh
+    ox0 = 2 * (kw // 2) + 2 - kw
+    im3 = np.empty((3, 3), dtype=np.float64)
+    var3 = np.empty((3, 3), dtype=np.float64)
+    for dj in range(3):
+        ry = oy0 + dj
+        for di in range(3):
+            rx = ox0 + di
+            im3[dj, di] = float(np.sum(binned_d[ry : ry + kh, rx : rx + kw] * k_flip))
+            var3[dj, di] = float(np.sum(binned_v[ry : ry + kh, rx : rx + kw] * k_flip2))
+
+    var3 *= bin_x * bin_y * (4.0 * math.pi * smoothing_sigma * smoothing_sigma)
+    return (im3, var3)
+
+
+def _measure_centroid_impl(
+    im3: NDArray[np.float64],
+    var3: NDArray[np.float64],
+    smoothing_sigma: float,
+    is_negative: bool,
+) -> tuple[float, float, float, float, float, float] | None:
+    """Compute refined 2D offset, errors, and sizes on a 3x3 patch per ``SdssCentroid.cc:134-240``."""
+    v00 = float(im3[1, 1])
+    vm0, vp0 = float(im3[1, 0]), float(im3[1, 2])
+    v0m, v0p = float(im3[0, 1]), float(im3[2, 1])
+    d2x = 2.0 * v00 - vm0 - vp0
+    d2y = 2.0 * v00 - v0m - v0p
+    sx = 0.5 * (vp0 - vm0)
+    sy = 0.5 * (v0p - v0m)
+
+    if d2x == 0.0 or d2y == 0.0:
+        return None
+    if (not is_negative and (d2x < 0.0 or d2y < 0.0)) or (is_negative and (d2x > 0.0 or d2y > 0.0)):
+        return None
+
+    dx0 = sx / d2x
+    dy0 = sy / d2y
+    if not (abs(dx0) <= 10.0 and abs(dy0) <= 10.0):
+        return None
+
+    vpk = v00 + 0.5 * (sx * dx0 + sy * dy0)
+    m0x = _inter4(float(im3[0, 0]), v0m, float(im3[0, 2]), is_negative)
+    m1x = _inter4(vm0, v00, vp0, is_negative)
+    m2x = _inter4(float(im3[2, 0]), v0p, float(im3[2, 2]), is_negative)
+    m0y = _inter4(float(im3[0, 0]), vm0, float(im3[2, 0]), is_negative)
+    m1y = _inter4(v0m, v00, v0p, is_negative)
+    m2y = _inter4(float(im3[0, 2]), vp0, float(im3[2, 2]), is_negative)
+
+    if m0x is None or m1x is None or m2x is None or m0y is None or m1y is None or m2y is None:
+        quartic_bad = True
+        xc, yc = dx0, dy0
+        sigma_x2 = vpk / d2x
+        sigma_y2 = vpk / d2y
+    else:
+        quartic_bad = False
+        smx = 0.5 * (m2x - m0x)
+        smy = 0.5 * (m2y - m0y)
+        dm2x = m1x - 0.5 * (m0x + m2x)
+        dm2y = m1y - 0.5 * (m0y + m2y)
+        dx = m1x + dy0 * (smx - dy0 * dm2x)
+        dy = m1y + dx0 * (smy - dx0 * dm2y)
+        xc = m1x + dy * (smx - dy * dm2x)
+        yc = m1y + dx * (smy - dx * dm2y)
+        sigma_x2 = vpk / d2x - (1.0 + 6.0 * dx0 * dx0) / 4.0
+        sigma_y2 = vpk / d2y - (1.0 + 6.0 * dy0 * dy0) / 4.0
+
+    s2 = smoothing_sigma * smoothing_sigma
+    tau_x2 = sigma_x2 - s2
+    tau_y2 = sigma_y2 - s2
+    if tau_x2 <= s2:
+        tau_x2 = s2
+    if tau_y2 <= s2:
+        tau_y2 = s2
+
+    source_var = float(var3[1, 1])
+    sky_var = (
+        float(var3[0, 0])
+        + float(var3[0, 1])
+        + float(var3[0, 2])
+        + float(var3[1, 0])
+        + float(var3[1, 2])
+        + float(var3[2, 0])
+        + float(var3[2, 1])
+        + float(var3[2, 2])
+    ) / 8.0
+    abs_sigma = abs(smoothing_sigma)
+    dxc = _astrom_errors(sky_var, source_var, tau_x2, vpk, sx, d2x, abs_sigma, quartic_bad)
+    dyc = _astrom_errors(sky_var, source_var, tau_y2, vpk, sy, d2y, abs_sigma, quartic_bad)
+    return (xc, yc, dxc, dyc, tau_x2, tau_y2)
+
+
+def _check_centroid_reset(
+    x_c: float,
+    y_c: float,
+    peak_i: int,
+    peak_j: int,
+    *,
+    max_shift: float,
+    origin_i: int,
+    origin_j: int,
+    fp_bounds_global: tuple[int, int, int, int] | None,
+) -> tuple[float, float]:
+    """Apply ``CentroidChecker`` shift and footprint bounds, resetting to peak on violation."""
+    reset = max_shift > 0.0 and math.hypot(x_c - peak_i, y_c - peak_j) > max_shift
+    if not reset and fp_bounds_global is not None:
+        fp_min_i, fp_max_i, fp_min_j, fp_max_j = fp_bounds_global
+        x_lo = fp_min_i - origin_i - 0.5
+        x_hi = fp_max_i - origin_i + 0.5
+        y_lo = fp_min_j - origin_j - 0.5
+        y_hi = fp_max_j - origin_j + 0.5
+        reset = not (x_lo <= x_c <= x_hi and y_lo <= y_c <= y_hi)
+    if reset:
+        return (float(peak_i), float(peak_j))
+    return (x_c, y_c)
+
+
+def _refine_binned_centroid(
+    data_v: NDArray[np.float64],
+    var_v: NDArray[np.float64],
+    px: int,
+    py: int,
+    kernel: NDArray[np.float64],
+    smoothing_sigma: float,
+    *,
+    is_negative: bool,
+    binmax: int,
+    wfac: float,
+) -> tuple[float, float, float, float] | None:
+    """Run iterative binning and ``NEAR_EDGE`` fallback per ``SdssCentroid.cc:331-407``."""
+    bin_x, bin_y = 1, 1
+    xc, yc, dxc, dyc = 0.0, 0.0, 0.0, 0.0
+    stop_binning = False
+    binsize = 1
+
+    while binsize <= binmax:
+        patch = _smooth_and_bin_patch(data_v, var_v, px, py, kernel, smoothing_sigma, bin_x, bin_y)
+        if patch is None:
+            kernel = _NEAR_EDGE_KERNEL
+            smoothing_sigma = _NEAR_EDGE_SIGMA
+            stop_binning = True
+            patch = _smooth_and_bin_patch(data_v, var_v, px, py, kernel, smoothing_sigma, bin_x, bin_y)
+            if patch is None:
+                return None
+
+        im3, var3 = patch
+        meas = _measure_centroid_impl(im3, var3, smoothing_sigma, is_negative)
+        if meas is None:
+            return None
+        xc, yc, dxc, dyc, size_x2, size_y2 = meas
+
+        if binsize > 1:
+            xc = (xc + 0.5) * bin_x - 0.5
+            dxc *= bin_x
+            size_x2 *= bin_x * bin_x
+            yc = (yc + 0.5) * bin_y - 0.5
+            dyc *= bin_y
+            size_y2 *= bin_y * bin_y
+
+        xc += px
+        yc += py
+        if stop_binning:
+            break
+
+        fac = wfac * (1.0 + smoothing_sigma * smoothing_sigma)
+        fac_x2 = fac * bin_x * bin_x
+        fac_y2 = fac * bin_y * bin_y
+        dx2 = (xc - px) ** 2
+        dy2 = (yc - py) ** 2
+        if size_x2 < fac_x2 and dx2 < fac_x2 and size_y2 < fac_y2 and dy2 < fac_y2:
+            break
+
+        if size_x2 >= fac_x2 or dx2 >= fac_x2:
+            bin_x *= 2
+        if size_y2 >= fac_y2 or dy2 >= fac_y2:
+            bin_y *= 2
+        binsize *= 2
+
+    return (xc, yc, dxc, dyc)
+
+
+def sdss_centroid_pixel(
+    plane: ImagePlane,
+    peak_i: int,
+    peak_j: int,
+    *,
+    psf_kernel: NDArray[np.float64],
+    psf_sigma_px: float,
+    is_negative: bool = False,
+    max_shift: float = 5.0,
+    binmax: int = 16,
+    wfac: float = 1.5,
+    fp_bounds_global: tuple[int, int, int, int] | None = None,
+) -> tuple[float, float, float, float]:
+    """Refine a pixel-domain peak centroid via LSST ``base_SdssCentroid``.
+
+    Faithfully ports ``lsst::meas::base::SdssCentroidAlgorithm``
+    (``SdssCentroid.cc``) and ``CentroidChecker`` (``CentroidUtilities.cc``),
+    operating strictly inside ``plane.valid_slices``. Starting from unbinned
+    pixels (``bin_x = bin_y = 1``), the algorithm smooths with ``psf_kernel``
+    (falling back to a centered 5x5 ``sigma=0.5`` Gaussian on ``NEAR_EDGE``),
+    performs signed quadratic curvature checks and coupled 2D quartic stripe
+    refinement (falling back to quadratic on stripe failure), computes
+    per-axis uncertainties via ``astrom_errors``, and independently doubles
+    ``bin_x`` / ``bin_y`` while widths or shifts exceed the ``wfac`` criterion
+    up to ``binmax``.
+
+    Parameters
+    ----------
+    plane : ImagePlane
+        Target image plane with ``data`` [nJy / px] and non-``None``
+        ``variance`` [(nJy / px)^2].
+    peak_i, peak_j : int
+        Initial 0-based image-local column (``peak_i``) and row (``peak_j``)
+        peak pixel indices [px].
+    psf_kernel : numpy.ndarray of float64
+        Non-empty 2D unit-sum local PSF convolution kernel centered on the
+        visit PSF.
+    psf_sigma_px : float
+        Strictly positive finite PSF determinant radius [px] used for variance
+        rescaling (``4 * pi * sigma**2``) and error estimation.
+    is_negative : bool, default False
+        Set ``True`` for negative-flux difference-image detections so curvature
+        and quartic stripe checks invert polarity while preserving exact signed
+        ``vpk`` / ``d`` terms in ``astrom_errors``.
+    max_shift : float, default 5.0
+        Maximum allowed radial shift from ``(peak_i, peak_j)`` [px] before
+        ``CentroidChecker`` resets ``(x_c, y_c)`` to peak while preserving
+        ``(x_err, y_err)``. Set to ``0.0`` to disable the shift cap.
+    binmax : int, default 16
+        Maximum allowed power-of-two binning factor (``>= 1``).
+    wfac : float, default 1.5
+        Strictly positive binning threshold multiplier on
+        ``1 + smoothing_sigma**2``.
+    fp_bounds_global : tuple of (int, int, int, int) or None, optional
+        Optional inclusive visit-pointing global footprint bounding box
+        ``(fp_min_i, fp_max_i, fp_min_j, fp_max_j)`` [px]. When provided, a
+        refined centroid falling outside
+        ``[fp_min_i - origin_i - 0.5, fp_max_i - origin_i + 0.5]`` x
+        ``[fp_min_j - origin_j - 0.5, fp_max_j - origin_j + 0.5]`` resets
+        ``(x_c, y_c)`` to peak while leaving ``(x_err, y_err)`` untouched.
+
+    Returns
+    -------
+    tuple[float, float, float, float]
+        Image-local refined centroid and 1-sigma uncertainties
+        ``(x_c, y_c, x_err, y_err)`` [px]. On fatal ``EDGE``,
+        ``NO_SECOND_DERIVATIVE``, or ``NOT_AT_MAXIMUM`` failures, returns
+        ``(float(peak_i), float(peak_j), nan, nan)``.
+
+    Raises
+    ------
+    ValueError
+        If ``plane.variance`` is ``None``, ``psf_kernel`` is not non-empty 2D,
+        or numeric parameters are outside their valid bounds.
+    TypeError
+        If ``peak_i``, ``peak_j``, ``binmax``, or ``is_negative`` has an
+        invalid type.
+    """
+    if plane.variance is None:
+        raise ValueError("sdss_centroid_pixel requires plane.variance to be set.")
+    pk_i = require_int(peak_i, name="peak_i")
+    pk_j = require_int(peak_j, name="peak_j")
+    kernel = np.asarray(psf_kernel, dtype=np.float64)
+    if kernel.ndim != 2 or kernel.shape[0] == 0 or kernel.shape[1] == 0:
+        raise ValueError(f"psf_kernel must be a non-empty 2D array, got shape {kernel.shape}.")
+    smoothing_sigma = require_float(psf_sigma_px, name="psf_sigma_px", min_val=0.0, strict_min=True)
+    neg = require_bool(is_negative, name="is_negative")
+    max_shift_val = require_float(max_shift, name="max_shift", min_val=0.0)
+    binmax_val = require_int(binmax, name="binmax", min_val=1)
+    wfac_val = require_float(wfac, name="wfac", min_val=0.0, strict_min=True)
+
+    vj, vi = plane.valid_slices
+    j0, j1 = int(vj.start), int(vj.stop)
+    i0, i1 = int(vi.start), int(vi.stop)
+    vh, vw = j1 - j0, i1 - i0
+    px, py = pk_i - i0, pk_j - j0
+    if not (0 <= px < vw and 0 <= py < vh):
+        return (float(pk_i), float(pk_j), np.nan, np.nan)
+
+    refined = _refine_binned_centroid(
+        plane.data[vj, vi],
+        plane.variance[vj, vi],
+        px,
+        py,
+        kernel,
+        smoothing_sigma,
+        is_negative=neg,
+        binmax=binmax_val,
+        wfac=wfac_val,
+    )
+    if refined is None:
+        return (float(pk_i), float(pk_j), np.nan, np.nan)
+    xc, yc, dxc, dyc = refined
+
+    x_c, y_c = _check_centroid_reset(
+        xc + i0,
+        yc + j0,
+        pk_i,
+        pk_j,
+        max_shift=max_shift_val,
+        origin_i=plane.origin_i,
+        origin_j=plane.origin_j,
+        fp_bounds_global=fp_bounds_global,
+    )
+    x_err = abs(dxc) if math.isfinite(dxc) else np.nan
+    y_err = abs(dyc) if math.isfinite(dyc) else np.nan
+    return (x_c, y_c, x_err, y_err)
