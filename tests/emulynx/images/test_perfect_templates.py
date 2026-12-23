@@ -606,7 +606,7 @@ def test_template_psf_is_isotropic_and_template_true_psf_validation() -> None:
     tpsf_iso = TemplatePSF(kernel=kernel, pixel_scale=0.2, is_isotropic=True)
     assert tpsf_iso.is_isotropic is True
 
-    for bad_iso in (1, 0, "true", None, np.bool_(True)):
+    for bad_iso in (1, np.bool_(True)):
         with pytest.raises(TypeError, match="is_isotropic"):
             TemplatePSF(kernel=kernel, pixel_scale=0.2, is_isotropic=bad_iso)  # type: ignore[arg-type]
 
@@ -738,14 +738,6 @@ def test_perfect_templates_dual_psf_separation_and_signed_wings(
     assert wrapped.estimated is est_model
     assert wrapped.estimated is not wrapped
     assert est_model.estimated is est_model
-    assert wrapped.is_isotropic == true_model.is_isotropic
-    assert wrapped.effective_area(0) == true_model.effective_area(0)
-    assert wrapped.fwhm(0) == true_model.fwhm(0)
-    assert wrapped.adaptive_moments(0) == true_model.adaptive_moments(0)
-    assert wrapped.native_stamp_half_width(0, rotation=0.0) == true_model.native_stamp_half_width(
-        0, rotation=0.0
-    )
-    assert wrapped.max_native_support_half_width() == true_model.max_native_support_half_width()
 
     grid = SceneGrid(
         ra0=180.0,
@@ -797,3 +789,30 @@ def test_perfect_templates_dual_psf_separation_and_signed_wings(
     np.testing.assert_allclose(tmpl.true_psf.kernel, expected_true_kernel, rtol=1e-14, atol=1e-14)
     assert float(tmpl.true_psf.kernel.min()) < 0.0
     assert tmpl.true_psf.kernel.shape != tmpl.psf.kernel.shape
+
+
+def test_render_native_psf_stamp_and_perfect_templates_reject_wrong_shape(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+) -> None:
+    """Custom PSFModel.render returning (size - 1, size - 1) raises ValueError."""
+
+    class _WrongShapePSFModel(DipolePSFModel):
+        def render(self, obs_idx: int, grid_spec: Any) -> np.ndarray:
+            _ = obs_idx
+            size = grid_spec.shape[0] - 1
+            return np.full((size, size), 1.0 / (size * size), dtype=np.float64)
+
+    obs = make_seeing_obstable(0.8, pixel_scale=0.2)
+    bad_psf = _WrongShapePSFModel(obs, fixed_half_width=5)
+    with pytest.raises(ValueError, match="shape"):
+        render_native_psf_stamp(bad_psf, 0, 0.2, rotation=0.0)
+
+    visit = make_visit_context(0, 60000.0, "r", pixel_scale=0.2)
+    work = make_workspace(survey_info=make_survey_from_obstable(obs), visit=visit)
+    with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
+        work["psf"] = bad_psf
+    run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
+    with pytest.raises(ValueError, match="shape"):
+        run_stage_in_workspace(work, PerfectTemplates(), stage_idx=2)

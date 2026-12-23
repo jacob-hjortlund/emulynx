@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -188,27 +188,17 @@ class Template:
             raise ValueError(f"Template image must be north-up (rotation == 0.0), got {self.image.rotation}.")
         if self.image.variance is None:
             raise ValueError("Template image must carry a non-None variance array.")
-        if not math.isclose(
-            self.image.pixel_scale, self.psf.pixel_scale, rel_tol=_UNIFORM_SCALE_RTOL, abs_tol=0.0
-        ):
-            raise ValueError(
-                f"Template image pixel_scale ({self.image.pixel_scale}) does not match "
-                f"psf pixel_scale ({self.psf.pixel_scale})."
+        if self.true_psf is not None and not isinstance(self.true_psf, TemplatePSF):
+            raise TypeError(
+                f"Template.true_psf must be a TemplatePSF or None, got {type(self.true_psf).__name__}."
             )
-        if self.true_psf is not None:
-            if not isinstance(self.true_psf, TemplatePSF):
-                raise TypeError(
-                    f"Template.true_psf must be a TemplatePSF or None, got {type(self.true_psf).__name__}."
-                )
-            if not math.isclose(
-                self.image.pixel_scale,
-                self.true_psf.pixel_scale,
-                rel_tol=_UNIFORM_SCALE_RTOL,
-                abs_tol=0.0,
+        for name, psf_item in (("psf", self.psf), ("true_psf", self.true_psf)):
+            if psf_item is not None and not math.isclose(
+                self.image.pixel_scale, psf_item.pixel_scale, rel_tol=_UNIFORM_SCALE_RTOL, abs_tol=0.0
             ):
                 raise ValueError(
                     f"Template image pixel_scale ({self.image.pixel_scale}) does not match "
-                    f"true_psf pixel_scale ({self.true_psf.pixel_scale})."
+                    f"{name} pixel_scale ({psf_item.pixel_scale})."
                 )
         _set(
             self,
@@ -262,7 +252,7 @@ class Template:
         cell_size_px: int | None = None,
         true_psf: TemplatePSF | None = None,
     ) -> Template:
-        """Construct a frozen ``Template`` from pre-validated internal coadd fields."""
+        """Construct a frozen ``Template`` from pre-validated internal template fields."""
         obj = object.__new__(cls)
         _set = object.__setattr__
         _set(obj, "image", image)
@@ -456,19 +446,20 @@ class _BandAccumState:
     weights_raw: list[float]
     sum_w_img: NDArray[np.float64]
     sum_w2_var: NDArray[np.float64]
-    sum_w_psf: NDArray[np.float64]
-    psf_half: int
     sum_w_err_e: float
     sum_w_err_n: float
+    sum_w_psf: NDArray[np.float64] | None = None
+    psf_half: int = -1
     sum_w_true_psf: NDArray[np.float64] | None = None
     true_psf_half: int = -1
 
 
 @dataclass
-class _BandAccumulator(_BandAccumState):
-    """Mutable per-band unnormalized coadd accumulator for incremental updates."""
+class _BandAccumulator:
+    """Mutable per-band unnormalized coadd accumulator pairing state with its frozen template."""
 
-    template: Template = field(kw_only=True)
+    state: _BandAccumState
+    template: Template
 
 
 @dataclass
@@ -680,7 +671,7 @@ def _add_weighted_psf(
     weight: float,
 ) -> tuple[NDArray[np.float64], int]:
     """Add ``weight * canon_psf`` into ``sum_w_psf``, center-padding only when widening."""
-    if sum_w_psf is None or psf_half < 0:
+    if sum_w_psf is None:
         return weight * canon_psf, half_v
     if half_v > psf_half:
         sum_w_psf = _center_pad_kernel(sum_w_psf, half_v)
@@ -699,33 +690,18 @@ def _init_band_state(
     shape: tuple[int, int],
 ) -> tuple[_BandAccumState, NDArray[np.int64]]:
     """Return ``(state, delta_obs)`` extending strict-prefix ``prev`` or starting fresh."""
-    if (
-        prev is not None
-        and selected_arr.size > prev.selected_obs_arr.size
-        and np.array_equal(selected_arr[: prev.selected_obs_arr.size], prev.selected_obs_arr)
-    ):
-        state = _BandAccumState(
-            selected_arr,
-            prev.w_sum,
-            prev.weights_raw,
-            prev.sum_w_img,
-            prev.sum_w2_var,
-            prev.sum_w_psf,
-            prev.psf_half,
-            prev.sum_w_err_e,
-            prev.sum_w_err_n,
-            prev.sum_w_true_psf,
-            prev.true_psf_half,
-        )
-        return state, selected_arr[prev.selected_obs_arr.size :]
+    if prev is not None:
+        ps = prev.state
+        if selected_arr.size > ps.selected_obs_arr.size and np.array_equal(
+            selected_arr[: ps.selected_obs_arr.size], ps.selected_obs_arr
+        ):
+            return replace(ps, selected_obs_arr=selected_arr), selected_arr[ps.selected_obs_arr.size :]
     state = _BandAccumState(
         selected_arr,
         0.0,
         [],
         np.zeros(shape, dtype=np.float64),
         np.zeros(shape, dtype=np.float64),
-        np.empty((0, 0), dtype=np.float64),
-        -1,
         0.0,
         0.0,
     )
@@ -738,9 +714,10 @@ def _finalize_band_accumulator(
     astrometric_error: float,
     cell_size_px: int,
     psf_is_isotropic: bool,
-    true_psf_is_isotropic: bool = False,
+    true_psf_is_isotropic: bool,
 ) -> _BandAccumulator:
     """Normalize running coadd state into a frozen ``Template`` and ``_BandAccumulator``."""
+    assert state.sum_w_psf is not None
     grid = cache.grid
     _, _, origin_i_nat, origin_j_nat, _, _ = cache.layout
     w_sum = state.w_sum
@@ -775,48 +752,7 @@ def _finalize_band_accumulator(
         cell_size_px,
         true_psf=true_tpsf,
     )
-    return _BandAccumulator(
-        state.selected_obs_arr,
-        w_sum,
-        state.weights_raw,
-        state.sum_w_img,
-        state.sum_w2_var,
-        state.sum_w_psf,
-        state.psf_half,
-        state.sum_w_err_e,
-        state.sum_w_err_n,
-        state.sum_w_true_psf,
-        state.true_psf_half,
-        template=template,
-    )
-
-
-def _accumulate_visit_psfs(
-    state: _BandAccumState,
-    psf: PSFModel,
-    psf_est: PSFModel,
-    obs_idx: int,
-    native_scale: float,
-    true_canon_v: NDArray[np.float64],
-    true_half_v: int,
-    weight: float,
-) -> None:
-    """Update estimated and (when distinct) true PSF coadd sums for a single visit."""
-    if psf_est is not psf:
-        est_half_v = psf_native_half_width(psf_est, obs_idx, rotation=0.0)
-        est_canon_v = render_native_psf_stamp(
-            psf_est, obs_idx, native_scale, half_width=est_half_v, rotation=0.0
-        )
-        state.sum_w_psf, state.psf_half = _add_weighted_psf(
-            state.sum_w_psf, state.psf_half, est_canon_v, est_half_v, weight
-        )
-        state.sum_w_true_psf, state.true_psf_half = _add_weighted_psf(
-            state.sum_w_true_psf, state.true_psf_half, true_canon_v, true_half_v, weight
-        )
-    else:
-        state.sum_w_psf, state.psf_half = _add_weighted_psf(
-            state.sum_w_psf, state.psf_half, true_canon_v, true_half_v, weight
-        )
+    return _BandAccumulator(state=state, template=template)
 
 
 def _accumulate_coadd_visits(
@@ -844,13 +780,16 @@ def _accumulate_coadd_visits(
     psf_est = psf.estimated
     track_true = psf_est is not psf
     static_fft = None if static_light is None else static_light.fourier(band)
+    evicted = False
     for obs_idx, pos in zip(delta_list, delta_pos, strict=True):
         bg_v, zp_v = float(band_bg_vars[pos]), float(band_zps[pos])
         w_v = 1.0 / bg_v
-        true_half_v = psf_native_half_width(psf, obs_idx, rotation=0.0)
-        true_canon_v = render_native_psf_stamp(
-            psf, obs_idx, native_scale, half_width=true_half_v, rotation=0.0
-        )
+        true_half_v = psf_native_half_width(psf, obs_idx)
+        true_canon_v = render_native_psf_stamp(psf, obs_idx, native_scale, half_width=true_half_v)
+        est_half_v, est_canon_v = true_half_v, true_canon_v
+        if track_true:
+            est_half_v = psf_native_half_width(psf_est, obs_idx)
+            est_canon_v = render_native_psf_stamp(psf_est, obs_idx, native_scale, half_width=est_half_v)
         img_v = _convolve_static_light_native(static_fft, psf, obs_idx, grid, layout)
         transients_v = cache.transients_by_obs.get(obs_idx)
         if transients_v is not None:
@@ -876,22 +815,27 @@ def _accumulate_coadd_visits(
             stream=TEMPLATE_NOISE_STREAM,
         )
 
+        # Evict cached entry before mutating prev's buffers so mid-extension failures cannot poison retries.
+        if not evicted:
+            cache.accumulators.pop(band, None)
+            evicted = True
         state.w_sum += w_v
         state.weights_raw.append(w_v)
         state.sum_w_img += w_v * (img_v + np.sqrt(var_v) * z_v)
         state.sum_w2_var += (w_v * w_v) * var_v
-        _accumulate_visit_psfs(state, psf, psf_est, obs_idx, native_scale, true_canon_v, true_half_v, w_v)
+        state.sum_w_psf, state.psf_half = _add_weighted_psf(
+            state.sum_w_psf, state.psf_half, est_canon_v, est_half_v, w_v
+        )
+        if track_true:
+            state.sum_w_true_psf, state.true_psf_half = _add_weighted_psf(
+                state.sum_w_true_psf, state.true_psf_half, true_canon_v, true_half_v, w_v
+            )
         if band_err is not None:
             state.sum_w_err_e += w_v * float(band_err[0][pos])
             state.sum_w_err_n += w_v * float(band_err[1][pos])
 
     return _finalize_band_accumulator(
-        state,
-        cache,
-        astrometric_error,
-        cell_size_px,
-        psf_est.is_isotropic,
-        psf.is_isotropic if track_true else False,
+        state, cache, astrometric_error, cell_size_px, psf_est.is_isotropic, psf.is_isotropic
     )
 
 
@@ -1069,8 +1013,8 @@ class CoaddTemplates(TemplatesStage):
         prev = cache.accumulators.get(band)
         if (
             prev is not None
-            and selected_arr.size == prev.selected_obs_arr.size
-            and np.array_equal(selected_arr, prev.selected_obs_arr)
+            and selected_arr.size == prev.state.selected_obs_arr.size
+            and np.array_equal(selected_arr, prev.state.selected_obs_arr)
         ):
             work["template"] = prev.template
             return

@@ -372,7 +372,7 @@ class Templates(CoaddTemplates):
         if entry.selected.size < self.min_visits:
             return True, None
         acc = cache.accumulators.get(visit.filter)
-        if acc is not None and np.array_equal(acc.selected_obs_arr, entry.selected):
+        if acc is not None and np.array_equal(acc.state.selected_obs_arr, entry.selected):
             return True, acc.template
         return False, None
 

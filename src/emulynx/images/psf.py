@@ -782,7 +782,8 @@ def render_native_psf_stamp(
         If ``half_width`` (or ``psf.native_stamp_half_width``) is non-integer or boolean.
     ValueError
         If ``half_width < 1``, ``PSFGridSpec`` validation fails, or the rendered stamp
-        has non-finite or non-positive total weight.
+        does not match ``(2 * H + 1, 2 * H + 1)`` or has non-finite or non-positive total
+        weight.
     """
     h = (
         psf_native_half_width(psf, obs_idx, rotation=rotation)
@@ -804,6 +805,8 @@ def render_native_psf_stamp(
         ),
         dtype=np.float64,
     )
+    if stamp.shape != (size, size):
+        raise ValueError(f"PSFModel.render returned shape {stamp.shape}, expected {(size, size)}.")
     total = float(stamp.sum())
     if not math.isfinite(total) or total <= 0.0:
         raise ValueError(f"Rendered native PSF stamp must have finite positive total weight, got {total}.")

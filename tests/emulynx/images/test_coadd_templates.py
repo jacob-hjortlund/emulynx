@@ -1177,9 +1177,9 @@ def test_coadd_templates_dual_psf_independent_widening_and_immutability(
         4, Stage(), reads=frozenset({_COADD_CACHE_PRODUCT}), writes=frozenset(), nested_specs={}
     ):
         acc = work_inc[_COADD_CACHE_PRODUCT].accumulators["r"]
-        assert not np.shares_memory(tmpl_inc.psf.kernel, acc.sum_w_psf)
-        assert acc.sum_w_true_psf is not None
-        assert not np.shares_memory(tmpl_inc.true_psf.kernel, acc.sum_w_true_psf)
+        assert not np.shares_memory(tmpl_inc.psf.kernel, acc.state.sum_w_psf)
+        assert acc.state.sum_w_true_psf is not None
+        assert not np.shares_memory(tmpl_inc.true_psf.kernel, acc.state.sum_w_true_psf)
 
     # Forward pixels match a single-PSF coadd run with true_model bit-for-bit.
     work_true = _make_work()
@@ -1205,3 +1205,87 @@ def test_coadd_templates_dual_psf_independent_widening_and_immutability(
         exp_k /= float(exp_k.sum())
         assert float(actual_tpsf.kernel.sum()) == pytest.approx(1.0, rel=1e-14, abs=1e-14)
         np.testing.assert_allclose(actual_tpsf.kernel, exp_k, rtol=1e-14, atol=1e-14)
+
+    # Non-prefix rebuild while sum_w_true_psf is active matches fresh and leaves (0, 1, 2) untouched.
+    snap_012 = (
+        tmpl_inc.image.data.copy(),
+        tmpl_inc.image.variance.copy(),
+        tmpl_inc.psf.kernel.copy(),
+        tmpl_inc.true_psf.kernel.copy(),
+    )
+    det_ctx = make_visit_context(1, float(obs["time"].iloc[1]), "r")
+    det_df = pd.DataFrame({"flux": [100.0]})
+    work_rebuild = _make_work()
+    for work in (work_inc, work_rebuild):
+        work._history._append_visit(det_ctx, det_df, None, None, scene_id=0)
+    tmpl_rebuilt = _run_coadd_with_psf(work_inc, run_stage_in_workspace, wrapped, fake_static, 3, stage=stage)
+    tmpl_rebuild_fresh = _run_coadd_with_psf(
+        work_rebuild, run_stage_in_workspace, wrapped, fake_static, 3, stage=stage
+    )
+    assert tmpl_rebuilt.obs_indices == (0, 2) and tmpl_rebuilt.true_psf is not None
+    if est_kind == "dipole":
+        assert (tmpl_rebuilt.psf.half_width, tmpl_rebuilt.true_psf.half_width) == (12, 11)
+    _assert_templates_equal(tmpl_rebuilt, tmpl_rebuild_fresh)
+    for cur, prev_snap in zip(
+        (tmpl_inc.image.data, tmpl_inc.image.variance, tmpl_inc.psf.kernel, tmpl_inc.true_psf.kernel),
+        snap_012,
+        strict=True,
+    ):
+        np.testing.assert_array_equal(cur, prev_snap)
+
+
+def test_coadd_templates_failed_psf_render_retry_matches_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_components: Callable[..., ComponentTable],
+) -> None:
+    """Mid-extension psf_est.render failure discards mutated buffers so retry matches fresh build."""
+    from emulynx.images.templates import _COADD_CACHE_PRODUCT
+
+    obs = _make_coadd_obstable(
+        seeing=[0.60, 1.00, 0.70, 0.85],
+        sky_bg_e=[350.0, 700.0, 450.0, 500.0],
+        zp=[1.0, 1.2, 0.9, 1.0],
+        times=[60000.0, 60001.0, 60002.0, 60003.0],
+    )
+    survey = make_survey_from_obstable(obs)
+    grid = SceneGrid(180.0, 0.0, 0.2, 2, 128, 128, -64, -64, 0)
+    fake_static = _make_fake_static(grid, ((-grid.origin_j, -grid.origin_i, 1500.0),))
+    comps = make_components([(180.0, 0.0, [(0, 60000.0, 600.0, "r")])])
+    true_model = _VaryingHalfWidthDipolePSF(obs, {0: 10, 1: 15, 2: 11, 3: 12})
+    est_model = _VaryingHalfWidthDipolePSF(obs, {0: 12, 1: 14, 2: 11, 3: 12})
+    wrapped = NoisyEstimatedPSFModel(true_model, est_model)
+
+    def _make_work() -> Workspace:
+        return make_workspace(
+            survey_info=survey,
+            components=comps,
+            extra_lifetimes={_COADD_CACHE_PRODUCT: "scene"},
+        )
+
+    stage = CoaddTemplates()
+    work_inc = _make_work()
+    tmpl_0 = _run_coadd_with_psf(work_inc, run_stage_in_workspace, wrapped, fake_static, 1, stage=stage)
+    assert tmpl_0.obs_indices == (0,)
+
+    orig_est_render = est_model.render
+
+    def _fail_visit_2(obs_idx: int, grid_spec: Any) -> np.ndarray:
+        if obs_idx == 2:
+            raise RuntimeError("injected psf_est.render failure")
+        return orig_est_render(obs_idx, grid_spec)
+
+    monkeypatch.setattr(est_model, "render", _fail_visit_2)
+    with pytest.raises(RuntimeError, match="injected psf_est.render failure"):
+        _run_coadd_with_psf(work_inc, run_stage_in_workspace, wrapped, fake_static, 3, stage=stage)
+    with work_inc._stage_scope(
+        4, Stage(), reads=frozenset({_COADD_CACHE_PRODUCT}), writes=frozenset(), nested_specs={}
+    ):
+        assert "r" not in work_inc[_COADD_CACHE_PRODUCT].accumulators
+
+    monkeypatch.setattr(est_model, "render", orig_est_render)
+    tmpl_retry = _run_coadd_with_psf(work_inc, run_stage_in_workspace, wrapped, fake_static, 3, stage=stage)
+    work_fresh = _make_work()
+    tmpl_fresh = _run_coadd_with_psf(work_fresh, run_stage_in_workspace, wrapped, fake_static, 3, stage=stage)
+    _assert_templates_equal(tmpl_retry, tmpl_fresh)
