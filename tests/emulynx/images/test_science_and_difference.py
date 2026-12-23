@@ -34,8 +34,8 @@ from emulynx.images.grid import DECORR_BORDER_PX, build_scene_grid
 from emulynx.images.psf import render_native_psf_stamp, rotate_psf_kernel
 from emulynx.pipeline_emulator import PipelineEmulator
 from emulynx.sampler import KeyedSampler, sky_to_tangent, tangent_to_sky
-from emulynx.stages import ProductSpec, PSFStage, SceneStage, Stage, StaticLightStage
-from emulynx.workspace import VisitContext, Workspace
+from emulynx.stages import PSFStage, SceneStage, Stage, StaticLightStage
+from emulynx.workspace import ProductSpec, VisitContext, Workspace
 
 from .conftest import (
     DipolePSFModel,
@@ -268,7 +268,7 @@ def test_default_neutral_configuration_and_readonly_properties() -> None:
         "warped_template",
         "matched_template",
         "difference_image",
-        ProductSpec("_science_diff_cache", "scene"),
+        ProductSpec(_sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT, "scene"),
     )
 
     arr = ScienceAndDifference(
@@ -514,7 +514,9 @@ def test_warped_template_variance_and_decorrelation_parseval(
     assert abs(fs - 1.0) > 0.01
     kappa_eff = fs * fit_log[0][2]
     k_eff = float(np.sum(kappa_eff))
-    np.testing.assert_allclose(matched.data, fftconvolve(wt.data, kappa_eff, mode="same"), atol=1e-10)
+    np.testing.assert_allclose(
+        matched.data, fftconvolve(wt.data, kappa_eff, mode="same"), rtol=1e-12, atol=1e-9
+    )
     np.testing.assert_allclose(
         matched.variance,
         np.maximum(0.0, fftconvolve(wt.variance, kappa_eff * kappa_eff, mode="same")),

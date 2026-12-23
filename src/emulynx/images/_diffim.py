@@ -331,13 +331,13 @@ def subtract_and_decorrelate(
     ``k_eff = sum(kappa_eff)``, PSF-matched template
     ``matched_data = conv(warped_tmpl_data, kappa_eff)`` with variance
     ``matched_var = max(0, conv(warped_tmpl_var, kappa_eff**2))`` and background variance
-    ``matched_bg_var = tmpl_bg_var * sum(kappa_eff**2)`` (exact ``0.0`` when
-    ``tmpl_bg_var <= 0.0``), and unmasked raw difference
+    ``matched_bg_var = tmpl_bg_var * sum(kappa_eff**2)``, and unmasked raw difference
     ``raw_diff = science_data - matched_data``:
 
     - When ``tmpl_bg_var <= 0.0`` (noiseless ``PerfectTemplates``), short-circuits
-      difference variance to ``(science_var.copy(), science_bg_var)`` regardless of
-      ``do_decorrelation``.
+      both ``matched_var`` and ``matched_bg_var`` to exact ``0.0`` (ignoring
+      ``warped_tmpl_var``) and difference variance to
+      ``(science_var.copy(), science_bg_var)`` regardless of ``do_decorrelation``.
     - When ``do_decorrelation`` is ``False`` and ``tmpl_bg_var > 0.0``, propagates
       ``diff_var = science_var + matched_var`` and
       ``diff_bg_var = science_bg_var + matched_bg_var``.
@@ -386,70 +386,61 @@ def subtract_and_decorrelate(
     s = float(science_bg_var)
     t = float(tmpl_bg_var)
 
-    if t <= 0.0 or not do_decorrelation:
-        matched_data = np.array(
-            fftconvolve(tmpl, kappa_eff, mode="same"), dtype=np.float64, copy=True, order="C"
+    if t <= 0.0:
+        matched_var = np.zeros(tmpl_var.shape, dtype=np.float64)
+        matched_bg_var = 0.0
+    else:
+        k_sq = kappa_eff * kappa_eff
+        matched_var = np.ascontiguousarray(
+            np.maximum(0.0, fftconvolve(tmpl_var, k_sq, mode="same")),
+            dtype=np.float64,
         )
+        matched_bg_var = float(t * float(np.sum(k_sq)))
+
+    if t <= 0.0 or not do_decorrelation:
+        matched_data = np.ascontiguousarray(fftconvolve(tmpl, kappa_eff, mode="same"), dtype=np.float64)
         diff_data = np.ascontiguousarray(sci - matched_data, dtype=np.float64)
         if t <= 0.0:
-            matched_var = np.zeros(tmpl_var.shape, dtype=np.float64)
-            matched_bg_var = 0.0
             diff_var = np.array(sci_var, dtype=np.float64, copy=True, order="C")
             diff_bg_var = s
         else:
-            k_sq = kappa_eff * kappa_eff
-            matched_var = np.ascontiguousarray(
-                np.maximum(0.0, fftconvolve(tmpl_var, k_sq, mode="same")),
-                dtype=np.float64,
-            )
-            matched_bg_var = float(t * float(np.sum(k_sq)))
             diff_var = np.ascontiguousarray(sci_var + matched_var, dtype=np.float64)
             diff_bg_var = float(s + matched_bg_var)
-        diff_data.flags.writeable = False
-        diff_var.flags.writeable = False
-        matched_data.flags.writeable = False
-        matched_var.flags.writeable = False
-        return SubtractResult(diff_data, diff_var, diff_bg_var, matched_data, matched_var, matched_bg_var)
+    else:
+        ny, nx = sci.shape
+        nky, nkx = kappa_eff.shape
+        fy = 2 * int(next_fast_len((ny + nky) // 2, real=True))
+        fx = 2 * int(next_fast_len((nx + nkx) // 2, real=True))
 
-    ny, nx = sci.shape
-    nky, nkx = kappa_eff.shape
-    fy = 2 * int(next_fast_len((ny + nky) // 2, real=True))
-    fx = 2 * int(next_fast_len((nx + nkx) // 2, real=True))
+        kappa_fft = rfft2(_pad_center_origin(kappa_eff, fy, fx))
+        kappa_abs2 = kappa_fft.real * kappa_fft.real + kappa_fft.imag * kappa_fft.imag
+        k_eff = float(np.sum(kappa_eff))
+        num = s + t * (k_eff * k_eff)
+        phi2 = num / (s + t * kappa_abs2)
+        phi = np.sqrt(phi2)
 
-    kappa_fft = rfft2(_pad_center_origin(kappa_eff, fy, fx))
-    kappa_abs2 = kappa_fft.real * kappa_fft.real + kappa_fft.imag * kappa_fft.imag
-    k_eff = float(np.sum(kappa_eff))
-    num = s + t * (k_eff * k_eff)
-    phi2 = num / (s + t * kappa_abs2)
-    phi = np.sqrt(phi2)
+        # Leave raw_diff unmasked before decorrelation to prevent sharp border ringing.
+        buf = np.zeros((fy, fx), dtype=np.float64)
+        buf[:ny, :nx] = tmpl
+        conv_slice = irfft2(rfft2(buf) * kappa_fft, s=(fy, fx))[:ny, :nx]
+        matched_data = np.array(conv_slice, dtype=np.float64, copy=True, order="C")
+        del conv_slice
+        raw_diff = sci - matched_data
+        buf[:ny, :nx] = raw_diff
+        diff_data = np.ascontiguousarray(irfft2(rfft2(buf) * phi, s=(fy, fx))[:ny, :nx], dtype=np.float64)
 
-    # Leave raw_diff unmasked before decorrelation to prevent sharp border ringing.
-    buf = np.zeros((fy, fx), dtype=np.float64)
-    buf[:ny, :nx] = tmpl
-    conv_slice = irfft2(rfft2(buf) * kappa_fft, s=(fy, fx))[:ny, :nx]
-    matched_data = np.array(conv_slice, dtype=np.float64, copy=True, order="C")
-    raw_diff = sci - conv_slice
-    buf[:ny, :nx] = raw_diff
-    diff_data = np.ascontiguousarray(irfft2(rfft2(buf) * phi, s=(fy, fx))[:ny, :nx], dtype=np.float64)
-
-    # Exact even-rfft2 Parseval weights matching LSST DecorrelateALKernelTask.estimateVariancePlane.
-    mult = np.full(fx // 2 + 1, 2.0, dtype=np.float64)
-    mult[0] = 1.0
-    mult[-1] = 1.0
-    norm = float(fy * fx)
-    w_s = float(np.dot(np.sum(phi2, axis=0), mult)) / norm
-    w_t = float(np.dot(np.sum(phi2 * kappa_abs2, axis=0), mult)) / norm
-    diff_var = np.ascontiguousarray(w_s * sci_var + w_t * tmpl_var, dtype=np.float64)
-
-    k_sq = kappa_eff * kappa_eff
-    matched_var = np.ascontiguousarray(
-        np.maximum(0.0, fftconvolve(tmpl_var, k_sq, mode="same")),
-        dtype=np.float64,
-    )
-    matched_bg_var = float(t * float(np.sum(k_sq)))
+        # Exact even-rfft2 Parseval weights matching LSST DecorrelateALKernelTask.estimateVariancePlane.
+        mult = np.full(fx // 2 + 1, 2.0, dtype=np.float64)
+        mult[0] = 1.0
+        mult[-1] = 1.0
+        norm = float(fy * fx)
+        w_s = float(np.dot(np.sum(phi2, axis=0), mult)) / norm
+        w_t = float(np.dot(np.sum(phi2 * kappa_abs2, axis=0), mult)) / norm
+        diff_var = np.ascontiguousarray(w_s * sci_var + w_t * tmpl_var, dtype=np.float64)
+        diff_bg_var = float(num)
 
     diff_data.flags.writeable = False
     diff_var.flags.writeable = False
     matched_data.flags.writeable = False
     matched_var.flags.writeable = False
-    return SubtractResult(diff_data, diff_var, float(num), matched_data, matched_var, matched_bg_var)
+    return SubtractResult(diff_data, diff_var, diff_bg_var, matched_data, matched_var, matched_bg_var)

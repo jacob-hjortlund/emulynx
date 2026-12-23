@@ -28,6 +28,11 @@ class ScienceAndDifference(BaseScienceAndDifference):
     multiplicative flux-scale error ``0.005`` across ``4000`` px detector cells.
     Emits aligned ``(science_image, warped_template, matched_template,
     difference_image)`` planes sharing constant ``valid_bounds``.
+    ``matched_template`` stores the flux-scaled PSF-matched template
+    ``K_eff * warped_template`` prior to decorrelation (variance
+    ``max(0, K_eff**2 * V_warp)``, ``bg_variance = mean_variance * sum(K_eff**2)``,
+    exact zeros for noiseless templates), aligned with LSST
+    ``AlardLuptonSubtractTask`` ``matchedTemplate`` / ``template_matched``.
 
     Parameters
     ----------

@@ -171,6 +171,10 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
     matching kernel, applies optional keyed flux-scale error and LSST Fourier noise
     decorrelation, and writes aligned ``(science_image, warped_template,
     matched_template, difference_image)`` planes sharing constant ``valid_bounds``.
+    ``matched_template`` stores the flux-scaled PSF-matched template
+    ``K_eff * warped_template`` prior to decorrelation, with propagated variance
+    ``max(0, K_eff**2 * V_warp)`` and ``bg_variance = mean_variance * sum(K_eff**2)``
+    (exact zeros for noiseless templates).
 
     When ``work["template"]`` is ``None``, writes ``None`` to all four image products.
 
@@ -453,9 +457,10 @@ class ScienceAndDifference(ScienceAndDifferenceStage):
         assert visit is not None
         template = work["template"]
         if template is None:
-            work["science_image"] = work["warped_template"] = work["matched_template"] = work[
-                "difference_image"
-            ] = None
+            work["science_image"] = None
+            work["warped_template"] = None
+            work["matched_template"] = None
+            work["difference_image"] = None
             return
 
         cache = _get_or_build_cache(work)

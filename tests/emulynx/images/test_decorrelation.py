@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 from scipy.fft import irfft2, next_fast_len, rfft2
-from scipy.signal import fftconvolve
+from scipy.signal import convolve2d, fftconvolve
 
 from emulynx.images._diffim import SubtractResult, fit_alard_lupton_kernel, subtract_and_decorrelate
 from emulynx.images.grid import DECORR_BORDER_PX, MAX_ALARD_LUPTON_HALF_WIDTH_PX
@@ -99,13 +99,21 @@ def test_decorrelation_zero_template_variance_short_circuit(
     )
     assert isinstance(res, SubtractResult)
     diff_data, diff_var, diff_bg_var = res.diff_data, res.diff_var, res.diff_bg_var
+    matched_data, matched_var, matched_bg_var = res.matched_data, res.matched_var, res.matched_bg_var
 
-    raw_diff = sci - fftconvolve(tmpl, flux_scale * kernel, mode="same")
-    assert diff_data.dtype == np.float64 and diff_data.flags.c_contiguous and not diff_data.flags.writeable
-    assert diff_var.dtype == np.float64 and diff_var.flags.c_contiguous and not diff_var.flags.writeable
+    expected_matched = np.ascontiguousarray(
+        fftconvolve(tmpl, flux_scale * kernel, mode="same"), dtype=np.float64
+    )
+    raw_diff = sci - expected_matched
+    for arr in (diff_data, diff_var, matched_data, matched_var):
+        assert arr.dtype == np.float64 and arr.flags.c_contiguous and not arr.flags.writeable
+    assert matched_data.base is None and matched_var.base is None
     assert not np.shares_memory(diff_var, sci_var)
     assert sci_var.flags.writeable
     assert isinstance(diff_bg_var, float) and diff_bg_var == 100.0
+    assert isinstance(matched_bg_var, float) and matched_bg_var == 0.0
+    np.testing.assert_array_equal(matched_data, expected_matched)
+    np.testing.assert_array_equal(matched_var, np.zeros_like(tmpl_var))
     np.testing.assert_array_equal(diff_var, sci_var)
     np.testing.assert_array_equal(diff_data, raw_diff)
     np.testing.assert_array_equal(sci, sci_copy)
@@ -422,32 +430,6 @@ def test_subtract_result_matched_template_direct_oracle_and_bit_identity() -> No
     asym_kernel[7, 7] += 0.6
     asym_kernel[4, 10] += 0.4
 
-    # t == 0.0: matched_var is exact 0.0 and matched_data / diff_data match fftconvolve bit-identically.
-    tmpl_var_zero = np.zeros((ny, nx), dtype=np.float64)
-    for do_dec in (False, True):
-        flux_scale = 1.005
-        kappa_eff = asym_kernel * flux_scale
-        res0 = subtract_and_decorrelate(
-            sci,
-            sci_var,
-            85.0,
-            tmpl,
-            tmpl_var_zero,
-            0.0,
-            asym_kernel,
-            flux_scale=flux_scale,
-            do_decorrelation=do_dec,
-        )
-        assert isinstance(res0, SubtractResult)
-        for arr in (res0.matched_data, res0.matched_var):
-            assert arr.dtype == np.float64 and arr.flags.c_contiguous and not arr.flags.writeable
-            assert arr.base is None
-        expected_m0 = np.ascontiguousarray(fftconvolve(tmpl, kappa_eff, mode="same"), dtype=np.float64)
-        np.testing.assert_array_equal(res0.matched_data, expected_m0)
-        np.testing.assert_array_equal(res0.matched_var, np.zeros((ny, nx), dtype=np.float64))
-        assert isinstance(res0.matched_bg_var, float) and res0.matched_bg_var == 0.0
-        np.testing.assert_array_equal(res0.diff_data, sci - res0.matched_data)
-
     # t > 0.0: spatially varying tmpl_var + asymmetric kernel, both decorrelation branches.
     s, t, flux_scale = 85.0, 22.5, 1.015
     tmpl_var = np.zeros((ny, nx), dtype=np.float64)
@@ -455,11 +437,13 @@ def test_subtract_result_matched_template_direct_oracle_and_bit_identity() -> No
     tmpl_var[26, 29] += 600.0
     kappa_eff = asym_kernel * flux_scale
     k_sq = kappa_eff * kappa_eff
-    expected_matched = fftconvolve(tmpl, kappa_eff, mode="same")
-    expected_mvar = np.maximum(0.0, fftconvolve(tmpl_var, k_sq, mode="same"))
+    expected_matched = convolve2d(tmpl, kappa_eff, mode="same")
+    expected_mvar = convolve2d(tmpl_var, k_sq, mode="same")
     expected_mbg = t * float(np.sum(k_sq))
 
     # Exact PR 13 FFT expressions for bit-identity verification.
+    pr13_raw_matched = fftconvolve(tmpl, kappa_eff, mode="same")
+    pr13_raw_mvar = np.maximum(0.0, fftconvolve(tmpl_var, k_sq, mode="same"))
     nky, nkx = kappa_eff.shape
     fy = 2 * int(next_fast_len((ny + nky) // 2, real=True))
     fx = 2 * int(next_fast_len((nx + nkx) // 2, real=True))
@@ -497,18 +481,18 @@ def test_subtract_result_matched_template_direct_oracle_and_bit_identity() -> No
             flux_scale=flux_scale,
             do_decorrelation=do_dec,
         )
-        assert isinstance(res, SubtractResult)
         for arr in (res.matched_data, res.matched_var):
             assert arr.dtype == np.float64 and arr.flags.c_contiguous and not arr.flags.writeable
             assert arr.base is None
-        np.testing.assert_allclose(res.matched_data, expected_matched, rtol=0.0, atol=1e-11)
-        np.testing.assert_allclose(res.matched_var, expected_mvar, rtol=1e-13, atol=1e-13)
+        assert bool(np.all(res.matched_var >= 0.0))
+        np.testing.assert_allclose(res.matched_data, expected_matched, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(res.matched_var, expected_mvar, rtol=1e-13, atol=1e-12)
         assert isinstance(res.matched_bg_var, float)
         assert res.matched_bg_var == pytest.approx(expected_mbg, rel=1e-13)
 
         if not do_dec:
-            exp_d = np.ascontiguousarray(sci - expected_matched, dtype=np.float64)
-            exp_v = np.ascontiguousarray(sci_var + expected_mvar, dtype=np.float64)
+            exp_d = np.ascontiguousarray(sci - pr13_raw_matched, dtype=np.float64)
+            exp_v = np.ascontiguousarray(sci_var + pr13_raw_mvar, dtype=np.float64)
             exp_bg = float(s + expected_mbg)
         else:
             exp_d, exp_v, exp_bg = pr13_dec_data, pr13_dec_var, float(num)

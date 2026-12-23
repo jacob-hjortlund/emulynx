@@ -597,6 +597,7 @@ def test_run_scene_visit_order_sigma_f_nested_on_demand_and_payload_filtering(
             tmpl = work["template"]
             work["science_image"] = f"sci_{tmpl}"
             work["warped_template"] = f"warp_{tmpl}"
+            work["matched_template"] = f"matched_{tmpl}"
             work["difference_image"] = f"diff_{tmpl}"
 
     class _DetectProbe(DetectionStage):
