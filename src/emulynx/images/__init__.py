@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from .noise import draw_visit_pixel_noise as draw_visit_pixel_noise
     from .noise import visit_background_variance as visit_background_variance
     from .noise import visit_pixel_variance as visit_pixel_variance
+    from .pixel_forced import PixelForced as PixelForced
     from .psf import Gaussian as Gaussian
     from .psf import Kolmogorov as Kolmogorov
     from .psf import Moffat as Moffat
@@ -57,6 +58,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Moffat": (".psf", "Moffat"),
     "PSFProfile": (".psf", "PSFProfile"),
     "PerfectTemplates": (".templates", "PerfectTemplates"),
+    "PixelForced": (".pixel_forced", "PixelForced"),
     "RadialPSF": (".psf", "RadialPSF"),
     "RadialPSFModel": (".psf", "RadialPSFModel"),
     "SCIENCE_NOISE_STREAM": (".noise", "SCIENCE_NOISE_STREAM"),
