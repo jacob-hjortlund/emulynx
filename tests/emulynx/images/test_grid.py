@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from astropy.wcs import WCS
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 
@@ -479,3 +480,109 @@ def test_build_scene_grid_memoizes_survey_summary(
     del ephemeral_info
     gc.collect()
     assert obs_ref() is None
+
+
+@pytest.mark.parametrize("rotation", [0.0, 30.0, 90.0, -142.0])
+def test_local_tan_cd_boresight_and_rotation(rotation: float) -> None:
+    """Verify exact closed-form local_tan_cd at boresight, rotation sign, and subplane invariance."""
+    scale = 0.2
+    origin_i, origin_j = -7, 4
+    data = np.zeros((12, 14), dtype=np.float64)
+    plane = ImagePlane(data, None, 123.4, 25.0, rotation, scale, origin_i, origin_j)
+
+    cd = plane.local_tan_cd(-origin_i, -origin_j)
+    theta = math.radians(rotation)
+    s_deg = scale / 3600.0
+    expected = s_deg * np.array(
+        [[math.cos(theta), math.sin(theta)], [-math.sin(theta), math.cos(theta)]],
+        dtype=np.float64,
+    )
+    assert cd.shape == (2, 2) and cd.dtype == np.float64
+    np.testing.assert_allclose(cd, expected, atol=1e-15, rtol=0.0)
+    det = float(np.linalg.det(cd))
+    assert det > 0.0 and math.isclose(det, s_deg**2, rel_tol=1e-14, abs_tol=0.0)
+
+    sub = plane.subplane(j_slice=slice(4, 10), i_slice=slice(3, 11))
+    np.testing.assert_allclose(
+        sub.local_tan_cd(2.25, 1.5),
+        plane.local_tan_cd(5.25, 5.5),
+        atol=1e-15,
+        rtol=0.0,
+    )
+
+
+@pytest.mark.parametrize("dec0", [0.0, 60.0, -60.0, 80.0, -80.0])
+@pytest.mark.parametrize("rotation", [0.0, 35.0, -72.0])
+def test_local_tan_cd_off_axis_high_dec_astropy_oracle(dec0: float, rotation: float) -> None:
+    """Verify off-boresight local_tan_cd against Astropy TAN WCS, det(CD), and central finite diffs."""
+    scale = 0.2
+    s_deg = scale / 3600.0
+    plane = ImagePlane(np.zeros((10, 10), dtype=np.float64), None, 359.9, dec0, rotation, scale, 22000, 22000)
+    i_c, j_c = 5.0, 5.0
+
+    cd = plane.local_tan_cd(i_c, j_c)
+    x_e, y_n = plane.pixel_to_plane(i_c, j_c)
+    rad_per_arcsec = math.pi / 648000.0
+    rho = math.hypot(1.0, float(x_e) * rad_per_arcsec, float(y_n) * rad_per_arcsec)
+    det = float(np.linalg.det(cd))
+    assert det > 0.0 and math.isclose(det, s_deg**2 / (rho**3), rel_tol=1e-12, abs_tol=0.0)
+
+    # FITS RA---TAN intermediate world +x is already East (+RA) and +y is North (+Dec),
+    # matching ImagePlane's right-handed (+i = East, det(CD) > 0) convention directly.
+    ra_c, dec_c = plane.pixel_to_sky(i_c, j_c)
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.crval = [float(ra_c), float(dec_c)]
+    wcs.wcs.crpix = [i_c + 1.0, j_c + 1.0]
+    wcs.wcs.cd = cd
+
+    corners_i = np.array([i_c - 51.0, i_c + 51.0, i_c - 51.0, i_c + 51.0], dtype=np.float64)
+    corners_j = np.array([j_c - 51.0, j_c - 51.0, j_c + 51.0, j_c + 51.0], dtype=np.float64)
+    ra_true, dec_true = plane.pixel_to_sky(corners_i, corners_j)
+    ra_wcs, dec_wcs = wcs.all_pix2world(corners_i, corners_j, 0)
+    max_sep = float(np.max(angular_separation_arcsec(ra_true, dec_true, ra_wcs, dec_wcs)))
+    assert max_sep < 1e-3
+
+    i_rt, j_rt = wcs.all_world2pix(ra_true, dec_true, 0)
+    assert float(np.max(np.hypot(i_rt - corners_i, j_rt - corners_j))) * scale < 1e-3
+
+    eps = 1.0
+    xi_p, yi_p = sky_to_tangent(*plane.pixel_to_sky(i_c + eps, j_c), ra_c, dec_c)
+    xi_m, yi_m = sky_to_tangent(*plane.pixel_to_sky(i_c - eps, j_c), ra_c, dec_c)
+    xj_p, yj_p = sky_to_tangent(*plane.pixel_to_sky(i_c, j_c + eps), ra_c, dec_c)
+    xj_m, yj_m = sky_to_tangent(*plane.pixel_to_sky(i_c, j_c - eps), ra_c, dec_c)
+    cd_fd = (
+        np.array(
+            [
+                [(float(xi_p) - float(xi_m)) / (2.0 * eps), (float(xj_p) - float(xj_m)) / (2.0 * eps)],
+                [(float(yi_p) - float(yi_m)) / (2.0 * eps), (float(yj_p) - float(yj_m)) / (2.0 * eps)],
+            ],
+            dtype=np.float64,
+        )
+        / 3600.0
+    )
+    np.testing.assert_allclose(cd, cd_fd, rtol=1e-9, atol=1e-9 * s_deg)
+
+
+def test_local_tan_cd_pole_and_invalid_inputs() -> None:
+    """Reject celestial-pole singularities (boresight and off-axis) and invalid scalar inputs."""
+    data = np.zeros((10, 10), dtype=np.float64)
+    for pole_dec in (90.0, -90.0):
+        pole_plane = ImagePlane(data, None, 0.0, pole_dec, 20.0, 0.2, -5, -4)
+        with pytest.raises(ValueError, match="celestial poles"):
+            pole_plane.local_tan_cd(5.0, 4.0)
+        # Off-pole pixels on a pole-centered plane remain well-defined with det(CD) > 0.
+        assert float(np.linalg.det(pole_plane.local_tan_cd(25.0, 14.0))) > 0.0
+
+    for dec0, pole_dec, rot in ((80.0, 90.0, 35.0), (-80.0, -90.0, -40.0)):
+        plane = ImagePlane(data, None, 12.3, dec0, rot, 0.2, -5, -5)
+        i_pole, j_pole = plane.sky_to_pixel(0.0, pole_dec)
+        with pytest.raises(ValueError, match="celestial poles"):
+            plane.local_tan_cd(float(i_pole), float(j_pole))
+
+    valid_plane = ImagePlane(data, None, 10.0, 20.0, 0.0, 0.2, -5, -5)
+    for bad in (math.nan, math.inf, -math.inf, True, False, "1.0"):
+        with pytest.raises((ValueError, TypeError)):
+            valid_plane.local_tan_cd(bad, 0.0)  # type: ignore[arg-type]
+        with pytest.raises((ValueError, TypeError)):
+            valid_plane.local_tan_cd(0.0, bad)  # type: ignore[arg-type]

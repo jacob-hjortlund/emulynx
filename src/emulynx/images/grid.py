@@ -52,6 +52,8 @@ PSF_SUPPORT_SIGMA_MULTIPLIER: float = 6.0
 """PSF padding half-width multiplier in units of max equal-area Gaussian ``sigma``."""
 
 _ANTIPODAL_NORM_MIN: float = 1e-12
+_POLE_COS_DEC_MIN: float = 1e-12
+_RAD_PER_ARCSEC: float = math.pi / 648000.0
 _UNIFORM_SCALE_RTOL: float = 1e-12
 
 _SURVEY_GRID_CACHE: weakref.WeakKeyDictionary[ObsTable, tuple[int, float, float]] = (
@@ -377,6 +379,69 @@ class ImagePlane(_TangentPlaneWCSMixin):
             origin_i=self.origin_i + i0,
             origin_j=self.origin_j + j0,
             valid_bounds=new_vb,
+        )
+
+    def local_tan_cd(self, i: float, j: float) -> NDArray[np.float64]:
+        """Compute the exact local gnomonic (TAN) WCS Jacobian ``CD`` [deg / pixel].
+
+        Evaluates the closed-form 3D spherical-projection derivative at 0-based pixel
+        ``(i, j)`` in the boresight meridian frame, capturing off-boresight gnomonic
+        distortion and meridian convergence with
+        ``det(CD) = (pixel_scale / 3600)**2 / rho**3 > 0`` (``+x`` East / increasing RA,
+        ``+y`` North / increasing Dec). The returned matrix can be assigned directly to
+        ``wcs.wcs.cd`` for a local FITS ``RA---TAN`` / ``DEC--TAN`` WCS centered at
+        ``pixel_to_sky(i, j)`` with ``CRPIX = [i + 1, j + 1]``.
+
+        Parameters
+        ----------
+        i, j : float
+            0-based pixel column (``i``) and row (``j``) coordinates.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            ``(2, 2)`` local TAN ``CD`` matrix [deg / pixel] mapping ``(di, dj)`` to local
+            ``(d_east, d_north)`` tangent-plane offsets in degrees.
+
+        Raises
+        ------
+        ValueError
+            If ``i`` or ``j`` is not a finite non-boolean real scalar, or if ``(i, j)`` maps
+            to a celestial pole (``cos(dec) <= 1e-12``).
+        """
+        i_val = require_float(i, name="i", allow_inf=False)
+        j_val = require_float(j, name="j", allow_inf=False)
+        x_e, y_n = self.pixel_to_plane(i_val, j_val)
+        xi = float(x_e) * _RAD_PER_ARCSEC
+        eta = float(y_n) * _RAD_PER_ARCSEC
+
+        d0 = math.radians(self.dec0)
+        sd0, cd0 = math.sin(d0), math.cos(d0)
+        rx = cd0 - eta * sd0
+        ry = xi
+        rz = sd0 + eta * cd0
+        rho = math.hypot(1.0, xi, eta)
+        rxy = math.hypot(rx, ry)
+        if rxy <= _POLE_COS_DEC_MIN * rho:
+            raise ValueError("local_tan_cd is undefined at the celestial poles.")
+
+        ca, sa = rx / rxy, ry / rxy
+        sd, cd_lat = rz / rho, rxy / rho
+        inv_rho = 1.0 / rho
+        m00 = ca * inv_rho
+        m01 = sa * sd0 * inv_rho
+        m10 = -(sd * sa) * inv_rho
+        m11 = (sd * ca * sd0 + cd_lat * cd0) * inv_rho
+
+        s_deg = self.pixel_scale / 3600.0
+        theta = math.radians(self.rotation)
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        return np.array(
+            [
+                [s_deg * (m00 * cos_t - m01 * sin_t), s_deg * (m00 * sin_t + m01 * cos_t)],
+                [s_deg * (m10 * cos_t - m11 * sin_t), s_deg * (m10 * sin_t + m11 * cos_t)],
+            ],
+            dtype=np.float64,
         )
 
 
