@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -846,7 +846,7 @@ def test_write_parquet_batches_atomic_zstd_and_rollback(tmp_path: Path) -> None:
         "payload": [b"a0", b"b0", b"a1", b"b1", b"a2", b"b2"],
     }
 
-    def _failing_batches() -> Any:
+    def _failing_batches() -> Iterator[pa.RecordBatch]:
         yield batches[0]
         raise RuntimeError("boom mid-stream")
 

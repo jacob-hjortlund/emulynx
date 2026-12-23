@@ -222,7 +222,11 @@ class Stage:
     on_demand : bool
         If True, execution defers until a downstream stage reads a product in ``writes``.
     requires_output_path : bool
-        If True, :meth:`check_compatibility` rejects in-memory runs where ``output_path`` is ``None``.
+        If True, :meth:`check_compatibility` rejects in-memory runs where ``output_path`` is
+        ``None``. Subclasses overriding :meth:`check_compatibility` should call
+        ``super().check_compatibility(...)``;
+        :meth:`~emulynx.pipeline_emulator.PipelineEmulator.check_compatibility` also enforces
+        this flag unconditionally.
     reads : tuple of str
         Workspace product names read during :meth:`run`.
     writes : tuple of (str or ProductSpec)
@@ -345,6 +349,11 @@ class Stage:
         class_labels: Sequence[str] | None = None,
     ) -> None:
         """Validate that survey metadata and run context satisfy this stage's requirements.
+
+        Subclasses overriding this method should call ``super().check_compatibility(...)``
+        so :attr:`requires_output_path` is enforced on direct calls as well
+        (:meth:`~emulynx.pipeline_emulator.PipelineEmulator.check_compatibility` enforces it
+        unconditionally).
 
         Parameters
         ----------

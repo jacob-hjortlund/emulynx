@@ -1046,6 +1046,8 @@ class PipelineEmulator:
                 group_cols=group_cols,
                 class_labels=class_labels,
             )
+            if st.requires_output_path and output_path is None:
+                Stage.check_compatibility(st, survey_info, output_path=None)
 
         details: list[tuple[str, float]] = []
         for idx, st in enumerate(self._stages[1:], start=1):

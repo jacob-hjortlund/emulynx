@@ -363,6 +363,7 @@ class _SceneAssemblyCtx:
     obs_df: pd.DataFrame
     scene_min_tid: int
     stamp_size: int
+    has_det_cutout_size: bool = False
 
 
 @dataclass
@@ -617,23 +618,25 @@ def _build_object_lightcurve_rows(
     return _ObjectLightcurve(mjd_arr, obs_arr, d_idx_arr, f_idx_arr, ora_arr, odec_arr), det_map
 
 
-def _resolve_row_truth_widths(ctx: _SceneAssemblyCtx, lc: _ObjectLightcurve) -> NDArray[np.float64] | None:
-    """Resolve per-row truth square width ``max(stamp_size, cutout_size)`` with ``det`` precedence."""
-    det_cs = ctx.det.stage_cols.get("cutout_size") if ctx.det is not None else None
-    for_cs = ctx.forced.stage_cols.get("cutout_size") if ctx.forced is not None else None
-    if det_cs is None and for_cs is None:
+def _resolve_row_truth_widths(
+    ctx: _SceneAssemblyCtx,
+    lc: _ObjectLightcurve,
+    det_cs_arr: NDArray[np.float64] | None,
+    for_cs_arr: NDArray[np.float64] | None,
+) -> NDArray[np.float64] | None:
+    """Resolve per-row truth width ``max(stamp_size, cutout_size)`` mirroring ``_lc_col_sources``."""
+    if det_cs_arr is None and for_cs_arr is None:
         return None
     cs = np.full(lc.obs_idx.size, np.nan, dtype=np.float64)
-    has_d = lc.det_idx >= 0
-    if det_cs is not None and bool(np.any(has_d)):
-        det_arr = det_cs.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
-        cs[has_d] = det_arr[lc.det_idx[has_d]]
-    if for_cs is not None:
-        use_f = (~has_d) & (lc.forced_idx >= 0)
+    use_d = (lc.det_idx >= 0) if ctx.has_det_cutout_size else None
+    if det_cs_arr is not None and use_d is not None and bool(np.any(use_d)):
+        cs[use_d] = det_cs_arr[lc.det_idx[use_d]]
+    if for_cs_arr is not None:
+        use_f = (lc.forced_idx >= 0) if use_d is None else ((~use_d) & (lc.forced_idx >= 0))
         if bool(np.any(use_f)):
-            for_arr = for_cs.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
-            cs[use_f] = for_arr[lc.forced_idx[use_f]]
-    return np.where(np.isfinite(cs) & (cs > ctx.stamp_size), cs, float(ctx.stamp_size))
+            cs[use_f] = for_cs_arr[lc.forced_idx[use_f]]
+    np.fmax(cs, float(ctx.stamp_size), out=cs)
+    return cs
 
 
 def _compute_truth_slice(
@@ -643,6 +646,8 @@ def _compute_truth_slice(
     obs_by_visit: dict[int, tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]],
     reachable_count: int,
     visit_meta_cache: dict[int, tuple[float, float, float, float]],
+    det_cs_arr: NDArray[np.float64] | None,
+    for_cs_arr: NDArray[np.float64] | None,
 ) -> tuple[pd.DataFrame, NDArray[np.int64]] | None:
     """Compute matched truth component positions across ``lc`` with validated early exit."""
     c_ra_arr, c_dec_arr = lc.obj_ra, lc.obj_dec
@@ -666,7 +671,7 @@ def _compute_truth_slice(
         return None
 
     matched_tids: set[int] = set()
-    row_widths = _resolve_row_truth_widths(ctx, lc)
+    row_widths = _resolve_row_truth_widths(ctx, lc, det_cs_arr, for_cs_arr)
     half_width_factor = 0.5 * ctx.stamp_size
     obs_list = lc.obs_idx.tolist()
     for k in np.flatnonzero(finite_center).tolist():
@@ -800,7 +805,16 @@ def _filter_and_match_truth(
 def _match_region_truth(assembled_objects: Sequence[_AssembledObject], obstable: ObsTable) -> None:
     """Lazily build per-scene truth geometry and compute truth slices for surviving objects."""
     visit_meta_cache: dict[int, tuple[float, float, float, float]] = {}
-    scene_truth_cache: dict[int, tuple[dict[int, int], dict[int, Any], int]] = {}
+    scene_truth_cache: dict[
+        int,
+        tuple[
+            dict[int, int],
+            dict[int, Any],
+            int,
+            NDArray[np.float64] | None,
+            NDArray[np.float64] | None,
+        ],
+    ] = {}
     for obj in assembled_objects:
         if obj.lc.obs_idx.size == 0:
             continue
@@ -812,13 +826,26 @@ def _match_region_truth(assembled_objects: Sequence[_AssembledObject], obstable:
                 else {}
             )
             obs_by_visit, reachable = _build_scene_obs_by_visit(ctx.obs_df, comp_pos) if comp_pos else ({}, 0)
+            det_cs_arr: NDArray[np.float64] | None = None
+            for_cs_arr: NDArray[np.float64] | None = None
             if reachable > 0:
                 _populate_visit_meta_cache(list(obs_by_visit), visit_meta_cache, obstable)
-            cached = (comp_pos, obs_by_visit, reachable)
+                if (
+                    ctx.has_det_cutout_size
+                    and ctx.det is not None
+                    and (det_ser := ctx.det.stage_cols.get("cutout_size")) is not None
+                ):
+                    det_cs_arr = det_ser.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+                if (
+                    ctx.forced is not None
+                    and (for_ser := ctx.forced.stage_cols.get("cutout_size")) is not None
+                ):
+                    for_cs_arr = for_ser.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+            cached = (comp_pos, obs_by_visit, reachable, det_cs_arr, for_cs_arr)
             scene_truth_cache[id(ctx)] = cached
-        comp_pos, obs_by_visit, reachable = cached
+        comp_pos, obs_by_visit, reachable, det_cs_arr, for_cs_arr = cached
         obj.truth_slice = _compute_truth_slice(
-            ctx, obj.lc, comp_pos, obs_by_visit, reachable, visit_meta_cache
+            ctx, obj.lc, comp_pos, obs_by_visit, reachable, visit_meta_cache, det_cs_arr, for_cs_arr
         )
 
 
@@ -1039,6 +1066,7 @@ def _assemble_scene_objects(
         if ((has_objs or unassociated_det_idx) and len(comp_df) > 0)
         else -1,
         stamp_size=stamp_size,
+        has_det_cutout_size="cutout_size" in det_stage_names,
     )
     nested_by_table = _index_scene_nested_rows(scene_res, nested_stage_cols)
     if has_objs:
@@ -1471,7 +1499,8 @@ def assemble_region_output(
     obstable : ObsTable
         Survey observation table supplying visit pointings, ``pixel_scale``, and ``rotation``.
     stamp_size : int
-        Square cutout width in pixels [px].
+        Square cutout width in pixels [px]. Also sets the minimum ``truth`` containment
+        width (rows with a larger ``cutout_size`` expand to that width).
     region : tuple of (int, int)
         ``(healpix_order, healpix_pixel)`` identifier used to encode ``object_id`` and
         filter surviving objects when ``margin`` is provided.

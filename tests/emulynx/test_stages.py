@@ -583,16 +583,45 @@ def test_stage_required_image_cutout_size_default() -> None:
 
 
 def test_stage_requires_output_path_enforcement(simple_survey_info: SurveyInfo, tmp_path: Path) -> None:
-    """Stage.requires_output_path defaults False and rejects output_path=None when True."""
+    """Stage.requires_output_path defaults False and rejects output_path=None even without super()."""
     assert Stage().requires_output_path is False
 
     class _FileWritingStage(Stage):
         requires_output_path = True
 
-    emu = PipelineEmulator([SceneStage(), _FileWritingStage()], stamp_size=51)
+    direct = _FileWritingStage()
+    with pytest.raises(CompatibilityError, match="output_path"):
+        direct.check_compatibility(simple_survey_info, output_path=None)
+    direct.check_compatibility(simple_survey_info, output_path=tmp_path)
+
+    emu = PipelineEmulator([SceneStage(), direct], stamp_size=51)
     with pytest.raises(CompatibilityError, match="output_path"):
         emu.check_compatibility(simple_survey_info, output_path=None)
     emu.check_compatibility(simple_survey_info, output_path=tmp_path)
+
+    calls: list[str] = []
+
+    class _OverridingFileWritingStage(Stage):
+        requires_output_path = True
+
+        def check_compatibility(
+            self,
+            survey_info: SurveyInfo,
+            *,
+            stamp_size: int | None = None,
+            output_path: Path | None = None,
+            group_cols: object = None,
+            class_labels: object = None,
+        ) -> None:
+            _ = (survey_info, stamp_size, output_path, group_cols, class_labels)
+            calls.append("custom")
+
+    emu_override = PipelineEmulator([SceneStage(), _OverridingFileWritingStage()], stamp_size=51)
+    with pytest.raises(CompatibilityError, match="output_path"):
+        emu_override.check_compatibility(simple_survey_info, output_path=None)
+    assert calls == ["custom"]
+    emu_override.check_compatibility(simple_survey_info, output_path=tmp_path)
+    assert calls == ["custom", "custom"]
 
 
 def test_unique_obstable_filters_series_scalar_and_hazards(monkeypatch: pytest.MonkeyPatch) -> None:
