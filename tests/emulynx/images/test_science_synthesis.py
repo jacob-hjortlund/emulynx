@@ -9,9 +9,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 import pytest
-from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
 from lightcurvelynx.noise_models.base_noise_models import PoissonFluxNoiseModel
-from lightcurvelynx.obstable.obs_table import ObsTable
 
 from emulynx import GaussianPSFModel
 from emulynx.images import (
@@ -31,28 +29,13 @@ from emulynx.images._science import (
 from emulynx.images.templates import _native_grid_layout
 from emulynx.sampler import KeyedSampler, sky_to_tangent, tangent_to_sky
 
-from .conftest import DipolePSFModel, FakeStaticLightPlane, _make_seeing_obstable
+from .conftest import DipolePSFModel, FakeStaticLightPlane, _make_seeing_obstable, make_noise_obstable
 
 
 def _make_obs_frame(rows: list[tuple[int, float, float, float]]) -> pd.DataFrame:
     """Build an observations DataFrame from ``(obs_idx, ra, dec, flux_perfect)`` tuples."""
-    if not rows:
-        return pd.DataFrame(
-            {
-                "obs_idx": pd.Series(dtype=np.int64),
-                "ra": pd.Series(dtype=np.float64),
-                "dec": pd.Series(dtype=np.float64),
-                "flux_perfect": pd.Series(dtype=np.float64),
-            }
-        )
-    obs_idx, ra, dec, flux = zip(*rows, strict=True)
-    return pd.DataFrame(
-        {
-            "obs_idx": np.array(obs_idx, dtype=np.int64),
-            "ra": np.array(ra, dtype=np.float64),
-            "dec": np.array(dec, dtype=np.float64),
-            "flux_perfect": np.array(flux, dtype=np.float64),
-        }
+    return pd.DataFrame(rows, columns=["obs_idx", "ra", "dec", "flux_perfect"]).astype(
+        {"obs_idx": np.int64, "ra": np.float64, "dec": np.float64, "flux_perfect": np.float64}
     )
 
 
@@ -211,45 +194,6 @@ def _visit_scene_tangent_coords(
     ii, jj = np.meshgrid(np.arange(nx, dtype=np.float64), np.arange(ny, dtype=np.float64), indexing="xy")
     x_e_scene, y_n_scene = plane.pixel_to_plane(ii, jj)
     return plane, ii, jj, x_e_scene, y_n_scene
-
-
-def _make_science_noise_obstable(
-    n_visits: int,
-    *,
-    seeing: float = 0.9,
-    pixel_scale: float = 0.2,
-    rotation: float = 0.0,
-    zp: float = 2.0,
-    sky_bg_e: float = 500.0,
-    read_noise: float = 5.0,
-    dark_current: float = 0.02,
-    exptime: float = 30.0,
-    nexposure: int = 2,
-) -> ObsTable:
-    """Build a uniform multi-visit ObsTable with full pixel-variance and PSF metadata."""
-    df = pd.DataFrame(
-        {
-            "ra": np.full(n_visits, 180.0, dtype=np.float64),
-            "dec": np.full(n_visits, 0.0, dtype=np.float64),
-            "time": 60000.0 + np.arange(n_visits, dtype=np.float64),
-            "filter": ["r"] * n_visits,
-        }
-    )
-    return ObsTable(
-        df,
-        pixel_scale=pixel_scale,
-        seeing=seeing,
-        psf_footprint=GAUSS_EFF_AREA2FWHM_SQ * (seeing / pixel_scale) ** 2,
-        rotation=rotation,
-        zp=zp,
-        sky_bg_e=sky_bg_e,
-        read_noise=read_noise,
-        dark_current=dark_current,
-        exptime=exptime,
-        nexposure=nexposure,
-        zp_err_mag=0.0,
-        survey_name="science_test_survey",
-    )
 
 
 @pytest.mark.parametrize("frac_pos", [(0.0, 0.0), (0.25, 0.5), (0.37, -0.61)])
@@ -437,17 +381,14 @@ def test_build_science_image_variance_and_noise_keys(rotation: float) -> None:
     """build_science_image sets variance, bg_variance, read-only C buffers, wings, and bit-exact noise."""
     pixel_scale = 0.2
     zp = 2.5
-    obstable = _make_science_noise_obstable(
+    obstable = make_noise_obstable(
         2,
         seeing=0.9,
         pixel_scale=pixel_scale,
         rotation=rotation,
         zp=zp,
         sky_bg_e=400.0,
-        read_noise=5.0,
-        dark_current=0.02,
-        exptime=30.0,
-        nexposure=2,
+        survey_name="science_test_survey",
     )
     sampler = KeyedSampler(seed=202612, survey_name="science_test_survey", obstable=obstable)
 
@@ -503,17 +444,14 @@ def test_faint_source_poisson_flux_noise_model_parity_oracle(
     flux_true = 10.0
     n_trials = 2500
 
-    obstable = _make_science_noise_obstable(
+    obstable = make_noise_obstable(
         n_trials,
         seeing=seeing,
         pixel_scale=pixel_scale,
         rotation=rotation,
         zp=2.0,
         sky_bg_e=500.0,
-        read_noise=5.0,
-        dark_current=0.02,
-        exptime=30.0,
-        nexposure=2,
+        survey_name="science_test_survey",
     )
     sampler = KeyedSampler(seed=42, survey_name="science_test_survey", obstable=obstable)
     psf = GaussianPSFModel(obstable)

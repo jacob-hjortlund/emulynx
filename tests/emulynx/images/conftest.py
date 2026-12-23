@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
+from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from scipy.special import erf
@@ -104,6 +105,63 @@ def _make_seeing_obstable(
     if rotation_deg != 0.0:
         cols["rotation"] = [rotation_deg]
     return ObsTable(pd.DataFrame(cols), pixel_scale=pixel_scale, survey_name="psf_test_survey")
+
+
+def make_noise_obstable(
+    n_visits: int | None = None,
+    *,
+    ra: float | Sequence[float] = 180.0,
+    dec: float | Sequence[float] = 0.0,
+    seeing: float | Sequence[float] = 0.8,
+    times: float | Sequence[float] | None = None,
+    rotation: float | Sequence[float] | None = None,
+    pixel_scale: float | Sequence[float] = 0.2,
+    zp: float = 2.0,
+    sky_bg_e: float = 100.0,
+    read_noise: float = 5.0,
+    dark_current: float = 0.05,
+    survey_name: str = "img_test",
+) -> ObsTable:
+    """Build an ``ObsTable`` with pixel-variance and PSF metadata for image tests."""
+    n = n_visits or max(
+        (len(v) for v in (ra, dec, seeing, times, rotation, pixel_scale) if isinstance(v, Sequence)),
+        default=1,
+    )
+
+    def _col(val: float | Sequence[float]) -> np.ndarray:
+        return (
+            np.asarray(val, dtype=np.float64)
+            if isinstance(val, Sequence)
+            else np.full(n, val, dtype=np.float64)
+        )
+
+    seeing_arr = _col(seeing)
+    data: dict[str, Any] = {
+        "ra": _col(ra),
+        "dec": _col(dec),
+        "time": 60000.0 + np.arange(n, dtype=np.float64) if times is None else _col(times),
+        "filter": ["r"] * n,
+        "seeing": seeing_arr,
+    }
+    if rotation is not None:
+        data["rotation"] = _col(rotation)
+    scale_val: float | np.ndarray = _col(pixel_scale) if isinstance(pixel_scale, Sequence) else pixel_scale
+    data["psf_footprint"] = GAUSS_EFF_AREA2FWHM_SQ * (seeing_arr / scale_val) ** 2
+    if isinstance(pixel_scale, Sequence):
+        data["pixel_scale"] = scale_val
+    return ObsTable(
+        pd.DataFrame(data),
+        **({} if isinstance(pixel_scale, Sequence) else {"pixel_scale": pixel_scale}),
+        zp=zp,
+        sky_bg_e=sky_bg_e,
+        read_noise=read_noise,
+        dark_current=dark_current,
+        exptime=30.0,
+        nexposure=1,
+        zp_err_mag=0.0,
+        survey_name=survey_name,
+        radius=1.75,
+    )
 
 
 def _render_gaussian_psf(seeing_arcsec: float, *, pixel_scale: float = 0.2) -> np.ndarray:
