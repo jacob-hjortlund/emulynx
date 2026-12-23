@@ -16,11 +16,13 @@ from .vetting import ReliabilityStep
 
 if TYPE_CHECKING:
     from .pixel_detection import PixelDetection as PixelDetection
+    from .pixel_measurement import PixelMeasurement as PixelMeasurement
     from .science_and_difference import ScienceAndDifference as ScienceAndDifference
     from .templates import Templates as Templates
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "PixelDetection": (".pixel_detection", "PixelDetection"),
+    "PixelMeasurement": (".pixel_measurement", "PixelMeasurement"),
     "ScienceAndDifference": (".science_and_difference", "ScienceAndDifference"),
     "Templates": (".templates", "Templates"),
 }
@@ -33,6 +35,7 @@ __all__ = [
     "NearestNeighbourAssociation",
     "ObjectUpdate",
     "PixelDetection",
+    "PixelMeasurement",
     "ReliabilityStep",
     "ScienceAndDifference",
     "Templates",

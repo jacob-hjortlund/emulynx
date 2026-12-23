@@ -8,15 +8,34 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
+from lightcurvelynx.obstable.obs_table import ObsTable
+from lightcurvelynx.survey_info import SurveyInfo
 
+from emulynx import (
+    GaussianPSFModel,
+    PipelineEmulator,
+    SceneStage,
+    Stage,
+    StaticLightStage,
+    VisitContext,
+)
+from emulynx.components import build_component_table
+from emulynx.images import CoaddTemplates, PerfectTemplates, PixelForced
+from emulynx.images.grid import ImagePlane, build_scene_grid
+from emulynx.sampler import KeyedSampler, tangent_to_sky
+from emulynx.schema import assemble_region_output
+from emulynx.stages import CandidatesStage
+from emulynx.surveys.lsst import ForcedSelection, PixelDetection, PixelMeasurement, ScienceAndDifference
 from emulynx.surveys.lsst.pixel_measurement import (
+    _STAGE_COLUMNS,
     _compute_bbox_size,
     _empty_pixel_measurement_frame,
     _measure_object_moments_sky,
     _resolve_initial_peaks_and_polarity,
 )
-from emulynx.workspace import _DETECTION_FLOAT_COLUMNS
+from emulynx.workspace import _DETECTION_FLOAT_COLUMNS, Workspace, empty_detections_frame
 
 _EXPECTED_MEAS_DTYPES: dict[str, Any] = {
     **dict.fromkeys(_DETECTION_FLOAT_COLUMNS, np.dtype(np.float64)),
@@ -228,3 +247,397 @@ def test_empty_pixel_measurement_frame_schema_and_isolation(
     assert len(out2) == 0
     assert "extra_col" not in out2.columns
     assert len(nonempty_in) == 2
+
+
+def _put(work: Workspace, idx: int, name: str, val: Any) -> None:
+    """Write ``val`` to ``work[name]`` in a write-only stage scope."""
+    with work._stage_scope(idx, Stage(), reads=frozenset(), writes=frozenset({name}), nested_specs={}):
+        work[name] = val
+
+
+def _get(work: Workspace, name: str, idx: int = 8) -> Any:
+    """Read ``work[name]`` in a read-only stage scope."""
+    with work._stage_scope(idx, Stage(), reads=frozenset({name}), writes=frozenset(), nested_specs={}):
+        return work[name]
+
+
+def _register_spy_producer(
+    work: Workspace, product_name: str, *, stage_index: int, calls: list[str], value: Any = None
+) -> None:
+    """Register a visit-scoped ``on_demand`` spy producer recording reads of ``product_name``."""
+
+    class _SpyStage(Stage):
+        scope = "visit"
+        on_demand = True
+        writes = (product_name,)
+
+        def run(self, w: Workspace) -> None:
+            calls.append(product_name)
+            w[product_name] = value
+
+    work._register_on_demand(
+        product_name,
+        stage_index=stage_index,
+        stage=_SpyStage(),
+        reads=frozenset(),
+        writes=frozenset({product_name}),
+        nested_specs={},
+        scope="visit",
+    )
+
+
+def _assert_empty_meas(df: pd.DataFrame) -> None:
+    """Assert canonical empty measurement schema, exact dtypes, and ``RangeIndex(0)``."""
+    assert len(df) == 0
+    pd.testing.assert_index_equal(df.index, pd.RangeIndex(0), exact=True)
+    for col, dtype in _EXPECTED_MEAS_DTYPES.items():
+        assert col in df.columns
+        assert df[col].dtype == dtype
+
+
+def _make_visit(obs_idx: int, *, mjd: float = 60000.0, rot: float = 0.0) -> VisitContext:
+    """Build a minimal ``VisitContext`` for ``PixelMeasurement`` unit tests."""
+    return VisitContext(obs_idx, mjd, "r", 0.2, rot, None, None)
+
+
+def _make_static_galaxy(grid: Any, *, sigma: float = 0.8, peak: float = 5e4) -> Any:
+    """Build a duck-typed ``StaticLightPlane`` holding a smooth 2D Gaussian galaxy."""
+    xx, yy = np.meshgrid(
+        (grid.origin_i + np.arange(grid.nx, dtype=np.float64)) * grid.pixel_scale,
+        (grid.origin_j + np.arange(grid.ny, dtype=np.float64)) * grid.pixel_scale,
+        indexing="xy",
+    )
+    amp = peak / float(grid.oversampling * grid.oversampling)
+    fft = np.fft.rfft2(amp * np.exp(-0.5 * (xx * xx + yy * yy) / (sigma * sigma)))
+
+    class _GalaxyPlane:
+        def __init__(self) -> None:
+            self.grid = grid
+
+        def fourier(self, band: str) -> np.ndarray:
+            _ = band
+            return fft
+
+    return _GalaxyPlane()
+
+
+def test_pixel_measurement_config_and_early_exits(
+    make_lsst_survey: Callable[..., SurveyInfo],
+    make_lsst_detections: Callable[..., pd.DataFrame],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+) -> None:
+    """Verify defaults, validation, read-only properties, lazy short-circuits, and CoW isolation."""
+    stage = PixelMeasurement()
+    assert stage.max_centroid_shift == 5.0
+    assert stage.aperture_radius == 12.0
+    assert stage.params == {}
+    assert stage.reads == ("detections", "psf", "difference_image", "science_image", "matched_template")
+    assert stage.writes == ("detections",)
+    assert stage.provides_columns == {"detections": _DETECTION_FLOAT_COLUMNS}
+    assert stage.columns == _STAGE_COLUMNS
+    for attr in ("max_centroid_shift", "aperture_radius"):
+        with pytest.raises(AttributeError):
+            setattr(stage, attr, 1.0)
+    for bad_shift in (-0.1, np.nan, np.inf, True, False):
+        with pytest.raises(ValueError, match="max_centroid_shift"):
+            PixelMeasurement(max_centroid_shift=bad_shift)  # type: ignore[arg-type]
+    for bad_ap in (0.0, -2.0, np.nan, np.inf, True, False):
+        with pytest.raises(ValueError, match="aperture_radius"):
+            PixelMeasurement(aperture_radius=bad_ap)  # type: ignore[arg-type]
+
+    info = make_lsst_survey(filters=("r",), seeing=[0.8])
+
+    class _SpyPSF(GaussianPSFModel):
+        def __init__(self, obs: ObsTable, log: list[str]) -> None:
+            super().__init__(obs)
+            self._log = log
+
+        @property
+        def estimated(self) -> GaussianPSFModel:
+            self._log.append("psf.estimated")
+            return self
+
+    cases: tuple[tuple[pd.DataFrame, list[str]], ...] = (
+        (empty_detections_frame(), []),
+        (make_lsst_detections(ra=[180.0], dec=[0.0], snr=[9.5]), ["difference_image"]),
+    )
+    for dets_in, expected_calls in cases:
+        work = make_workspace(survey_info=info, stamp_size=51)
+        work._set_visit(_make_visit(0))
+        calls: list[str] = []
+        _put(work, 0, "psf", _SpyPSF(info.obstable, calls))
+        _register_spy_producer(work, "difference_image", stage_index=1, calls=calls, value=None)
+        _register_spy_producer(work, "science_image", stage_index=2, calls=calls, value=None)
+        _register_spy_producer(work, "matched_template", stage_index=3, calls=calls, value=None)
+        _put(work, 4, "detections", dets_in)
+        run_stage_in_workspace(work, stage, stage_idx=5)
+        _assert_empty_meas(_get(work, "detections"))
+        assert calls == expected_calls
+
+        # Mutate stored empty frame in place, then re-run on clean input to verify template isolation.
+        det_rw = frozenset({"detections"})
+        with work._stage_scope(6, Stage(), reads=det_rw, writes=det_rw, nested_specs={}):
+            work["detections"].loc[0, "flux"] = 999.0
+            work["detections"]["poison"] = 1.0
+        _put(work, 4, "detections", dets_in)
+        run_stage_in_workspace(work, stage, stage_idx=5)
+        fresh = _get(work, "detections")
+        _assert_empty_meas(fresh)
+        assert "poison" not in fresh.columns
+        assert calls == expected_calls
+
+
+def test_pixel_measurement_triad_variance_zero_template_and_snr_preservation(
+    make_lsst_plane: Callable[..., ImagePlane],
+    make_lsst_survey: Callable[..., SurveyInfo],
+    make_lsst_detections: Callable[..., pd.DataFrame],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+) -> None:
+    """Verify triad/variance identities, SNR preservation, zero template, zero variance, and minimal dets."""
+    info = make_lsst_survey(filters=("r", "r"), seeing=[0.8, 0.8], extra_cols={"rotation": [0.0, 25.0]})
+    ra_t, dec_t = tangent_to_sky(0.3, -0.2, 180.0, 0.0)
+    ra_n, dec_n = tangent_to_sky(-2.2, 1.6, 180.0, 0.0)
+    rows = [
+        comp_row(0, 180.0, 0.0, lc=[obs_dict(0, 60000.0, 0.0, "r"), obs_dict(1, 60001.0, 0.0, "r")]),
+        comp_row(1, float(ra_t), float(dec_t), lc=[obs_dict(1, 60001.0, 25000.0, "r")]),
+        comp_row(
+            2,
+            float(ra_n),
+            float(dec_n),
+            lc=[obs_dict(0, 60000.0, 18000.0, "r"), obs_dict(1, 60001.0, 0.0, "r")],
+        ),
+    ]
+    comp = build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+    grid = build_scene_grid(comp, info, image_cutout_size=65)
+    extra_life = {"_coadd_template_cache": "scene", "_science_diff_cache": "scene"}
+    work = make_workspace(
+        components=comp, survey_info=info, extra_lifetimes=extra_life, stamp_size=65, seed=5
+    )
+    _put(work, 0, "static_light", _make_static_galaxy(grid))
+    work._set_visit(_make_visit(1, mjd=60001.0, rot=25.0))
+    run_stage_in_workspace(work, CoaddTemplates(min_visits=1), stage_idx=1)
+    run_stage_in_workspace(
+        work,
+        ScienceAndDifference(do_decorrelation=False, astrometric_error=0.0, flux_scale_error=0.0),
+        stage_idx=2,
+    )
+    diff_plane = _get(work, "difference_image")
+    sci_plane = _get(work, "science_image")
+    tmpl_plane = _get(work, "matched_template")
+
+    pi_t, pj_t = diff_plane.sky_to_pixel(float(ra_t), float(dec_t))
+    pi_n, pj_n = diff_plane.sky_to_pixel(float(ra_n), float(dec_n))
+    peak_i = np.array([round(float(pi_t)), round(float(pi_n))], dtype=np.int64)
+    peak_j = np.array([round(float(pj_t)), round(float(pj_n))], dtype=np.int64)
+    raw_snr = np.array([123.456, 7.75], dtype=np.float64)
+    dets_in = make_lsst_detections(
+        ra=[float(ra_t), float(ra_n)],
+        dec=[float(dec_t), float(dec_n)],
+        obs_idx=1,
+        snr=raw_snr.tolist(),
+        extra={
+            "_peak_px_i": peak_i + diff_plane.origin_i,
+            "_peak_px_j": peak_j + diff_plane.origin_j,
+            "_peak_is_negative": np.array([False, True], dtype=np.bool_),
+            "_fp_min_i": peak_i - 3 + diff_plane.origin_i,
+            "_fp_max_i": peak_i + 3 + diff_plane.origin_i,
+            "_fp_min_j": peak_j - 3 + diff_plane.origin_j,
+            "_fp_max_j": peak_j + 3 + diff_plane.origin_j,
+            "tag": pd.Series(["pos", "neg"], index=[4, 9], dtype=object),
+        },
+        index=[4, 9],
+    )
+    _put(work, 3, "detections", dets_in)
+    run_stage_in_workspace(work, PixelMeasurement(), stage_idx=4)
+    out = _get(work, "detections")
+
+    pd.testing.assert_index_equal(out.index, pd.RangeIndex(2), exact=True)
+    assert out["tag"].dtype == np.dtype(object)
+    assert out["bbox_size"].dtype == pd.Int32Dtype()
+    assert out["psf_ndata"].dtype == pd.Int32Dtype()
+    assert bool((out["psf_ndata"] > 0).all())
+    assert bool(out["bbox_size"].notna().all())
+    np.testing.assert_array_equal(out["snr"].to_numpy(dtype=np.float64), raw_snr)
+    assert float(out["flux"].iloc[0]) > 0.0 and float(out["flux"].iloc[1]) < 0.0
+    assert float(out["ixx"].iloc[1]) > 0.0 and float(out["iyy"].iloc[1]) > 0.0
+
+    # Cancellation-aware triad and variance identities.
+    for k in range(2):
+        f_d, f_s, f_t = (
+            float(out["flux"].iloc[k]),
+            float(out["science_flux"].iloc[k]),
+            float(out["template_flux"].iloc[k]),
+        )
+        tol = 1e-12 * max(abs(f_s), abs(f_t), 1.0)
+        assert abs(f_d - (f_s - f_t)) <= tol
+        fe_d = float(out["fluxerr"].iloc[k])
+        fe_s = float(out["science_fluxerr"].iloc[k])
+        fe_t = float(out["template_fluxerr"].iloc[k])
+        assert fe_d * fe_d == pytest.approx(fe_s * fe_s + fe_t * fe_t, rel=1e-12)
+
+    px_exp, py_exp = diff_plane.sky_to_pixel(out["ra"].to_numpy(float), out["dec"].to_numpy(float))
+    np.testing.assert_allclose(out["_centroid_x_g"], px_exp + diff_plane.origin_i, rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(out["_centroid_y_g"], py_exp + diff_plane.origin_j, rtol=0.0, atol=1e-9)
+
+    # CoW mutation isolation on non-empty output frame.
+    out.loc[0, "snr"] = -999.0
+    out.loc[0, "tag"] = "mutated"
+    assert float(dets_in["snr"].iloc[0]) == 123.456
+    assert dets_in["tag"].iloc[0] == "pos"
+
+    # Zero-template identity (PerfectTemplates + light=None).
+    work_z = make_workspace(
+        components=comp, survey_info=info, extra_lifetimes=extra_life, stamp_size=65, seed=5
+    )
+    run_stage_in_workspace(work_z, StaticLightStage(), stage_idx=0)
+    work_z._set_visit(_make_visit(1, mjd=60001.0, rot=25.0))
+    run_stage_in_workspace(work_z, PerfectTemplates(), stage_idx=1)
+    run_stage_in_workspace(work_z, ScienceAndDifference(do_decorrelation=False), stage_idx=2)
+    _put(work_z, 3, "detections", dets_in)
+    run_stage_in_workspace(work_z, PixelMeasurement(), stage_idx=4)
+    out_z = _get(work_z, "detections")
+    np.testing.assert_array_equal(out_z["flux"], out_z["science_flux"])
+    np.testing.assert_array_equal(out_z["fluxerr"], out_z["science_fluxerr"])
+    np.testing.assert_array_equal(out_z["template_flux"], np.zeros(2, dtype=np.float64))
+    np.testing.assert_array_equal(out_z["template_fluxerr"], np.zeros(2, dtype=np.float64))
+    assert bool((out_z["psf_ndata"] > 0).all())
+
+    # Zero-variance plane: psf_ndata > 0 (Int32) remains populated even when psf_chi2 is NaN.
+    zero_var = np.zeros_like(diff_plane.data)
+    zv_diff = make_lsst_plane(
+        diff_plane.data, zero_var, rotation=25.0, origin_i=diff_plane.origin_i, origin_j=diff_plane.origin_j
+    )
+    zv_sci = make_lsst_plane(
+        sci_plane.data, zero_var, rotation=25.0, origin_i=sci_plane.origin_i, origin_j=sci_plane.origin_j
+    )
+    zv_tmpl = make_lsst_plane(
+        tmpl_plane.data, zero_var, rotation=25.0, origin_i=tmpl_plane.origin_i, origin_j=tmpl_plane.origin_j
+    )
+    work_zv = make_workspace(survey_info=info, stamp_size=65)
+    work_zv._set_visit(_make_visit(1, mjd=60001.0, rot=25.0))
+    _put(work_zv, 0, "difference_image", zv_diff)
+    _put(work_zv, 1, "science_image", zv_sci)
+    _put(work_zv, 2, "matched_template", zv_tmpl)
+    _put(work_zv, 3, "detections", dets_in)
+    run_stage_in_workspace(work_zv, PixelMeasurement(), stage_idx=4)
+    out_zv = _get(work_zv, "detections")
+    assert out_zv["psf_ndata"].dtype == pd.Int32Dtype()
+    assert bool((out_zv["psf_ndata"] > 0).all())
+    assert bool(out_zv["psf_chi2"].isna().all())
+
+    # Minimal DetectionStage (no _fp_*, _peak_px_*, _peak_is_negative, or snr).
+    dets_min = make_lsst_detections(ra=[float(ra_t)], dec=[float(dec_t)], obs_idx=1)
+    _put(work, 5, "detections", dets_min)
+    run_stage_in_workspace(work, PixelMeasurement(), stage_idx=6)
+    out_min = _get(work, "detections")
+    assert out_min["bbox_size"].dtype == pd.Int32Dtype()
+    assert pd.isna(out_min["bbox_size"].iloc[0])
+    assert out_min["snr"].dtype == np.dtype(np.float64)
+    assert math.isnan(float(out_min["snr"].iloc[0]))
+    assert int(out_min["psf_ndata"].iloc[0]) > 0
+    assert float(out_min["flux"].iloc[0]) > 0.0
+
+
+def test_pixel_measurement_coexistence_with_pixel_forced(
+    make_lsst_survey: Callable[..., SurveyInfo],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+) -> None:
+    """Coexist with PixelForced on a dual detection+forced row and strip internal columns."""
+    from emulynx.surveys.lsst import NearestNeighbourAssociation, ObjectUpdate
+
+    info = make_lsst_survey(
+        filters=("r", "r"), seeing=[0.8, 0.8], survey_values={"zp": 1.0, "sky_bg_e": 100.0}
+    )
+    rows = [
+        comp_row(0, 180.0, 0.0, lc=[obs_dict(0, 60000.0, 50000.0, "r"), obs_dict(1, 60001.0, 40000.0, "r")])
+    ]
+    comp = build_component_table({"SNIa": make_nested_frame(rows)}, survey_idx=0)
+
+    class _CompCandidates(CandidatesStage):
+        def run(self, work: Workspace) -> None:
+            c = work["components"].components
+            visit = work.visit
+            assert visit is not None
+            n = len(c)
+            z = np.zeros(n, dtype=np.int64)
+            work["candidates"] = pd.DataFrame(
+                {
+                    "scene_id": np.full(n, work.scene.scene_id, dtype=np.int64),
+                    "obs_idx": np.full(n, visit.obs_idx, dtype=np.int64),
+                    "ra": c["ra"].to_numpy(dtype=np.float64),
+                    "dec": c["dec"].to_numpy(dtype=np.float64),
+                    "snr_perfect": np.full(n, 20.0),
+                    "_draw_cell_i": z,
+                    "_draw_cell_j": z,
+                    "_draw_slot": np.arange(n, dtype=np.int64),
+                }
+            )
+
+    emu = PipelineEmulator(
+        [
+            SceneStage(),
+            StaticLightStage(),
+            PerfectTemplates(),
+            ScienceAndDifference(do_decorrelation=False, astrometric_error=0.05),
+            _CompCandidates(),
+            PixelDetection(detection_threshold=3.0),
+            PixelMeasurement(),
+            NearestNeighbourAssociation(radius=1.0, new_object_min_score=0.0),
+            ObjectUpdate(),
+            ForcedSelection(history_threshold=1, min_score=0.0),
+            PixelForced(include_science_flux=True),
+        ],
+        stamp_size=51,
+    )
+    res = emu.run_scene(
+        comp,
+        scene_id=0,
+        region=(0, 0),
+        survey_info=info,
+        sampler=KeyedSampler(seed=11, survey_name="lsst", obstable=info.obstable),
+    )
+    cat, _ = assemble_region_output(
+        [res],
+        declared_columns=emu.declared_columns,
+        obstable=info.obstable,
+        stamp_size=emu.stamp_size,
+        region=(0, 0),
+        n_stages=len(emu.stages),
+    )
+    lc = cat["lightcurve"].iloc[0]
+    dual = lc[(lc["obs_idx"] == 1) & lc["detected"] & lc["forced_flux"].notna()]
+    assert len(dual) == 1
+    row = dual.iloc[0]
+    for col in (
+        "science_flux",
+        "science_fluxerr",
+        "forced_science_flux",
+        "forced_science_fluxerr",
+        "ra_dec_cov",
+    ):
+        assert math.isfinite(float(row[col]))
+    assert float(row["science_flux"]) != float(row["forced_science_flux"])
+    lc_struct = cat["lightcurve"].dtype.pyarrow_dtype
+    assert lc_struct.field("bbox_size").type == pa.large_list(pa.int32())
+    assert lc_struct.field("psf_ndata").type == pa.large_list(pa.int32())
+    assert pd.notna(row["bbox_size"]) and int(row["psf_ndata"]) > 0
+    for stripped in (
+        "_centroid_x_g",
+        "_centroid_y_g",
+        "_peak_px_i",
+        "_peak_px_j",
+        "_peak_is_negative",
+        "_fp_min_i",
+        "_fp_max_i",
+        "_fp_min_j",
+        "_fp_max_j",
+    ):
+        assert stripped not in lc.columns
+        assert stripped not in cat.columns
