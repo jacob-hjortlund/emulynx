@@ -13,8 +13,9 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from scipy.special import erf
 
-from emulynx import PSFGridSpec, PSFModel, VisitContext
+from emulynx import GaussianPSFModel, PSFGridSpec, PSFModel, VisitContext
 from emulynx.images import SceneGrid
+from emulynx.images.psf import render_native_psf_stamp
 from emulynx.sampler import FWHM_TO_SIGMA, _resolve_obstable_column_values, rotate_tangent_to_frame
 
 
@@ -103,6 +104,15 @@ def _make_seeing_obstable(
     if rotation_deg != 0.0:
         cols["rotation"] = [rotation_deg]
     return ObsTable(pd.DataFrame(cols), pixel_scale=pixel_scale, survey_name="psf_test_survey")
+
+
+def _render_gaussian_psf(seeing_arcsec: float, *, pixel_scale: float = 0.2) -> np.ndarray:
+    """Render a native pixel-convolved circular Gaussian PSF stamp for ``seeing_arcsec``."""
+    return render_native_psf_stamp(
+        GaussianPSFModel(_make_seeing_obstable(seeing_arcsec, pixel_scale=pixel_scale)),
+        0,
+        pixel_scale,
+    )
 
 
 def _make_scene_grid(

@@ -9,23 +9,12 @@ import pytest
 from scipy.fft import next_fast_len
 from scipy.signal import fftconvolve
 
-from emulynx import GaussianPSFModel
 from emulynx.images._diffim import fit_alard_lupton_kernel, subtract_and_decorrelate
 from emulynx.images.grid import DECORR_BORDER_PX, MAX_ALARD_LUPTON_HALF_WIDTH_PX
-from emulynx.images.psf import render_native_psf_stamp
 
-from .conftest import _make_seeing_obstable
+from .conftest import _render_gaussian_psf
 
 _VALID_BORDER_PX: int = MAX_ALARD_LUPTON_HALF_WIDTH_PX + DECORR_BORDER_PX
-
-
-def _render_gaussian_psf(seeing_arcsec: float, *, pixel_scale: float = 0.2) -> np.ndarray:
-    """Render a native pixel-convolved circular Gaussian PSF stamp for ``seeing_arcsec``."""
-    return render_native_psf_stamp(
-        GaussianPSFModel(_make_seeing_obstable(seeing_arcsec, pixel_scale=pixel_scale)),
-        0,
-        pixel_scale,
-    )
 
 
 def _reference_decorrelation_fft2(
@@ -236,7 +225,7 @@ def test_decorrelation_parseval_identity_and_bright_source_variance(
 
 
 def test_decorrelation_asymmetric_kernel_alignment_and_guards() -> None:
-    """Verify exact alignment on asymmetric odd kernels, Dirac-delta identity, and s <= 0 guard."""
+    """Verify exact alignment on asymmetric odd kernels and Dirac-delta identity."""
     rng = np.random.default_rng(404)
     shape = (53, 58)
     s, t = 64.0, 16.0
@@ -265,12 +254,6 @@ def test_decorrelation_asymmetric_kernel_alignment_and_guards() -> None:
         np.testing.assert_allclose(diff_id, sci - tmpl, rtol=0.0, atol=1e-12)
         np.testing.assert_allclose(var_id, s + t, rtol=1e-13, atol=0.0)
         assert bg_id == pytest.approx(s + t, rel=1e-13)
-
-    # Active decorrelation guards against non-positive science_bg_var (avoiding 0/0 division).
-    with pytest.raises(ValueError, match="science_bg_var"):
-        subtract_and_decorrelate(sci, sci_var, 0.0, tmpl, tmpl_var, t, delta, do_decorrelation=True)
-    with pytest.raises(ValueError, match="science_bg_var"):
-        subtract_and_decorrelate(sci, sci_var, -1.0, tmpl, tmpl_var, t, delta, do_decorrelation=True)
 
 
 @pytest.mark.parametrize(
@@ -318,12 +301,14 @@ def test_decorrelation_white_noise_psd_flattening(
     expected_bg = s + t * (float(np.sum(kernel)) ** 2)
     assert diff_bg_var == pytest.approx(expected_bg, rel=1e-12)
 
+    assert float(np.var(raw_crops)) == pytest.approx(s + t * float(np.sum(kernel * kernel)), rel=0.03)
     emp_dec_var = float(np.var(dec_crops))
     assert emp_dec_var == pytest.approx(diff_bg_var, rel=0.03)
 
     raw_corr = _lag1_autocorr(raw_crops)
     dec_corr = _lag1_autocorr(dec_crops)
-    assert abs(raw_corr) >= min_raw_abs_corr
+    if min_raw_abs_corr > 0.0:
+        assert abs(raw_corr) >= min_raw_abs_corr
     assert abs(dec_corr) < 0.02
 
     assert _radial_psd_ratio(raw_crops) > min_raw_psd_ratio

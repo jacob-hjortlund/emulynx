@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 from scipy.signal import fftconvolve
 
-from emulynx import GaussianPSFModel
 from emulynx.images._diffim import (
     _convolve_basis_batched,
     build_alard_lupton_basis,
@@ -18,16 +17,7 @@ from emulynx.images._diffim import (
 from emulynx.images._moments import measure_adaptive_moments
 from emulynx.images.psf import render_native_psf_stamp
 
-from .conftest import DipolePSFModel, EllipticalPSFModel, _make_seeing_obstable
-
-
-def _render_gaussian_psf(seeing_arcsec: float, *, pixel_scale: float = 0.2) -> np.ndarray:
-    """Render a native pixel-convolved circular Gaussian PSF stamp for ``seeing_arcsec``."""
-    return render_native_psf_stamp(
-        GaussianPSFModel(_make_seeing_obstable(seeing_arcsec, pixel_scale=pixel_scale)),
-        0,
-        pixel_scale,
-    )
+from .conftest import DipolePSFModel, EllipticalPSFModel, _make_seeing_obstable, _render_gaussian_psf
 
 
 def _center_pad(arr: np.ndarray, ny: int, nx: int) -> np.ndarray:

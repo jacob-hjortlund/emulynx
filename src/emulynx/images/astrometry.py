@@ -270,9 +270,8 @@ def draw_flux_scale_error(
         Detector pixel scale [arcsec / pixel]; must be strictly positive and finite.
     flux_scale_error : float, optional
         Fractional Gaussian RMS flux-scale error (dimensionless, default ``0.005``).
-        Must be finite and ``>= 0.0``. When ``0.0``, validates visit bounds,
-        coordinates, and detector-cell projection and returns ``1.0`` without
-        invoking the RNG.
+        Must be finite and ``>= 0.0``. When ``0.0``, validates coordinates and visit
+        bounds and returns ``1.0`` without invoking the RNG.
     cell_size_px : int, optional
         Square detector-cell width [pixels] (default :data:`DEFAULT_DETECTOR_CELL_PX`).
         Must be a non-boolean integer ``>= 1``.
@@ -296,18 +295,17 @@ def draw_flux_scale_error(
         outside ``dec`` ``[-90, 90]``, or projected pixel coordinates exceed
         ``_MAX_LATTICE_COORD``.
     """
-    scale_err = require_float(
-        flux_scale_error, name="flux_scale_error", min_val=0.0, strict_min=False, allow_inf=False
-    )
-    obstable, scale, cell_px, obs_arr, ra_arr, dec_arr, out_shape = _prepare_astrometry_inputs(
+    scale_err = require_float(flux_scale_error, name="flux_scale_error", min_val=0.0)
+    obstable, ps, cell_px, obs_arr, ra_arr, dec_arr, out_shape = _prepare_astrometry_inputs(
         sampler, obs_idx, ra_deg, dec_deg, pixel_scale=pixel_scale, cell_size_px=cell_size_px
     )
-    cell_i, cell_j = _cell_indices_validated(
-        sampler, obstable, obs_arr, ra_arr, dec_arr, pixel_scale=scale, cell_size_px=cell_px
-    )
+    is_scalar = len(out_shape) == 0
     if scale_err == 0.0:
-        result = np.ones(out_shape, dtype=np.float64)
-    else:
-        z = sampler._normal(FLUX_SCALE_STREAM, obs_arr, cell_i, cell_j)
-        result = np.asarray(1.0 + scale_err * z, dtype=np.float64).reshape(out_shape)
-    return float(result.item()) if out_shape == () else result
+        return 1.0 if is_scalar else np.ones(out_shape, dtype=np.float64)
+    cell_i, cell_j = _cell_indices_validated(
+        sampler, obstable, obs_arr, ra_arr, dec_arr, pixel_scale=ps, cell_size_px=cell_px
+    )
+    result = 1.0 + scale_err * sampler._normal(FLUX_SCALE_STREAM, obs_arr, cell_i, cell_j)
+    if is_scalar:
+        return float(result.item())
+    return np.asarray(result, dtype=np.float64)

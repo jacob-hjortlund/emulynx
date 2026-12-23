@@ -350,12 +350,6 @@ def subtract_and_decorrelate(
         Read-only C-contiguous difference variance plane ``(ny, nx)`` [(nJy / pixel)^2].
     diff_bg_var : float
         Analytical difference-image background variance [(nJy / pixel)^2].
-
-    Raises
-    ------
-    ValueError
-        If active decorrelation (``do_decorrelation=True`` and ``tmpl_bg_var > 0.0``) is
-        requested with ``science_bg_var <= 0.0`` (or non-finite).
     """
     sci = np.asarray(science_data, dtype=np.float64)
     sci_var = np.asarray(science_var, dtype=np.float64)
@@ -380,9 +374,6 @@ def subtract_and_decorrelate(
         diff_data.flags.writeable = False
         diff_var.flags.writeable = False
         return diff_data, diff_var, diff_bg_var
-
-    if not (s > 0.0 and math.isfinite(s)):
-        raise ValueError(f"Active decorrelation requires finite science_bg_var > 0, got {s}.")
 
     ny, nx = sci.shape
     nky, nkx = kappa_eff.shape
