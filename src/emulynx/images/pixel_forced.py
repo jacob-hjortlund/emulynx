@@ -11,12 +11,13 @@ from numpy.typing import NDArray
 
 from .._validation import require_bool
 from ..stages import ForcedPhotometryStage
-from ..workspace import ColumnSpec, ProductSpec, empty_forced_frame
+from ..workspace import ColumnSpec, empty_forced_frame
 from ._photometry import evaluate_psf_photometry, prepare_psf_stamp
 from .psf import psf_native_half_width
 
 if TYPE_CHECKING:
     from ..workspace import Workspace
+    from .grid import ImagePlane
 
 __all__ = [
     "PixelForced",
@@ -43,8 +44,9 @@ class PixelForced(ForcedPhotometryStage):
     ``work["difference_image"]`` (and optionally on ``work["science_image"]``
     using the exact same prepared PSF stamp placement) with ``work["psf"].estimated``.
     Rows whose coordinates are non-finite, outside ``[-90, 90]`` deg in declination,
-    or outside ``difference_image.valid_slices`` are preserved with ``NaN`` fluxes
-    and uncertainties.
+    or whose projected centers fall outside ``difference_image.valid_slices``'s pixel
+    footprint (``[i_lo - 0.5, i_hi - 0.5) x [j_lo - 0.5, j_hi - 0.5)``) are preserved
+    with ``NaN`` fluxes and uncertainties.
 
     Parameters
     ----------
@@ -59,7 +61,8 @@ class PixelForced(ForcedPhotometryStage):
         If ``include_science_flux`` is not a boolean scalar.
     """
 
-    writes: tuple[str | ProductSpec, ...] = ("forced",)
+    reads: tuple[str, ...] = _READS_WITH_SCI
+    columns: tuple[ColumnSpec, ...] = _SCIENCE_COLUMNS
     reads_columns: Mapping[str, tuple[str, ...]] = {
         "forced_targets": ("scene_id", "obs_idx", "local_object_id", "obj_ra", "obj_dec"),
     }
@@ -93,7 +96,8 @@ class PixelForced(ForcedPhotometryStage):
         Raises
         ------
         ValueError
-            If a target plane has ``variance=None``.
+            If a target plane has ``variance=None``, or if finite sky coordinates lie at
+            or beyond 90 deg from the tangent point (``sky_to_pixel``).
         """
         empty_tpl = _EMPTY_FORCED_WITH_SCI if self._include_science_flux else _EMPTY_FORCED_NO_SCI
         targets = work["forced_targets"]
@@ -121,12 +125,25 @@ class PixelForced(ForcedPhotometryStage):
         if bool(np.any(valid)):
             x_arr[valid], y_arr[valid] = diff_plane.sky_to_pixel(ra[valid], dec[valid])
 
+        vj, vi = diff_plane.valid_slices
+        j_lo, j_hi = int(vj.start), int(vj.stop)
+        i_lo, i_hi = int(vi.start), int(vi.stop)
+        on_plane = (x_arr >= i_lo - 0.5) & (x_arr < i_hi - 0.5) & (y_arr >= j_lo - 0.5) & (y_arr < j_hi - 0.5)
+
         f_diff = np.full(n, np.nan, dtype=np.float64)
         fe_diff = np.full(n, np.nan, dtype=np.float64)
-        f_sci = np.full(n, np.nan, dtype=np.float64) if self._include_science_flux else None
-        fe_sci = np.full(n, np.nan, dtype=np.float64) if self._include_science_flux else None
+        eval_targets: list[tuple[ImagePlane, NDArray[np.float64], NDArray[np.float64]]] = [
+            (diff_plane, f_diff, fe_diff)
+        ]
+        f_sci: NDArray[np.float64] | None = None
+        fe_sci: NDArray[np.float64] | None = None
+        if self._include_science_flux:
+            f_sci = np.full(n, np.nan, dtype=np.float64)
+            fe_sci = np.full(n, np.nan, dtype=np.float64)
+            if sci_plane is not None:
+                eval_targets.append((sci_plane, f_sci, fe_sci))
 
-        for k in np.flatnonzero(valid):
+        for k in np.flatnonzero(on_plane):
             placement = prepare_psf_stamp(
                 psf_est,
                 obs_idx,
@@ -135,10 +152,8 @@ class PixelForced(ForcedPhotometryStage):
                 float(y_arr[k]),
                 half_width=half_width,
             )
-            f_diff[k], fe_diff[k], _ = evaluate_psf_photometry(diff_plane, placement)
-            if sci_plane is not None:
-                assert f_sci is not None and fe_sci is not None
-                f_sci[k], fe_sci[k], _ = evaluate_psf_photometry(sci_plane, placement)
+            for plane, f_out, fe_out in eval_targets:
+                f_out[k], fe_out[k], _ = evaluate_psf_photometry(plane, placement)
 
         data: dict[str, NDArray[Any]] = {
             "scene_id": targets["scene_id"].to_numpy(dtype=np.int64, copy=False),

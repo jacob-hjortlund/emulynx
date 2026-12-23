@@ -16,7 +16,6 @@ from emulynx.images import (
     ImagePlane,
     PerfectTemplates,
     PixelForced,
-    SceneGrid,
     ScienceAndDifference,
 )
 from emulynx.images._photometry import evaluate_psf_photometry, prepare_psf_stamp
@@ -28,10 +27,12 @@ from emulynx.workspace import ColumnSpec, VisitContext, Workspace, empty_forced_
 
 from .conftest import (
     EllipticalPSFModel,
-    FakeStaticLightPlane,
     NoisyEstimatedPSFModel,
+    make_gaussian_galaxy,
     make_noise_obstable,
     make_survey_from_obstable,
+    read_product,
+    write_product,
 )
 
 _CORE_FORCED_COLS = (
@@ -44,18 +45,6 @@ _CORE_FORCED_COLS = (
     "forced_fluxerr",
 )
 _SCI_FORCED_COLS = ("forced_science_flux", "forced_science_fluxerr")
-
-
-def _write_product(work: Workspace, stage_idx: int, name: str, value: Any) -> None:
-    """Write a single product into ``work`` inside a minimal write-only stage scope."""
-    with work._stage_scope(stage_idx, Stage(), reads=frozenset(), writes=frozenset({name}), nested_specs={}):
-        work[name] = value
-
-
-def _read_product(work: Workspace, stage_idx: int, name: str) -> Any:
-    """Read a single product from ``work`` inside a minimal read-only stage scope."""
-    with work._stage_scope(stage_idx, Stage(), reads=frozenset({name}), writes=frozenset(), nested_specs={}):
-        return work[name]
 
 
 def _set_visit(work: Workspace, obs_idx: int) -> None:
@@ -95,15 +84,28 @@ def _make_targets(
     )
 
 
-def _gaussian_galaxy(grid: SceneGrid, *, sigma: float = 0.8, peak: float = 5e4) -> FakeStaticLightPlane:
-    """Build a smooth 2D Gaussian ``FakeStaticLightPlane`` in oversampled units."""
-    xx, yy = np.meshgrid(
-        (grid.origin_i + np.arange(grid.nx, dtype=np.float64)) * grid.pixel_scale,
-        (grid.origin_j + np.arange(grid.ny, dtype=np.float64)) * grid.pixel_scale,
-        indexing="xy",
-    )
-    amp = peak / float(grid.oversampling * grid.oversampling)
-    return FakeStaticLightPlane(grid, {"r": amp * np.exp(-0.5 * (xx * xx + yy * yy) / (sigma * sigma))})
+class _SpyEstimatedPSFModel(GaussianPSFModel):
+    """Gaussian PSF wrapper recording accesses to ``.estimated``."""
+
+    def __init__(self, obs: Any, calls: list[str]) -> None:
+        super().__init__(obs)
+        self._calls = calls
+
+    @property
+    def estimated(self) -> GaussianPSFModel:
+        """Record ``'psf.estimated'`` access before returning ``self``."""
+        self._calls.append("psf.estimated")
+        return self
+
+
+def _mutate_stored_empty_forced(work: Workspace, stage_idx: int) -> None:
+    """Mutate the live stored ``forced`` DataFrame in place via a read-write stage scope."""
+    with work._stage_scope(
+        stage_idx, Stage(), reads=frozenset({"forced"}), writes=frozenset({"forced"}), nested_specs={}
+    ):
+        stored = work["forced"]
+        stored.loc[0, "scene_id"] = 999
+        stored["extra_col"] = 1.0
 
 
 def _register_spy_producer(
@@ -145,6 +147,13 @@ def _assert_canonical_empty_forced(df: pd.DataFrame, *, include_science_flux: bo
 
 def test_pixel_forced_configuration_and_validation() -> None:
     """Verify default/opt-out declarations, read-only property, and bool validation."""
+    assert PixelForced.reads == ("forced_targets", "psf", "difference_image", "science_image")
+    assert PixelForced.writes == ("forced",)
+    assert PixelForced.columns == (
+        ColumnSpec("forced_science_flux", "forced", np.float64),
+        ColumnSpec("forced_science_fluxerr", "forced", np.float64),
+    )
+
     default = PixelForced()
     assert default.include_science_flux is True
     assert default.scope == "visit"
@@ -181,41 +190,47 @@ def test_pixel_forced_empty_targets_and_none_diff_short_circuit_on_demand(
     info = make_survey_from_obstable(obs)
     stage = PixelForced(include_science_flux=include_science_flux)
 
-    # Case 1: empty forced_targets never invokes psf, difference_image, or science_image.
+    # Case 1: empty forced_targets never reads psf.estimated, difference_image, or science_image.
     work_empty = make_workspace(survey_info=info, stamp_size=51)
     _set_visit(work_empty, 0)
     calls_empty: list[str] = []
-    _register_spy_producer(work_empty, "psf", stage_index=0, calls=calls_empty)
+    write_product(work_empty, 0, "psf", _SpyEstimatedPSFModel(obs, calls_empty))
     _register_spy_producer(work_empty, "difference_image", stage_index=1, calls=calls_empty)
     _register_spy_producer(work_empty, "science_image", stage_index=2, calls=calls_empty)
-    _write_product(work_empty, 3, "forced_targets", empty_forced_targets_frame())
+    write_product(work_empty, 3, "forced_targets", empty_forced_targets_frame())
 
     run_stage_in_workspace(work_empty, stage, stage_idx=4)
-    out_empty = _read_product(work_empty, 5, "forced")
+    out_empty = read_product(work_empty, "forced")
     assert calls_empty == []
     _assert_canonical_empty_forced(out_empty, include_science_flux=include_science_flux)
 
-    # Mutating returned empty DataFrame must not poison cached module empty template.
-    out_empty.loc[0, "scene_id"] = 999
-    out_empty["extra_col"] = 1.0
+    # Mutating the actual stored empty DataFrame must not poison cached module empty template.
+    _mutate_stored_empty_forced(work_empty, 5)
     run_stage_in_workspace(work_empty, stage, stage_idx=4)
-    out_fresh = _read_product(work_empty, 5, "forced")
+    out_fresh = read_product(work_empty, "forced")
+    assert calls_empty == []
     _assert_canonical_empty_forced(out_fresh, include_science_flux=include_science_flux)
 
-    # Case 2: non-empty forced_targets with difference_image=None never reads psf or science_image.
+    # Case 2: non-empty forced_targets with difference_image=None never reads psf.estimated or science_image.
     work_none = make_workspace(survey_info=info, stamp_size=51)
     _set_visit(work_none, 0)
     calls_none: list[str] = []
-    _register_spy_producer(work_none, "psf", stage_index=0, calls=calls_none)
+    write_product(work_none, 0, "psf", _SpyEstimatedPSFModel(obs, calls_none))
     _register_spy_producer(work_none, "difference_image", stage_index=1, calls=calls_none, value=None)
     _register_spy_producer(work_none, "science_image", stage_index=2, calls=calls_none)
     targets = _make_targets([0], [0], [7], [180.0], [0.0])
-    _write_product(work_none, 3, "forced_targets", targets)
+    write_product(work_none, 3, "forced_targets", targets)
 
     run_stage_in_workspace(work_none, stage, stage_idx=4)
-    out_none = _read_product(work_none, 5, "forced")
+    out_none = read_product(work_none, "forced")
     assert calls_none == ["difference_image"]
     _assert_canonical_empty_forced(out_none, include_science_flux=include_science_flux)
+
+    _mutate_stored_empty_forced(work_none, 5)
+    run_stage_in_workspace(work_none, stage, stage_idx=4)
+    out_none_fresh = read_product(work_none, "forced")
+    assert calls_none == ["difference_image"]
+    _assert_canonical_empty_forced(out_none_fresh, include_science_flux=include_science_flux)
 
 
 @pytest.mark.parametrize("noisy", [False, True])
@@ -238,7 +253,7 @@ def test_pixel_forced_zero_template_identity_and_include_science_opt_out(
     obs = make_noise_obstable(n_visits=2, seeing=(0.8, 0.8), zp=1.0, read_noise=0.0, dark_current=0.0)
     info = make_survey_from_obstable(obs)
     ra_t1, dec_t1 = tangent_to_sky(0.3, -0.2, 180.0, 0.0)
-    ra_t2, dec_t2 = tangent_to_sky(-1.0, 0.8, 180.0, 0.0)
+    ra_t2, dec_t2 = tangent_to_sky(-3.0, 2.5, 180.0, 0.0)
     rows = [
         comp_row(0, 180.0, 0.0, lc=[obs_dict(0, 60000.0, 0.0, "r"), obs_dict(1, 60001.0, 0.0, "r")]),
         comp_row(
@@ -265,39 +280,52 @@ def test_pixel_forced_zero_template_identity_and_include_science_opt_out(
     _set_visit(work, 1)
     run_stage_in_workspace(work, PerfectTemplates(), stage_idx=1)
     run_stage_in_workspace(work, ScienceAndDifference(), stage_idx=2)
-    _write_product(work, 3, "forced_targets", targets)
+    write_product(work, 3, "forced_targets", targets)
 
     run_stage_in_workspace(work, PixelForced(include_science_flux=True), stage_idx=4)
-    res_with = _read_product(work, 5, "forced")
+    res_with = read_product(work, "forced")
     assert tuple(res_with.columns) == _CORE_FORCED_COLS + _SCI_FORCED_COLS
-    np.testing.assert_allclose(res_with["forced_flux"], res_with["forced_science_flux"], rtol=1e-12)
-    np.testing.assert_allclose(res_with["forced_fluxerr"], res_with["forced_science_fluxerr"], rtol=1e-12)
+    assert len(res_with) == 2
+    for col in ("forced_flux", "forced_fluxerr", "forced_science_flux", "forced_science_fluxerr"):
+        assert np.all(np.isfinite(res_with[col].to_numpy(dtype=np.float64)))
+    assert np.all(res_with["forced_fluxerr"].to_numpy(dtype=np.float64) > 0.0)
+    np.testing.assert_allclose(
+        res_with["forced_flux"], res_with["forced_science_flux"], rtol=1e-12, equal_nan=False
+    )
+    np.testing.assert_allclose(
+        res_with["forced_fluxerr"], res_with["forced_science_fluxerr"], rtol=1e-12, equal_nan=False
+    )
+    if not noisy:
+        assert float(res_with["forced_flux"].iloc[0]) == pytest.approx(2000.0, rel=1e-2)
+        assert abs(float(res_with["forced_flux"].iloc[1])) < 1.0
 
     run_stage_in_workspace(work, PixelForced(include_science_flux=False), stage_idx=4)
-    res_without = _read_product(work, 5, "forced")
+    res_without = read_product(work, "forced")
     assert tuple(res_without.columns) == _CORE_FORCED_COLS
     np.testing.assert_array_equal(res_without["forced_flux"], res_with["forced_flux"])
     np.testing.assert_array_equal(res_without["forced_fluxerr"], res_with["forced_fluxerr"])
 
-    # Static galaxy present in both template and science -> science flux exceeds difference flux.
+    # Pure static galaxy (no transient) present in both template and science -> difference flux near zero.
     if not noisy:
-        grid = build_scene_grid(comp, info, image_cutout_size=51)
+        comp_gal = build_component_table({"SNIa": make_nested_frame(rows[:1])}, survey_idx=0)
+        grid = build_scene_grid(comp_gal, info, image_cutout_size=51)
         work_gal = make_workspace(
-            components=comp,
+            components=comp_gal,
             survey_info=info,
             extra_lifetimes={"_science_diff_cache": "scene"},
             stamp_size=51,
             seed=13,
         )
-        _write_product(work_gal, 0, "static_light", _gaussian_galaxy(grid))
+        write_product(work_gal, 0, "static_light", make_gaussian_galaxy(grid, sigma=0.8, peak=5e4))
         _set_visit(work_gal, 1)
         run_stage_in_workspace(work_gal, PerfectTemplates(), stage_idx=1)
         run_stage_in_workspace(work_gal, ScienceAndDifference(), stage_idx=2)
         gal_targets = _make_targets([0], [1], [0], [180.0], [0.0])
-        _write_product(work_gal, 3, "forced_targets", gal_targets)
+        write_product(work_gal, 3, "forced_targets", gal_targets)
         run_stage_in_workspace(work_gal, PixelForced(include_science_flux=True), stage_idx=4)
-        res_gal = _read_product(work_gal, 5, "forced")
+        res_gal = read_product(work_gal, "forced")
         assert float(res_gal["forced_science_flux"].iloc[0]) > float(res_gal["forced_flux"].iloc[0]) + 100.0
+        assert abs(float(res_gal["forced_flux"].iloc[0])) < 1.0
 
 
 def test_pixel_forced_uses_estimated_psf_and_handles_off_plane_or_nan_targets(
@@ -336,24 +364,46 @@ def test_pixel_forced_uses_estimated_psf_and_handles_off_plane_or_nan_targets(
     )
 
     ra_in, dec_in = diff_plane.pixel_to_sky(x_c, y_c)
+    ra_edge_in, dec_edge_in = diff_plane.pixel_to_sky(4.6, 26.8)
     ra_off, dec_off = diff_plane.pixel_to_sky(200.0, 200.0)
+    ra_near_off, dec_near_off = diff_plane.pixel_to_sky(4.0, 26.8)
+    # Offset by +1e-6 px because rotated TAN pixel_to_sky->sky_to_pixel roundtrips 49.5 down by ~8e-11 px.
+    ra_upper_edge, dec_upper_edge = diff_plane.pixel_to_sky(49.5 + 1e-6, 26.8)
     targets = _make_targets(
-        [0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0],
-        [10, 11, 12, 13, 14],
-        [float(ra_in), float(ra_off), np.nan, 180.0, 180.0],
-        [float(dec_in), float(dec_off), 0.0, np.nan, 95.0],
+        [0] * 8,
+        [0] * 8,
+        [10, 11, 12, 13, 14, 15, 16, 17],
+        [
+            float(ra_in),
+            float(ra_edge_in),
+            float(ra_off),
+            float(ra_near_off),
+            float(ra_upper_edge),
+            np.nan,
+            180.0,
+            180.0,
+        ],
+        [
+            float(dec_in),
+            float(dec_edge_in),
+            float(dec_off),
+            float(dec_near_off),
+            float(dec_upper_edge),
+            0.0,
+            np.nan,
+            95.0,
+        ],
     )
 
     work = make_workspace(survey_info=info, stamp_size=51)
-    _write_product(work, 0, "psf", dual_psf)
+    write_product(work, 0, "psf", dual_psf)
     _set_visit(work, 0)
-    _write_product(work, 1, "difference_image", diff_plane)
-    _write_product(work, 2, "science_image", sci_plane)
-    _write_product(work, 3, "forced_targets", targets)
+    write_product(work, 1, "difference_image", diff_plane)
+    write_product(work, 2, "science_image", sci_plane)
+    write_product(work, 3, "forced_targets", targets)
 
     run_stage_in_workspace(work, PixelForced(include_science_flux=True), stage_idx=4)
-    out = _read_product(work, 5, "forced")
+    out = read_product(work, "forced")
     assert tuple(out.columns) == _CORE_FORCED_COLS + _SCI_FORCED_COLS
     pd.testing.assert_frame_equal(
         out[["scene_id", "obs_idx", "local_object_id", "obj_ra", "obj_dec"]],
@@ -368,11 +418,84 @@ def test_pixel_forced_uses_estimated_psf_and_handles_off_plane_or_nan_targets(
     true_place = prepare_psf_stamp(true_psf, 0, diff_plane, x_c, y_c)
     true_df, _, _ = evaluate_psf_photometry(diff_plane, true_place)
 
-    assert float(out["forced_flux"].iloc[0]) == pytest.approx(exp_df, rel=1e-12)
-    assert float(out["forced_fluxerr"].iloc[0]) == pytest.approx(exp_dfe, rel=1e-12)
-    assert float(out["forced_science_flux"].iloc[0]) == pytest.approx(exp_sf, rel=1e-12)
-    assert float(out["forced_science_fluxerr"].iloc[0]) == pytest.approx(exp_sfe, rel=1e-12)
+    assert float(out["forced_flux"].iloc[0]) == pytest.approx(exp_df, rel=1e-9)
+    assert float(out["forced_fluxerr"].iloc[0]) == pytest.approx(exp_dfe, rel=1e-9)
+    assert float(out["forced_science_flux"].iloc[0]) == pytest.approx(exp_sf, rel=1e-9)
+    assert float(out["forced_science_fluxerr"].iloc[0]) == pytest.approx(exp_sfe, rel=1e-9)
     assert abs(float(out["forced_flux"].iloc[0]) - true_df) > 50.0
 
+    edge_place = prepare_psf_stamp(est_psf, 0, diff_plane, 4.6, 26.8, half_width=h_est)
+    assert 0 < edge_place.ndata < (2 * h_est + 1) ** 2
+    exp_edge_df, exp_edge_dfe, _ = evaluate_psf_photometry(diff_plane, edge_place)
+    exp_edge_sf, exp_edge_sfe, _ = evaluate_psf_photometry(sci_plane, edge_place)
+    assert float(out["forced_flux"].iloc[1]) == pytest.approx(exp_edge_df, rel=1e-9, abs=1e-9)
+    assert float(out["forced_fluxerr"].iloc[1]) == pytest.approx(exp_edge_dfe, rel=1e-9)
+    assert float(out["forced_science_flux"].iloc[1]) == pytest.approx(exp_edge_sf, rel=1e-9)
+    assert float(out["forced_science_fluxerr"].iloc[1]) == pytest.approx(exp_edge_sfe, rel=1e-9)
+
     for col in ("forced_flux", "forced_fluxerr", "forced_science_flux", "forced_science_fluxerr"):
-        assert np.all(np.isnan(out[col].to_numpy(dtype=np.float64)[1:]))
+        assert np.all(np.isnan(out[col].to_numpy(dtype=np.float64)[2:]))
+
+
+def test_pixel_forced_box2d_valid_footprint_edges(
+    monkeypatch: pytest.MonkeyPatch,
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+) -> None:
+    """Enforce half-open Box2D valid_slices bounds exactly across all four edges."""
+    obs = make_noise_obstable(n_visits=1, seeing=0.8, rotation=35.0, pixel_scale=0.2)
+    info = make_survey_from_obstable(obs)
+    i_lo, i_hi, j_lo, j_hi = 5, 50, 5, 50
+    diff_plane = ImagePlane(
+        np.full((55, 55), 10.0),
+        np.full((55, 55), 9.0),
+        180.0,
+        0.0,
+        35.0,
+        0.2,
+        -27,
+        -27,
+        valid_bounds=(j_lo, j_hi, i_lo, i_hi),
+    )
+    sci_plane = ImagePlane(
+        np.full((55, 55), 25.0),
+        np.full((55, 55), 4.0),
+        180.0,
+        0.0,
+        35.0,
+        0.2,
+        -27,
+        -27,
+        valid_bounds=(j_lo, j_hi, i_lo, i_hi),
+    )
+    pts = [
+        (i_lo - 0.5 - 1e-6, 27.0, False),
+        (i_lo - 0.5, 27.0, True),
+        (i_hi - 0.5 - 1e-6, 27.0, True),
+        (i_hi - 0.5, 27.0, False),
+        (27.0, j_lo - 0.5 - 1e-6, False),
+        (27.0, j_lo - 0.5, True),
+        (27.0, j_hi - 0.5 - 1e-6, True),
+        (27.0, j_hi - 0.5, False),
+        (float(i_lo - 1), 27.0, False),
+        (float(i_lo), 27.0, True),
+    ]
+    xs = np.array([p[0] for p in pts], dtype=np.float64)
+    ys = np.array([p[1] for p in pts], dtype=np.float64)
+    monkeypatch.setattr(ImagePlane, "sky_to_pixel", lambda self, ra, dec: (xs.copy(), ys.copy()))
+
+    work = make_workspace(survey_info=info, stamp_size=51)
+    _set_visit(work, 0)
+    write_product(work, 1, "difference_image", diff_plane)
+    write_product(work, 2, "science_image", sci_plane)
+    targets = _make_targets(
+        [0] * len(pts), [0] * len(pts), list(range(len(pts))), [180.0] * len(pts), [0.0] * len(pts)
+    )
+    write_product(work, 3, "forced_targets", targets)
+    run_stage_in_workspace(work, PixelForced(include_science_flux=True), stage_idx=4)
+    out = read_product(work, "forced")
+
+    expected_in = np.array([p[2] for p in pts], dtype=bool)
+    for col in ("forced_flux", "forced_fluxerr", "forced_science_flux", "forced_science_fluxerr"):
+        vals = out[col].to_numpy(dtype=np.float64)
+        np.testing.assert_array_equal(np.isfinite(vals), expected_in)

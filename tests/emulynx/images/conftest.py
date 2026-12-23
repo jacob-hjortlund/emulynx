@@ -24,6 +24,8 @@ from lightcurvelynx.survey_info import SurveyInfo
 from emulynx import GaussianPSFModel, VisitContext
 from emulynx.images import SceneGrid
 from emulynx.images.psf import render_native_psf_stamp
+from emulynx.stages import Stage
+from emulynx.workspace import Workspace
 
 
 class FakeStaticLightPlane:
@@ -36,6 +38,35 @@ class FakeStaticLightPlane:
     def fourier(self, band: str) -> np.ndarray:
         """Return precomputed rfft2 array for ``band``."""
         return self._fft_by_band[band]
+
+
+def write_product(work: Workspace, stage_idx: int, name: str, value: Any) -> None:
+    """Write a single workspace product inside a minimal write-only stage scope."""
+    with work._stage_scope(stage_idx, Stage(), reads=frozenset(), writes=frozenset({name}), nested_specs={}):
+        work[name] = value
+
+
+def read_product(work: Workspace, name: str, *, stage_idx: int = 5) -> Any:
+    """Read a single workspace product inside a minimal read-only stage scope."""
+    with work._stage_scope(stage_idx, Stage(), reads=frozenset({name}), writes=frozenset(), nested_specs={}):
+        return work[name]
+
+
+def make_gaussian_galaxy(
+    grid: SceneGrid,
+    *,
+    sigma: float = 1.0,
+    peak: float = 1e5,
+    center: tuple[float, float] = (0.0, 0.0),
+) -> FakeStaticLightPlane:
+    """Build a smooth 2D Gaussian ``FakeStaticLightPlane`` in oversampled units."""
+    xx, yy = np.meshgrid(
+        (grid.origin_i + np.arange(grid.nx, dtype=np.float64)) * grid.pixel_scale - center[0],
+        (grid.origin_j + np.arange(grid.ny, dtype=np.float64)) * grid.pixel_scale - center[1],
+        indexing="xy",
+    )
+    amp = peak / float(grid.oversampling * grid.oversampling)
+    return FakeStaticLightPlane(grid, {"r": amp * np.exp(-0.5 * (xx * xx + yy * yy) / (sigma * sigma))})
 
 
 def make_visit_context(obs_idx: int, mjd: float, band: str, *, pixel_scale: float = 0.2) -> VisitContext:

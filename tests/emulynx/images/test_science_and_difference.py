@@ -40,25 +40,14 @@ from emulynx.workspace import ProductSpec, VisitContext, Workspace
 from .conftest import (
     DipolePSFModel,
     EllipticalPSFModel,
-    FakeStaticLightPlane,
     NoisyEstimatedPSFModel,
     _render_gaussian_psf,
+    make_gaussian_galaxy,
     make_noise_obstable,
     make_survey_from_obstable,
+    read_product,
+    write_product,
 )
-
-
-def _galaxy(
-    grid: SceneGrid, *, sigma: float = 1.0, peak: float = 1e5, center: tuple[float, float] = (0.0, 0.0)
-) -> FakeStaticLightPlane:
-    """Build a smooth 2D Gaussian ``FakeStaticLightPlane`` in oversampled units."""
-    xx, yy = np.meshgrid(
-        (grid.origin_i + np.arange(grid.nx, dtype=np.float64)) * grid.pixel_scale - center[0],
-        (grid.origin_j + np.arange(grid.ny, dtype=np.float64)) * grid.pixel_scale - center[1],
-        indexing="xy",
-    )
-    amp = peak / float(grid.oversampling * grid.oversampling)
-    return FakeStaticLightPlane(grid, {"r": amp * np.exp(-0.5 * (xx * xx + yy * yy) / (sigma * sigma))})
 
 
 def _zero_noise(mp: pytest.MonkeyPatch) -> None:
@@ -82,18 +71,6 @@ def _spy_fit(mp: pytest.MonkeyPatch) -> list[tuple[np.ndarray, np.ndarray, np.nd
 
     mp.setattr(_sci_stage_mod, "fit_alard_lupton_kernel", _wrap)
     return log
-
-
-def _write_product(work: Workspace, stage_idx: int, name: str, value: Any) -> None:
-    """Write a single workspace product inside a minimal write-only stage scope."""
-    with work._stage_scope(stage_idx, Stage(), reads=frozenset(), writes=frozenset({name}), nested_specs={}):
-        work[name] = value
-
-
-def _read_product(work: Workspace, name: str) -> Any:
-    """Read a single workspace product inside a minimal read-only stage scope."""
-    with work._stage_scope(5, Stage(), reads=frozenset({name}), writes=frozenset(), nested_specs={}):
-        return work[name]
 
 
 @dataclass(frozen=True)
@@ -131,11 +108,11 @@ class _Env:
         if psf is None:
             self.run_stage(work, UsePSF(Gaussian()), stage_idx=0)
         else:
-            _write_product(work, 0, "psf", psf)
+            write_product(work, 0, "psf", psf)
         if sl is None:
             self.run_stage(work, StaticLightStage(), stage_idx=1)
         else:
-            _write_product(work, 1, "static_light", sl)
+            write_product(work, 1, "static_light", sl)
         return work
 
     def galaxy_scene(
@@ -168,7 +145,7 @@ class _Env:
         psf = None if psf_fn is None else psf_fn(obs)
         pad = 0 if psf is None else (psf.max_native_support_half_width() or 0)
         grid = build_scene_grid(comp, info, image_cutout_size=51, extra_psf_support_px=pad)
-        sl = _galaxy(grid, sigma=sigma, peak=peak, center=center)
+        sl = make_gaussian_galaxy(grid, sigma=sigma, peak=peak, center=center)
         return grid, self.seed(info, comp, psf=psf, sl=sl, seed=seed), psf
 
     def set_visit(self, work: Workspace, obs_idx: int) -> None:
@@ -186,7 +163,7 @@ class _Env:
         """Build a north-up ``PerfectTemplates`` product for visit 0."""
         self.set_visit(work, 0)
         self.run_stage(work, PerfectTemplates(), stage_idx=2)
-        t = _read_product(work, "template")
+        t = read_product(work, "template")
         assert isinstance(t, Template)
         return t
 
@@ -202,7 +179,7 @@ class _Env:
         """Run optional template stage/override and ``ScienceAndDifference`` for one visit."""
         self.set_visit(work, obs_idx)
         if tmpl is not ...:
-            _write_product(work, 2, "template", tmpl)
+            write_product(work, 2, "template", tmpl)
         elif tstage is not None:
             self.run_stage(work, tstage, stage_idx=2)
         self.run_stage(work, stage, stage_idx=3)
@@ -387,13 +364,13 @@ def test_output_planes_aligned_constant_bounds_and_stateless_caching(
     coadd = CoaddTemplates(min_visits=1)
 
     sci1, _, _, _ = _assert_aligned(*env.run(work1, s_nodec, 1, tstage=coadd), 17)
-    cache1 = _read_product(work1, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT)
+    cache1 = read_product(work1, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT)
     assert cache1 is not None and index_calls == 1
     sci2, _, _, _ = _assert_aligned(*env.run(work1, s_est, 2, tstage=coadd), 17)
     assert sci2.valid_bounds == sci1.valid_bounds and len(fit_log) == 2
     assert fit_log[0][2].shape != fit_log[1][2].shape and fit_log[1][2].shape[0] > 25
     _assert_aligned(*env.run(work1, s_est, 1, tstage=coadd), 17)
-    assert _read_product(work1, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT) is cache1 and index_calls == 1
+    assert read_product(work1, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT) is cache1 and index_calls == 1
     _assert_aligned(*env.run(work1, s_k25, 2, tstage=coadd), 12 + DECORR_BORDER_PX)
     assert fit_log[-1][2].shape == (25, 25)
 
@@ -401,7 +378,7 @@ def test_output_planes_aligned_constant_bounds_and_stateless_caching(
     info2 = make_survey_from_obstable(make_noise_obstable(ra=120.0, dec=-20.0, seeing=0.9))
     work2 = env.seed(info2, env.comps(ra=120.0, dec=-20.0), seed=29)
     sci_s2, _, _, _ = _assert_aligned(*env.run(work2, s_nodec, 0, tstage=PerfectTemplates()), 17)
-    cache2 = _read_product(work2, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT)
+    cache2 = read_product(work2, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT)
     assert cache2 is not None and cache2 is not cache1 and index_calls == 2
     sl_j, sl_i = sci_s2.valid_slices
     assert float(np.sum(sci_s2.data[sl_j, sl_i])) == pytest.approx(500.0, rel=1e-2)
@@ -501,7 +478,7 @@ def test_warped_template_variance_and_decorrelation_parseval(
     sci, wt, matched, diff = _assert_aligned(
         *env.run(work, s_dec, 1, tstage=CoaddTemplates(min_visits=1)), 17 + DECORR_BORDER_PX
     )
-    coadd_tmpl = _read_product(work, "template")
+    coadd_tmpl = read_product(work, "template")
     assert isinstance(coadd_tmpl, Template) and coadd_tmpl.mean_variance > 0.0
     sci_raw, _, matched_raw, diff_raw = _assert_aligned(*env.run(work, s_raw, 1, tmpl=coadd_tmpl), 17)
     assert wt.variance is not None and matched.variance is not None and diff.variance is not None
