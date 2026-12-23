@@ -357,6 +357,48 @@ class DipolePSFModel(PSFModel):
         return np.asarray(img / float(img.sum()), dtype=np.float64)
 
 
+class NoisyEstimatedPSFModel(PSFModel):
+    """Wrapper pairing distinct ``true_model`` and ``est_model`` PSFs for dual-PSF tests."""
+
+    def __init__(self, true_model: PSFModel, est_model: PSFModel) -> None:
+        self._true_model = true_model
+        self._est_model = est_model
+
+    @property
+    def estimated(self) -> PSFModel:
+        """Return the distinct estimated PSF model."""
+        return self._est_model
+
+    @property
+    def is_isotropic(self) -> bool:
+        """Delegate isotropy flag to ``true_model``."""
+        return self._true_model.is_isotropic
+
+    def native_stamp_half_width(self, obs_idx: int, *, rotation: float = 0.0) -> int | None:
+        """Delegate native stamp half-width to ``true_model``."""
+        return self._true_model.native_stamp_half_width(obs_idx, rotation=rotation)
+
+    def max_native_support_half_width(self) -> int | None:
+        """Delegate maximum native support half-width to ``true_model``."""
+        return self._true_model.max_native_support_half_width()
+
+    def effective_area(self, obs_idx: int) -> float:
+        """Delegate effective area to ``true_model``."""
+        return self._true_model.effective_area(obs_idx)
+
+    def fwhm(self, obs_idx: int) -> float:
+        """Delegate FWHM to ``true_model``."""
+        return self._true_model.fwhm(obs_idx)
+
+    def adaptive_moments(self, obs_idx: int) -> tuple[float, float, float]:
+        """Delegate adaptive moments to ``true_model``."""
+        return self._true_model.adaptive_moments(obs_idx)
+
+    def render(self, obs_idx: int, grid_spec: PSFGridSpec) -> np.ndarray:
+        """Delegate PSF rendering to ``true_model``."""
+        return self._true_model.render(obs_idx, grid_spec)
+
+
 @pytest.fixture
 def make_seeing_obstable() -> Callable[..., ObsTable]:
     """Return a helper building a single-visit seeing-backed ``ObsTable``."""

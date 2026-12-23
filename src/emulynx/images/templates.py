@@ -67,9 +67,13 @@ class TemplatePSF:
         mutations cannot affect the stored kernel.
     pixel_scale : float
         Native detector pixel scale [arcsec / pixel]; must be strictly positive and finite.
+    is_isotropic : bool, default False
+        Whether the underlying PSF is strictly rotationally symmetric.
 
     Raises
     ------
+    TypeError
+        If ``is_isotropic`` is not a ``bool``.
     ValueError
         If ``kernel`` is not 2D square odd-sized, contains booleans or non-finite values,
         does not sum to ``1.0`` within ``1e-9``, or if ``pixel_scale`` is boolean,
@@ -78,9 +82,14 @@ class TemplatePSF:
 
     kernel: NDArray[np.float64]
     pixel_scale: float
+    is_isotropic: bool = False
 
     def __post_init__(self) -> None:
         _set = object.__setattr__
+        if not isinstance(self.is_isotropic, bool):
+            raise TypeError(
+                f"TemplatePSF.is_isotropic must be a bool, got {type(self.is_isotropic).__name__}."
+            )
         kernel_arr = np.array(coerce_float64_array(self.kernel, name="kernel"), dtype=np.float64, copy=True)
         if kernel_arr.ndim != 2 or kernel_arr.shape[0] != kernel_arr.shape[1] or kernel_arr.shape[0] % 2 == 0:
             raise ValueError(f"TemplatePSF kernel must be 2D square odd-sized, got shape {kernel_arr.shape}.")
@@ -98,12 +107,15 @@ class TemplatePSF:
         )
 
     @classmethod
-    def _from_trusted(cls, kernel: NDArray[np.float64], pixel_scale: float) -> TemplatePSF:
+    def _from_trusted(
+        cls, kernel: NDArray[np.float64], pixel_scale: float, is_isotropic: bool = False
+    ) -> TemplatePSF:
         """Construct a frozen ``TemplatePSF`` from an already-validated freshly owned kernel."""
         kernel.flags.writeable = False
         obj = object.__new__(cls)
         object.__setattr__(obj, "kernel", kernel)
         object.__setattr__(obj, "pixel_scale", pixel_scale)
+        object.__setattr__(obj, "is_isotropic", is_isotropic)
         return obj
 
     @property
@@ -145,14 +157,19 @@ class Template:
     cell_size_px : int or None, optional
         Detector-cell width [pixels] used when constructing ``err_tmpl``, or ``None``
         for ideal noise-free templates.
+    true_psf : TemplatePSF or None, optional
+        True underlying unit-sum native-scale template PSF when distinct from the
+        estimated ``psf``, or ``None`` when true and estimated PSFs coincide.
 
     Raises
     ------
     TypeError
-        If ``obs_indices`` or ``cell_size_px`` contains non-integer or boolean values.
+        If ``obs_indices`` or ``cell_size_px`` contains non-integer or boolean values,
+        or if ``true_psf`` is neither ``None`` nor a :class:`TemplatePSF`.
     ValueError
-        If ``image`` is rotated, lacks ``variance``, mismatches ``psf.pixel_scale``,
-        or if any numeric metadata field violates its physical or length bounds.
+        If ``image`` is rotated, lacks ``variance``, mismatches ``psf.pixel_scale`` or
+        ``true_psf.pixel_scale``, or if any numeric metadata field violates its physical
+        or length bounds.
     """
 
     image: ImagePlane
@@ -163,6 +180,7 @@ class Template:
     weights: tuple[float, ...]
     astrometric_error: float | None = None
     cell_size_px: int | None = None
+    true_psf: TemplatePSF | None = None
 
     def __post_init__(self) -> None:
         _set = object.__setattr__
@@ -177,6 +195,21 @@ class Template:
                 f"Template image pixel_scale ({self.image.pixel_scale}) does not match "
                 f"psf pixel_scale ({self.psf.pixel_scale})."
             )
+        if self.true_psf is not None:
+            if not isinstance(self.true_psf, TemplatePSF):
+                raise TypeError(
+                    f"Template.true_psf must be a TemplatePSF or None, got {type(self.true_psf).__name__}."
+                )
+            if not math.isclose(
+                self.image.pixel_scale,
+                self.true_psf.pixel_scale,
+                rel_tol=_UNIFORM_SCALE_RTOL,
+                abs_tol=0.0,
+            ):
+                raise ValueError(
+                    f"Template image pixel_scale ({self.image.pixel_scale}) does not match "
+                    f"true_psf pixel_scale ({self.true_psf.pixel_scale})."
+                )
         _set(
             self,
             "mean_variance",
@@ -227,6 +260,7 @@ class Template:
         weights: tuple[float, ...],
         astrometric_error: float | None = None,
         cell_size_px: int | None = None,
+        true_psf: TemplatePSF | None = None,
     ) -> Template:
         """Construct a frozen ``Template`` from pre-validated internal coadd fields."""
         obj = object.__new__(cls)
@@ -239,6 +273,7 @@ class Template:
         _set(obj, "weights", weights)
         _set(obj, "astrometric_error", astrometric_error)
         _set(obj, "cell_size_px", cell_size_px)
+        _set(obj, "true_psf", true_psf)
         return obj
 
 
@@ -293,7 +328,9 @@ class PerfectTemplates(TemplatesStage):
     ``work["static_light"]`` is ``None`` (point-source pipelines paired with
     :class:`~emulynx.stages.StaticLightStage`), the stage constructs the scene grid via
     :func:`~emulynx.images.scene_grid_for` and emits a zero-flux template carrying the
-    visit's native :class:`TemplatePSF`.
+    visit's native :class:`TemplatePSF`. Forward static-light pixels use the true
+    ``psf``; ``Template.psf`` stores ``psf.estimated``, and ``Template.true_psf`` is
+    ``None`` when ``psf.estimated is psf`` or otherwise the true ``psf`` stamp.
 
     Attributes
     ----------
@@ -388,17 +425,25 @@ class PerfectTemplates(TemplatesStage):
             origin_i=origin_i_nat,
             origin_j=origin_j_nat,
         )
-        psf_stamp = render_native_psf_stamp(psf, visit.obs_idx, grid.native_pixel_scale)
-        template_psf = TemplatePSF(kernel=psf_stamp, pixel_scale=grid.native_pixel_scale)
-        work["template"] = Template(
+        native_scale = grid.native_pixel_scale
+        psf_est = psf.estimated
+        est_kernel = render_native_psf_stamp(psf_est, visit.obs_idx, native_scale, rotation=0.0)
+        est_tpsf = TemplatePSF._from_trusted(est_kernel, native_scale, is_isotropic=psf_est.is_isotropic)
+        if psf_est is psf:
+            true_tpsf: TemplatePSF | None = None
+        else:
+            true_kernel = render_native_psf_stamp(psf, visit.obs_idx, native_scale, rotation=0.0)
+            true_tpsf = TemplatePSF._from_trusted(true_kernel, native_scale, is_isotropic=psf.is_isotropic)
+        work["template"] = Template._from_trusted(
             image=image,
-            psf=template_psf,
+            psf=est_tpsf,
             mean_variance=0.0,
             err_tmpl=(0.0, 0.0),
             obs_indices=(visit.obs_idx,),
             weights=(1.0,),
             astrometric_error=None,
             cell_size_px=None,
+            true_psf=true_tpsf,
         )
 
 

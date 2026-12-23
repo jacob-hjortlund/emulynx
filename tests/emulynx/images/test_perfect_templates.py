@@ -35,7 +35,7 @@ from emulynx.images import (
     scene_grid_for,
 )
 from emulynx.images import templates as templates_mod
-from emulynx.images.grid import PSF_SUPPORT_SIGMA_MULTIPLIER
+from emulynx.images.grid import _UNIFORM_SCALE_RTOL, PSF_SUPPORT_SIGMA_MULTIPLIER
 from emulynx.images.templates import (
     _center_pad_kernel,
     _convolve_static_light_native,
@@ -43,8 +43,10 @@ from emulynx.images.templates import (
 )
 
 from .conftest import (
+    DipolePSFModel,
     EllipticalPSFModel,
     FakeStaticLightPlane,
+    NoisyEstimatedPSFModel,
     make_survey_from_obstable,
     make_visit_context,
 )
@@ -593,3 +595,205 @@ def test_perfect_templates_expands_grid_for_cutout_size_and_psf_support(
     assert (tmpl.image.origin_i, tmpl.image.origin_j) == (origin_i_nat, origin_j_nat)
     assert tmpl.image.shape[0] > base_tmpl.image.shape[0]
     assert tmpl.image.shape[1] > base_tmpl.image.shape[1]
+
+
+def test_template_psf_is_isotropic_and_template_true_psf_validation() -> None:
+    """Validate TemplatePSF.is_isotropic strict bool typing and Template.true_psf scale matching."""
+    kernel = _make_unit_kernel(5)
+    tpsf_default = TemplatePSF(kernel=kernel, pixel_scale=0.2)
+    assert tpsf_default.is_isotropic is False
+
+    tpsf_iso = TemplatePSF(kernel=kernel, pixel_scale=0.2, is_isotropic=True)
+    assert tpsf_iso.is_isotropic is True
+
+    for bad_iso in (1, 0, "true", None, np.bool_(True)):
+        with pytest.raises(TypeError, match="is_isotropic"):
+            TemplatePSF(kernel=kernel, pixel_scale=0.2, is_isotropic=bad_iso)  # type: ignore[arg-type]
+
+    plane = _make_plane(pixel_scale=0.2, rotation=0.0, with_variance=True)
+    tmpl_default = Template(
+        image=plane,
+        psf=tpsf_iso,
+        mean_variance=0.0,
+        err_tmpl=(0.0, 0.0),
+        obs_indices=(0,),
+        weights=(1.0,),
+    )
+    assert tmpl_default.true_psf is None
+
+    close_true_psf = TemplatePSF(
+        kernel=kernel, pixel_scale=0.2 * (1.0 + 0.5 * _UNIFORM_SCALE_RTOL), is_isotropic=False
+    )
+    tmpl_dual = Template(
+        image=plane,
+        psf=tpsf_iso,
+        mean_variance=0.0,
+        err_tmpl=(0.0, 0.0),
+        obs_indices=(0,),
+        weights=(1.0,),
+        true_psf=close_true_psf,
+    )
+    assert tmpl_dual.true_psf is close_true_psf
+
+    with pytest.raises(TypeError, match="true_psf"):
+        Template(
+            image=plane,
+            psf=tpsf_iso,
+            mean_variance=0.0,
+            err_tmpl=(0.0, 0.0),
+            obs_indices=(0,),
+            weights=(1.0,),
+            true_psf=kernel,  # type: ignore[arg-type]
+        )
+
+    mismatched_true_psf = TemplatePSF(kernel=kernel, pixel_scale=0.2 * (1.0 + 2.0 * _UNIFORM_SCALE_RTOL))
+    with pytest.raises(ValueError, match="true_psf"):
+        Template(
+            image=plane,
+            psf=tpsf_iso,
+            mean_variance=0.0,
+            err_tmpl=(0.0, 0.0),
+            obs_indices=(0,),
+            weights=(1.0,),
+            true_psf=mismatched_true_psf,
+        )
+
+
+@pytest.mark.parametrize("profile", [Gaussian(), Moffat(beta=2.5)], ids=["gaussian", "moffat_2p5"])
+def test_perfect_templates_analytic_psf_is_isotropic_no_extra_render(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    profile: Any,
+) -> None:
+    """Analytic isotropic PSFs set is_isotropic=True, true_psf=None, and render only once."""
+    obs = make_seeing_obstable(0.8, pixel_scale=0.2)
+    survey = make_survey_from_obstable(obs)
+    visit = make_visit_context(0, 60000.0, "r", pixel_scale=0.2)
+    work = make_workspace(survey_info=survey, visit=visit)
+    run_stage_in_workspace(work, UsePSF(profile), stage_idx=0)
+    run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
+
+    with work._stage_scope(2, Stage(), reads=frozenset({"psf"}), writes=frozenset(), nested_specs={}):
+        psf = work["psf"]
+        assert psf.estimated is psf
+        assert psf.is_isotropic is True
+
+    render_calls = 0
+    orig_render = psf.render
+
+    def _counting_render(obs_idx: int, grid_spec: Any) -> np.ndarray:
+        nonlocal render_calls
+        render_calls += 1
+        return orig_render(obs_idx, grid_spec)
+
+    monkeypatch.setattr(psf, "render", _counting_render)
+    run_stage_in_workspace(work, PerfectTemplates(), stage_idx=3)
+
+    with work._stage_scope(4, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}):
+        tmpl = work["template"]
+
+    assert isinstance(tmpl, Template)
+    assert tmpl.psf.is_isotropic is True
+    assert tmpl.true_psf is None
+    assert render_calls == 1
+
+
+@pytest.mark.parametrize("est_kind", ["dipole", "gaussian"], ids=["dipole_est", "gaussian_est"])
+def test_perfect_templates_dual_psf_separation_and_signed_wings(
+    make_seeing_obstable: Callable[..., ObsTable],
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    est_kind: str,
+) -> None:
+    """PerfectTemplates renders pixels and true_psf from true model while storing est model in psf."""
+    native_scale = 0.2
+    obs = make_seeing_obstable(0.8, pixel_scale=native_scale)
+    survey = make_survey_from_obstable(obs)
+    visit = make_visit_context(0, 60000.0, "r", pixel_scale=native_scale)
+    work = make_workspace(survey_info=survey, visit=visit)
+
+    true_model = DipolePSFModel(
+        obs,
+        sigma_arcsec=0.45 if est_kind == "dipole" else 0.32,
+        lobe_offset_arcsec=0.5,
+        lobe_amp=0.3,
+        neg_ring_amp=0.05,
+        fixed_half_width=14 if est_kind == "dipole" else 11,
+    )
+    est_model: Any = (
+        DipolePSFModel(
+            obs,
+            sigma_arcsec=0.30,
+            lobe_offset_arcsec=0.35,
+            lobe_amp=0.15,
+            neg_ring_amp=0.06,
+            fixed_half_width=10,
+        )
+        if est_kind == "dipole"
+        else Gaussian().bind(obs)
+    )
+    wrapped = NoisyEstimatedPSFModel(true_model, est_model)
+    assert wrapped.estimated is est_model
+    assert wrapped.estimated is not wrapped
+    assert est_model.estimated is est_model
+    assert wrapped.is_isotropic == true_model.is_isotropic
+    assert wrapped.effective_area(0) == true_model.effective_area(0)
+    assert wrapped.fwhm(0) == true_model.fwhm(0)
+    assert wrapped.adaptive_moments(0) == true_model.adaptive_moments(0)
+    assert wrapped.native_stamp_half_width(0, rotation=0.0) == true_model.native_stamp_half_width(
+        0, rotation=0.0
+    )
+    assert wrapped.max_native_support_half_width() == true_model.max_native_support_half_width()
+
+    grid = SceneGrid(
+        ra0=180.0,
+        dec0=0.0,
+        native_pixel_scale=native_scale,
+        oversampling=2,
+        nx=64,
+        ny=64,
+        origin_i=-32,
+        origin_j=-32,
+        pad_native_px=0,
+    )
+    oversampled = np.zeros(grid.shape, dtype=np.float64)
+    oversampled[-grid.origin_j, -grid.origin_i] = 100.0
+    fake_static = FakeStaticLightPlane(grid, {visit.filter: oversampled})
+
+    with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
+        work["psf"] = wrapped
+    with work._stage_scope(
+        1, Stage(), reads=frozenset(), writes=frozenset({"static_light"}), nested_specs={}
+    ):
+        work["static_light"] = fake_static
+
+    run_stage_in_workspace(work, PerfectTemplates(), stage_idx=2)
+    with work._stage_scope(3, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}):
+        tmpl = work["template"]
+
+    layout = _native_grid_layout(grid)
+    static_fft = fake_static.fourier(visit.filter)
+    expected_img = _convolve_static_light_native(static_fft, true_model, visit.obs_idx, grid, layout)
+    est_img = _convolve_static_light_native(static_fft, est_model, visit.obs_idx, grid, layout)
+    expected_est_kernel = render_native_psf_stamp(est_model, visit.obs_idx, native_scale, rotation=0.0)
+    expected_true_kernel = render_native_psf_stamp(true_model, visit.obs_idx, native_scale, rotation=0.0)
+
+    assert isinstance(tmpl, Template)
+    np.testing.assert_allclose(tmpl.image.data, expected_img, rtol=1e-14, atol=1e-14)
+    assert float(np.max(np.abs(tmpl.image.data - est_img))) > 1e-2
+
+    assert tmpl.psf.is_isotropic is est_model.is_isotropic
+    assert not tmpl.psf.kernel.flags.writeable
+    np.testing.assert_allclose(tmpl.psf.kernel, expected_est_kernel, rtol=1e-14, atol=1e-14)
+    if est_kind == "dipole":
+        assert float(tmpl.psf.kernel.min()) < 0.0
+
+    assert tmpl.true_psf is not None
+    assert tmpl.true_psf is not tmpl.psf
+    assert tmpl.true_psf.is_isotropic is true_model.is_isotropic
+    assert not tmpl.true_psf.kernel.flags.writeable
+    np.testing.assert_allclose(tmpl.true_psf.kernel, expected_true_kernel, rtol=1e-14, atol=1e-14)
+    assert float(tmpl.true_psf.kernel.min()) < 0.0
+    assert tmpl.true_psf.kernel.shape != tmpl.psf.kernel.shape
