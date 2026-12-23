@@ -11,6 +11,9 @@ import pytest
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 
+import emulynx.images._science as _science_mod
+import emulynx.images.science_and_difference as _sci_stage_mod
+from emulynx import GaussianPSFModel
 from emulynx.components import build_component_table
 from emulynx.exceptions import CompatibilityError
 from emulynx.images import (
@@ -18,15 +21,17 @@ from emulynx.images import (
     Gaussian,
     ImagePlane,
     PerfectTemplates,
+    SceneGrid,
     ScienceAndDifference,
     Template,
     TemplatePSF,
     UsePSF,
 )
+from emulynx.images.astrometry import draw_astrometric_error, draw_flux_scale_error
 from emulynx.images.grid import DECORR_BORDER_PX, build_scene_grid
 from emulynx.images.science_and_difference import _SCIENCE_DIFF_CACHE_PRODUCT
 from emulynx.pipeline_emulator import PipelineEmulator
-from emulynx.sampler import KeyedSampler
+from emulynx.sampler import KeyedSampler, sky_to_tangent, tangent_to_sky
 from emulynx.stages import PSFStage, SceneStage, Stage, StaticLightStage
 from emulynx.workspace import VisitContext, Workspace
 
@@ -555,3 +560,491 @@ def test_pipeline_emulator_wires_private_scene_cache_and_on_demand_outputs(
     assert len(captured) == 2
     assert captured[0] == (None, None, None)
     _assert_planes_aligned(*captured[1], expected_border_px=17 + DECORR_BORDER_PX)
+
+
+def _make_gaussian_galaxy_light(
+    grid: SceneGrid,
+    *,
+    sigma_arcsec: float,
+    peak_njy: float,
+    center_arcsec: tuple[float, float] = (0.0, 0.0),
+    band: str = "r",
+) -> FakeStaticLightPlane:
+    """Build a smooth 2D Gaussian ``FakeStaticLightPlane`` in oversampled units."""
+    x_ov = (grid.origin_i + np.arange(grid.nx, dtype=np.float64)) * grid.pixel_scale - center_arcsec[0]
+    y_ov = (grid.origin_j + np.arange(grid.ny, dtype=np.float64)) * grid.pixel_scale - center_arcsec[1]
+    xx, yy = np.meshgrid(x_ov, y_ov, indexing="xy")
+    amp_ov = peak_njy / float(grid.oversampling * grid.oversampling)
+    gal = amp_ov * np.exp(-0.5 * (xx * xx + yy * yy) / (sigma_arcsec * sigma_arcsec))
+    return FakeStaticLightPlane(grid, {band: gal})
+
+
+def _zero_science_unit_noise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Zero only the ``Normal(0, 1)`` draw in ``_science`` while preserving variance metadata."""
+    monkeypatch.setattr(
+        _science_mod,
+        "_draw_visit_unit_noise_grid",
+        lambda *args, **kwargs: np.zeros(kwargs["rel_i_2d"].shape, dtype=np.float64),
+    )
+
+
+def _make_perfect_template_for_visit(
+    work: Workspace,
+    run_stage_in_workspace: Callable[..., None],
+    obs_idx: int,
+) -> Template:
+    """Build a north-up ``PerfectTemplates`` product for ``obs_idx``."""
+    obs = work.survey_info.obstable
+    raw_ps = obs["pixel_scale"]
+    ps = float(raw_ps) if isinstance(raw_ps, int | float | np.floating) else float(raw_ps.iloc[obs_idx])
+    vc = VisitContext(
+        obs_idx=obs_idx,
+        mjd=float(obs["time"].iloc[obs_idx]),
+        filter=str(obs["filter"].iloc[obs_idx]),
+        pixel_scale=ps,
+        rotation=0.0,
+        psf_sigma=None,
+        sigma_f=None,
+    )
+    work._set_visit(vc)
+    run_stage_in_workspace(work, PerfectTemplates(), stage_idx=2)
+    with work._stage_scope(4, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}):
+        tmpl = work["template"]
+    assert isinstance(tmpl, Template)
+    return tmpl
+
+
+@pytest.mark.parametrize(("rotation_deg", "max_rel_tol"), [(0.0, 1e-3), (35.0, 5e-3)])
+def test_static_galaxy_noise_free_subtraction_aligned_and_rotated(
+    monkeypatch: pytest.MonkeyPatch,
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+    rotation_deg: float,
+    max_rel_tol: float,
+) -> None:
+    """Noise-free static galaxy subtracts to ``< 0.1%`` aligned and ``< 0.5%`` at ``35 deg``."""
+    _zero_science_unit_noise(monkeypatch)
+    obs = _make_pixel_obstable(
+        ra=[180.0, 180.0],
+        dec=[0.0, 0.0],
+        seeing=[0.8, 1.1],
+        times=[60000.0, 60001.0],
+        rotation=[0.0, rotation_deg],
+        zp=1.0,
+        sky_bg_e=100.0,
+        read_noise=0.0,
+        dark_current=0.0,
+    )
+    info = make_survey_from_obstable(obs)
+    comp = _make_scene_components(
+        make_nested_frame,
+        comp_row,
+        obs_dict,
+        obs_list=[obs_dict(obs_idx=0, mjd=60000.0, flux=0.0, band="r")],
+    )
+    grid = build_scene_grid(comp, info, image_cutout_size=51)
+    galaxy = _make_gaussian_galaxy_light(grid, sigma_arcsec=1.0, peak_njy=1e5)
+    psf_model = GaussianPSFModel(obs)
+    work = _seed_scene(
+        make_workspace, run_stage_in_workspace, info, comp, psf_model=psf_model, static_light=galaxy
+    )
+    tmpl = _make_perfect_template_for_visit(work, run_stage_in_workspace, obs_idx=0)
+    sci, wtmpl, diff = _run_visit_pipeline(
+        work,
+        run_stage_in_workspace,
+        ScienceAndDifference(astrometric_error=0.0, flux_scale_error=0.0, do_decorrelation=False),
+        1,
+        template_override=tmpl,
+        rotation=rotation_deg,
+    )
+    _assert_planes_aligned(sci, wtmpl, diff, expected_border_px=17)
+    assert sci is not None and wtmpl is not None and diff is not None
+    assert sci.variance is not None and sci.bg_variance == pytest.approx(100.0)
+    assert float(np.max(sci.variance)) > 1e4
+    sl_j, sl_i = diff.valid_slices
+    peak_sci = float(np.max(sci.data[sl_j, sl_i]))
+    max_abs_diff = float(np.max(np.abs(diff.data[sl_j, sl_i])))
+    assert max_abs_diff / peak_sci < max_rel_tol
+
+
+def test_warped_template_variance_bright_core_non_negative_and_perfect_zero(
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+) -> None:
+    """Bright-core rotated coadd variance stays ``>= 0`` with exact bg; ``PerfectTemplates`` gives zero."""
+    obs = _make_pixel_obstable(
+        ra=[180.0, 180.0],
+        dec=[0.0, 0.0],
+        seeing=[0.8, 0.9],
+        times=[60000.0, 60001.0],
+        rotation=[0.0, 35.0],
+        zp=1.0,
+        sky_bg_e=100.0,
+        read_noise=0.0,
+        dark_current=0.0,
+    )
+    info = make_survey_from_obstable(obs)
+    comp = _make_scene_components(
+        make_nested_frame,
+        comp_row,
+        obs_dict,
+        obs_list=[obs_dict(obs_idx=0, mjd=60000.0, flux=0.0, band="r")],
+    )
+    grid = build_scene_grid(comp, info, image_cutout_size=51)
+    bright_core = _make_gaussian_galaxy_light(grid, sigma_arcsec=0.25, peak_njy=1e6)
+    stage = ScienceAndDifference(do_decorrelation=True)
+
+    work_coadd = _seed_scene(make_workspace, run_stage_in_workspace, info, comp, static_light=bright_core)
+    sci, wtmpl, diff = _run_visit_pipeline(
+        work_coadd,
+        run_stage_in_workspace,
+        stage,
+        1,
+        template_stage=CoaddTemplates(min_visits=1),
+        rotation=35.0,
+    )
+    _assert_planes_aligned(sci, wtmpl, diff, expected_border_px=17 + DECORR_BORDER_PX)
+    with work_coadd._stage_scope(
+        4, Stage(), reads=frozenset({"template"}), writes=frozenset(), nested_specs={}
+    ):
+        coadd_tmpl = work_coadd["template"]
+    assert isinstance(coadd_tmpl, Template) and coadd_tmpl.mean_variance > 0.0
+    assert wtmpl is not None and wtmpl.variance is not None
+    assert wtmpl.bg_variance == pytest.approx(coadd_tmpl.mean_variance, rel=1e-12)
+    assert float(np.max(wtmpl.variance)) > 10.0 * coadd_tmpl.mean_variance
+    yy, xx = np.indices(wtmpl.shape)
+    ra_px, dec_px = wtmpl.pixel_to_sky(xx, yy)
+    xe, yn = sky_to_tangent(ra_px, dec_px, grid.ra0, grid.dec0)
+    bg_mask = np.hypot(xe, yn) > 4.0
+    assert int(np.sum(bg_mask)) > 100
+    np.testing.assert_allclose(wtmpl.variance[bg_mask], coadd_tmpl.mean_variance, rtol=1e-12, atol=0.0)
+
+    work_perf = _seed_scene(make_workspace, run_stage_in_workspace, info, comp, static_light=bright_core)
+    sci_p, wtmpl_p, diff_p = _run_visit_pipeline(
+        work_perf,
+        run_stage_in_workspace,
+        stage,
+        1,
+        template_stage=PerfectTemplates(),
+        rotation=35.0,
+    )
+    _assert_planes_aligned(sci_p, wtmpl_p, diff_p, expected_border_px=17 + DECORR_BORDER_PX)
+    assert sci_p is not None and wtmpl_p is not None and diff_p is not None
+    assert sci_p.variance is not None and wtmpl_p.variance is not None and diff_p.variance is not None
+    np.testing.assert_array_equal(wtmpl_p.variance, 0.0)
+    np.testing.assert_array_equal(diff_p.variance, sci_p.variance)
+    assert wtmpl_p.bg_variance == 0.0
+    assert diff_p.bg_variance == sci_p.bg_variance
+
+
+def test_astrometric_and_flux_scale_error_signs(
+    monkeypatch: pytest.MonkeyPatch,
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+) -> None:
+    """Astrometric offsets shift transient by ``+err_sci`` and galaxy dipole by ``err_sci - err_tmpl``."""
+    _zero_science_unit_noise(monkeypatch)
+    obs = _make_pixel_obstable(
+        ra=[180.0, 180.0],
+        dec=[0.0, 0.0],
+        seeing=[0.8, 1.0],
+        times=[60000.0, 60001.0],
+        rotation=[0.0, 0.0],
+        zp=1.0,
+        sky_bg_e=100.0,
+        read_noise=0.0,
+        dark_current=0.0,
+    )
+    info = make_survey_from_obstable(obs)
+    gal_e, gal_n = -2.5, 2.0
+    tr_e, tr_n = 2.5, -2.0
+    gal_ra, gal_dec = tangent_to_sky(gal_e, gal_n, 180.0, 0.0)
+    tr_ra, tr_dec = tangent_to_sky(tr_e, tr_n, 180.0, 0.0)
+    nf = make_nested_frame(
+        [
+            comp_row(
+                row_id=0,
+                ra=float(gal_ra),
+                dec=float(gal_dec),
+                lc=[obs_dict(obs_idx=0, mjd=60000.0, flux=0.0, band="r")],
+            ),
+            comp_row(
+                row_id=1,
+                ra=float(tr_ra),
+                dec=float(tr_dec),
+                lc=[obs_dict(obs_idx=1, mjd=60001.0, flux=5e4, band="r")],
+            ),
+        ]
+    )
+    comp = build_component_table({"SNIa": nf}, survey_idx=0)
+    grid = build_scene_grid(comp, info, image_cutout_size=51)
+    gal_off_e, gal_off_n = sky_to_tangent(float(gal_ra), float(gal_dec), grid.ra0, grid.dec0)
+    tr_off_e, tr_off_n = sky_to_tangent(float(tr_ra), float(tr_dec), grid.ra0, grid.dec0)
+    galaxy = _make_gaussian_galaxy_light(
+        grid,
+        sigma_arcsec=0.5,
+        peak_njy=1e5,
+        center_arcsec=(float(gal_off_e), float(gal_off_n)),
+    )
+    work = _seed_scene(
+        make_workspace,
+        run_stage_in_workspace,
+        info,
+        comp,
+        psf_model=GaussianPSFModel(obs),
+        static_light=galaxy,
+        seed=7,
+    )
+    base_tmpl = _make_perfect_template_for_visit(work, run_stage_in_workspace, obs_idx=0)
+    err_tmpl = (-0.25, 0.20)
+    shifted_tmpl = Template(
+        image=base_tmpl.image,
+        psf=base_tmpl.psf,
+        mean_variance=0.0,
+        err_tmpl=err_tmpl,
+        obs_indices=base_tmpl.obs_indices,
+        weights=base_tmpl.weights,
+    )
+    sci_a, wt_a, diff_a = _run_visit_pipeline(
+        work,
+        run_stage_in_workspace,
+        ScienceAndDifference(astrometric_error=0.15, flux_scale_error=0.0),
+        1,
+        template_override=shifted_tmpl,
+    )
+    _assert_planes_aligned(sci_a, wt_a, diff_a, expected_border_px=17)
+    assert sci_a is not None and diff_a is not None
+    raw_err_sci = draw_astrometric_error(
+        work.sampler, 1, grid.ra0, grid.dec0, pixel_scale=0.2, astrometric_error=0.15
+    )
+    err_sci = (float(raw_err_sci[0]), float(raw_err_sci[1]))
+    assert abs(err_sci[0]) > 0.05 and abs(err_sci[1]) > 0.05
+
+    yy, xx = np.indices(diff_a.shape)
+    ra_px, dec_px = diff_a.pixel_to_sky(xx, yy)
+    xe, yn = sky_to_tangent(ra_px, dec_px, grid.ra0, grid.dec0)
+
+    tr_mask = np.hypot(xe - float(tr_off_e), yn - float(tr_off_n)) < 1.5
+    tr_flux = float(np.sum(diff_a.data[tr_mask]))
+    tr_ce = float(np.sum(diff_a.data[tr_mask] * xe[tr_mask])) / tr_flux
+    tr_cn = float(np.sum(diff_a.data[tr_mask] * yn[tr_mask])) / tr_flux
+    assert tr_ce == pytest.approx(float(tr_off_e) + err_sci[0], abs=0.01)
+    assert tr_cn == pytest.approx(float(tr_off_n) + err_sci[1], abs=0.01)
+
+    dx_g = xe - float(gal_off_e)
+    dy_g = yn - float(gal_off_n)
+    gal_mask = np.hypot(dx_g, dy_g) < 3.0
+    gal_sum = float(np.sum(sci_a.data[gal_mask]))
+    dipole_e = float(np.sum(diff_a.data[gal_mask] * dx_g[gal_mask])) / gal_sum
+    dipole_n = float(np.sum(diff_a.data[gal_mask] * dy_g[gal_mask])) / gal_sum
+    assert dipole_e == pytest.approx(err_sci[0] - err_tmpl[0], abs=0.01)
+    assert dipole_n == pytest.approx(err_sci[1] - err_tmpl[1], abs=0.01)
+
+    # Flux-scale error multiplies the subtracted template by the keyed draw.
+    comp_gal = _make_scene_components(
+        make_nested_frame,
+        comp_row,
+        obs_dict,
+        obs_list=[obs_dict(obs_idx=0, mjd=60000.0, flux=0.0, band="r")],
+    )
+    grid_g = build_scene_grid(comp_gal, info, image_cutout_size=51)
+    work_f = _seed_scene(
+        make_workspace,
+        run_stage_in_workspace,
+        info,
+        comp_gal,
+        psf_model=GaussianPSFModel(obs),
+        static_light=_make_gaussian_galaxy_light(grid_g, sigma_arcsec=1.0, peak_njy=1e5),
+        seed=7,
+    )
+    tmpl_f = _make_perfect_template_for_visit(work_f, run_stage_in_workspace, obs_idx=0)
+    sci_f, wt_f, diff_f = _run_visit_pipeline(
+        work_f,
+        run_stage_in_workspace,
+        ScienceAndDifference(astrometric_error=0.0, flux_scale_error=0.05),
+        1,
+        template_override=tmpl_f,
+    )
+    _assert_planes_aligned(sci_f, wt_f, diff_f, expected_border_px=17)
+    assert sci_f is not None and diff_f is not None
+    expected_scale = float(
+        draw_flux_scale_error(
+            work_f.sampler, 1, grid_g.ra0, grid_g.dec0, pixel_scale=0.2, flux_scale_error=0.05
+        )
+    )
+    assert abs(expected_scale - 1.0) > 0.02
+    sl_j, sl_i = diff_f.valid_slices
+    peak_sci_f = float(np.max(sci_f.data[sl_j, sl_i]))
+    np.testing.assert_allclose(
+        diff_f.data[sl_j, sl_i],
+        (1.0 - expected_scale) * sci_f.data[sl_j, sl_i],
+        rtol=1e-2,
+        atol=1e-3 * peak_sci_f,
+    )
+
+
+def test_anisotropic_and_match_estimated_psf_consistency(
+    monkeypatch: pytest.MonkeyPatch,
+    make_workspace: Callable[..., Workspace],
+    run_stage_in_workspace: Callable[..., None],
+    make_nested_frame: Callable[..., Any],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+) -> None:
+    """Dipole PSFs rotate cleanly, ``match_estimated_psf`` picks the right pair, Gaussians skip rotation."""
+    _zero_science_unit_noise(monkeypatch)
+    for rot_deg, max_tol in ((30.0, 5e-3), (90.0, 1e-3)):
+        obs = _make_pixel_obstable(
+            ra=[180.0, 180.0],
+            dec=[0.0, 0.0],
+            seeing=[0.8, 0.8],
+            times=[60000.0, 60001.0],
+            rotation=[0.0, rot_deg],
+            zp=1.0,
+            sky_bg_e=100.0,
+            read_noise=0.0,
+            dark_current=0.0,
+        )
+        info = make_survey_from_obstable(obs)
+        comp = _make_scene_components(
+            make_nested_frame,
+            comp_row,
+            obs_dict,
+            obs_list=[obs_dict(obs_idx=0, mjd=60000.0, flux=0.0, band="r")],
+        )
+        dipole = DipolePSFModel(
+            obs,
+            sigma_arcsec=0.35,
+            lobe_offset_arcsec=0.45,
+            lobe_amp=0.25,
+            neg_ring_amp=0.04,
+            fixed_half_width=12,
+        )
+        grid = build_scene_grid(
+            comp, info, image_cutout_size=51, extra_psf_support_px=dipole.max_native_support_half_width() or 0
+        )
+        galaxy = _make_gaussian_galaxy_light(grid, sigma_arcsec=1.0, peak_njy=1e5)
+        work = _seed_scene(
+            make_workspace, run_stage_in_workspace, info, comp, psf_model=dipole, static_light=galaxy
+        )
+        tmpl = _make_perfect_template_for_visit(work, run_stage_in_workspace, obs_idx=0)
+        assert float(np.min(tmpl.psf.kernel)) < 0.0
+        sci, wtmpl, diff = _run_visit_pipeline(
+            work, run_stage_in_workspace, ScienceAndDifference(), 1, template_override=tmpl, rotation=rot_deg
+        )
+        _assert_planes_aligned(sci, wtmpl, diff, expected_border_px=17)
+        assert sci is not None and diff is not None
+        sl_j, sl_i = diff.valid_slices
+        assert float(np.max(np.abs(diff.data[sl_j, sl_i]))) / float(np.max(sci.data[sl_j, sl_i])) < max_tol
+
+    obs_dual = _make_pixel_obstable(
+        ra=[180.0, 180.0],
+        dec=[0.0, 0.0],
+        seeing=[0.8, 0.8],
+        times=[60000.0, 60001.0],
+        rotation=[0.0, 30.0],
+        zp=1.0,
+        sky_bg_e=100.0,
+        read_noise=0.0,
+        dark_current=0.0,
+    )
+    info_dual = make_survey_from_obstable(obs_dual)
+    comp_dual = _make_scene_components(
+        make_nested_frame,
+        comp_row,
+        obs_dict,
+        obs_list=[obs_dict(obs_idx=0, mjd=60000.0, flux=0.0, band="r")],
+    )
+    true_psf = DipolePSFModel(
+        obs_dual,
+        sigma_arcsec=0.30,
+        lobe_offset_arcsec=0.45,
+        lobe_amp=0.30,
+        neg_ring_amp=0.05,
+        fixed_half_width=12,
+    )
+    est_psf = EllipticalPSFModel(obs_dual, sigma_x_arcsec=0.22, sigma_y_arcsec=0.55, fixed_half_width=12)
+    dual_psf = NoisyEstimatedPSFModel(true_psf, est_psf)
+    assert dual_psf.max_native_support_half_width() == 12
+    grid_dual = build_scene_grid(
+        comp_dual,
+        info_dual,
+        image_cutout_size=51,
+        extra_psf_support_px=dual_psf.max_native_support_half_width() or 0,
+    )
+    work_dual = _seed_scene(
+        make_workspace,
+        run_stage_in_workspace,
+        info_dual,
+        comp_dual,
+        psf_model=dual_psf,
+        static_light=_make_gaussian_galaxy_light(grid_dual, sigma_arcsec=1.0, peak_njy=1e5),
+    )
+    tmpl_dual = _make_perfect_template_for_visit(work_dual, run_stage_in_workspace, obs_idx=0)
+    assert tmpl_dual.true_psf is not None
+    sci_true, wt_true, diff_true = _run_visit_pipeline(
+        work_dual,
+        run_stage_in_workspace,
+        ScienceAndDifference(match_estimated_psf=False),
+        1,
+        template_override=tmpl_dual,
+        rotation=30.0,
+    )
+    sci_est, wt_est, diff_est = _run_visit_pipeline(
+        work_dual,
+        run_stage_in_workspace,
+        ScienceAndDifference(match_estimated_psf=True),
+        1,
+        template_override=tmpl_dual,
+        rotation=30.0,
+    )
+    _assert_planes_aligned(sci_true, wt_true, diff_true, expected_border_px=17)
+    _assert_planes_aligned(sci_est, wt_est, diff_est, expected_border_px=17)
+    assert sci_true is not None and diff_true is not None and sci_est is not None and diff_est is not None
+    sl_j, sl_i = diff_true.valid_slices
+    res_true = float(np.max(np.abs(diff_true.data[sl_j, sl_i]))) / float(np.max(sci_true.data[sl_j, sl_i]))
+    res_est = float(np.max(np.abs(diff_est.data[sl_j, sl_i]))) / float(np.max(sci_est.data[sl_j, sl_i]))
+    assert res_true < 5e-3
+    assert res_est > 10.0 * res_true
+
+    def _forbid_rotate(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("rotate_psf_kernel must not be invoked for isotropic GaussianPSFModel")
+
+    monkeypatch.setattr(_sci_stage_mod, "rotate_psf_kernel", _forbid_rotate)
+    obs_iso = _make_pixel_obstable(
+        ra=[180.0, 180.0],
+        dec=[0.0, 0.0],
+        seeing=[0.8, 1.1],
+        times=[60000.0, 60001.0],
+        rotation=[0.0, 37.0],
+    )
+    info_iso = make_survey_from_obstable(obs_iso)
+    comp_iso = _make_scene_components(
+        make_nested_frame,
+        comp_row,
+        obs_dict,
+        obs_list=[obs_dict(obs_idx=0, mjd=60000.0, flux=0.0, band="r")],
+    )
+    grid_iso = build_scene_grid(comp_iso, info_iso, image_cutout_size=51)
+    work_iso = _seed_scene(
+        make_workspace,
+        run_stage_in_workspace,
+        info_iso,
+        comp_iso,
+        psf_model=GaussianPSFModel(obs_iso),
+        static_light=_make_gaussian_galaxy_light(grid_iso, sigma_arcsec=1.0, peak_njy=1e5),
+    )
+    tmpl_iso = _make_perfect_template_for_visit(work_iso, run_stage_in_workspace, obs_idx=0)
+    sci_iso, wt_iso, diff_iso = _run_visit_pipeline(
+        work_iso, run_stage_in_workspace, ScienceAndDifference(), 1, template_override=tmpl_iso, rotation=37.0
+    )
+    _assert_planes_aligned(sci_iso, wt_iso, diff_iso, expected_border_px=17)
