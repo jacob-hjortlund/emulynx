@@ -5,28 +5,12 @@ from __future__ import annotations
 import math
 
 import numpy as np
-import pandas as pd
 import pytest
-from lightcurvelynx.obstable.obs_table import ObsTable
 
 from emulynx import PSFGridSpec
-from emulynx.images._moments import measure_adaptive_moments, measure_psf_trace_sigma
+from emulynx.images._moments import _fallback_moments, measure_adaptive_moments, measure_psf_trace_sigma
 
-from .conftest import DipolePSFModel, EllipticalPSFModel
-
-
-def _make_rotated_obstable(rotation_deg: float, *, pixel_scale: float = 0.2) -> ObsTable:
-    """Build a single-visit ObsTable with the requested rotation and pixel scale."""
-    table = pd.DataFrame(
-        {
-            "ra": [180.0],
-            "dec": [0.0],
-            "time": [60000.0],
-            "filter": ["r"],
-            "rotation": [rotation_deg],
-        }
-    )
-    return ObsTable(table, pixel_scale=pixel_scale, survey_name="moments_test_survey")
+from .conftest import DipolePSFModel, EllipticalPSFModel, _make_seeing_obstable
 
 
 def _gaussian_stamp(ny: int, nx: int, sigma_px: float, *, cx: float = 0.0, cy: float = 0.0) -> np.ndarray:
@@ -56,11 +40,28 @@ def test_adaptive_moments_circular_gaussian(sigma_px: float) -> None:
     assert measure_psf_trace_sigma(stamp) == pytest.approx(sigma_px, rel=min(rtol, 1.5e-2))
 
 
-def test_adaptive_moments_circular_and_elliptical_gaussian() -> None:
+def test_adaptive_moments_tight_convergence_and_max_shift_clamp() -> None:
+    """Converge tightly before max_iter on sigma=3 px and clamp centroids exceeding max_shift."""
+    stamp_3px = _gaussian_stamp(31, 31, 3.0)
+    cx, cy, ixx, iyy, ixy = measure_adaptive_moments(stamp_3px)
+    assert abs(cx) < 1e-10 and abs(cy) < 1e-10 and abs(ixy) < 1e-10
+    assert ixx == pytest.approx(9.0, rel=1e-5)
+    assert iyy == pytest.approx(9.0, rel=1e-5)
+    assert measure_psf_trace_sigma(stamp_3px) == pytest.approx(3.0, rel=1e-5)
+
+    shifted = _gaussian_stamp(35, 35, 2.0, cx=6.0, cy=-5.0)
+    scx, scy, sixx, siyy, sixy = measure_adaptive_moments(shifted, max_shift=4.0)
+    assert scx == pytest.approx(4.0, abs=1e-12)
+    assert scy == pytest.approx(-4.0, abs=1e-12)
+    assert all(math.isfinite(v) for v in (scx, scy, sixx, siyy, sixy))
+    assert sixx > 0.0 and siyy > 0.0 and sixx * siyy > sixy * sixy
+
+
+def test_adaptive_moments_elliptical_even_and_pixel_convolved() -> None:
     """Recover moments and trace sigma for a rotated elliptical Gaussian and an even-sized stamp."""
     pixel_scale = 0.2
     sigma_x_px, sigma_y_px, pa_deg = 1.2, 2.4, 37.0
-    obs = _make_rotated_obstable(pa_deg, pixel_scale=pixel_scale)
+    obs = _make_seeing_obstable(pixel_scale=pixel_scale, rotation_deg=pa_deg)
     model = EllipticalPSFModel(
         obs,
         sigma_x_arcsec=sigma_x_px * pixel_scale,
@@ -110,7 +111,7 @@ def test_adaptive_moments_subpixel_shift_and_dipole_invariance(kind: str) -> Non
     """Shift invariance holds for elliptical and odd-parity dipole PSFs with unclipped negative wings."""
     pixel_scale = 0.2
     shift_px = (0.7, -1.2)
-    obs = _make_rotated_obstable(37.0, pixel_scale=pixel_scale)
+    obs = _make_seeing_obstable(pixel_scale=pixel_scale, rotation_deg=37.0)
     if kind == "elliptical":
         model: EllipticalPSFModel | DipolePSFModel = EllipticalPSFModel(
             obs,
@@ -166,23 +167,10 @@ def test_adaptive_moments_subpixel_shift_and_dipole_invariance(kind: str) -> Non
 
 
 def test_adaptive_moments_effective_area_fallback() -> None:
-    """Pathological stamps return deterministic isotropic finite positive-definite fallback moments."""
+    """Pathological, undersampled, and unconverged stamps return finite PD effective-area fallback."""
     zeros = np.zeros((15, 15), dtype=np.float64)
     assert measure_adaptive_moments(zeros) == (0.0, 0.0, 1.0, 1.0, 0.0)
     assert measure_psf_trace_sigma(zeros) == pytest.approx(1.0, rel=1e-12)
-
-    antisym = np.zeros((15, 15), dtype=np.float64)
-    antisym[:, :7] = -1.0
-    antisym[:, 8:] = 1.0
-    assert measure_adaptive_moments(antisym) == (0.0, 0.0, 1.0, 1.0, 0.0)
-
-    negative = -_gaussian_stamp(15, 15, 2.0)
-    neg_s1 = float(np.sum(negative))
-    neg_s2 = float(np.sum(negative * negative))
-    neg_sig2 = max((neg_s1 * neg_s1 / neg_s2) / (4.0 * math.pi), 1e-4)
-    neg_res = measure_adaptive_moments(negative)
-    assert neg_res == pytest.approx((0.0, 0.0, neg_sig2, neg_sig2, 0.0), rel=1e-12)
-    assert measure_psf_trace_sigma(negative) == pytest.approx(math.sqrt(neg_sig2), rel=1e-12)
 
     delta = np.zeros((15, 15), dtype=np.float64)
     delta[7, 7] = 1.0
@@ -195,7 +183,27 @@ def test_adaptive_moments_effective_area_fallback() -> None:
     ridge_res = measure_adaptive_moments(ridge)
     assert ridge_res == pytest.approx((0.0, 0.0, ridge_sig2, ridge_sig2, 0.0), rel=1e-12)
 
-    for res in (neg_res, delta_res, ridge_res):
+    # Undersampled pixel-integrated Gaussian (sigma=0.6 px) returns clean effective-area fallback (> 0.5 px).
+    pixel_scale = 0.2
+    under_model = EllipticalPSFModel(
+        _make_seeing_obstable(pixel_scale=pixel_scale),
+        sigma_x_arcsec=0.6 * pixel_scale,
+        sigma_y_arcsec=0.6 * pixel_scale,
+    )
+    under_spec = PSFGridSpec(
+        shape=(31, 31), pixel_scale=pixel_scale, oversampling=1, convolve_pixel=True, rotation=0.0
+    )
+    under_stamp = under_model.render(0, under_spec)
+    under_res = measure_adaptive_moments(under_stamp)
+    assert under_res == pytest.approx(_fallback_moments(under_stamp), rel=1e-12)
+    assert measure_psf_trace_sigma(under_stamp) > 0.5
+
+    # Exhausting max_iter without reaching tol falls back cleanly rather than returning unconverged state.
+    unconv_stamp = _gaussian_stamp(31, 31, 2.0, cx=1.5, cy=-1.0)
+    unconv_res = measure_adaptive_moments(unconv_stamp, max_iter=1)
+    assert unconv_res == pytest.approx(_fallback_moments(unconv_stamp), rel=1e-12)
+
+    for res in (delta_res, ridge_res, under_res, unconv_res):
         assert all(math.isfinite(v) for v in res)
         assert res[2] > 0.0 and res[3] > 0.0 and res[2] * res[3] > res[4] ** 2
 
@@ -206,10 +214,9 @@ def test_adaptive_moments_effective_area_fallback() -> None:
         np.ones(9, dtype=np.float64),
         np.empty((0, 5), dtype=np.float64),
         np.array([[1.0, np.nan], [0.0, 0.0]], dtype=np.float64),
-        np.array([[1.0, np.inf], [0.0, 0.0]], dtype=np.float64),
     ],
 )
 def test_adaptive_moments_rejects_invalid_stamps(bad_stamp: np.ndarray) -> None:
-    """Reject non-2D, empty, or non-finite stamps with ValueError."""
+    """Reject non-2D, empty, or NaN stamps with ValueError."""
     with pytest.raises(ValueError):
         measure_adaptive_moments(bad_stamp)

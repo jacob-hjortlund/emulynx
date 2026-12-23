@@ -28,20 +28,24 @@ def _fallback_moments(stamp: NDArray[np.float64]) -> tuple[float, float, float, 
 def measure_adaptive_moments(
     stamp: NDArray[np.float64],
     *,
-    max_iter: int = 30,
+    max_iter: int = 100,
     tol: float = 1e-5,
     max_shift: float = 4.0,
 ) -> tuple[float, float, float, float, float]:
     """Measure damped iterative Gaussian-weighted adaptive moments on a 2D stamp.
 
-    Uses a unit-peak elliptical Gaussian weight iteratively matched to the stamp
+    Uses a unit-peak elliptical Gaussian weight seeded isotropically from the stamp's
+    effective-area variance ``(sum(I)**2 / sum(I**2)) / (4 * pi)`` (clamped to
+    ``[1.0, max(4.0, 0.25 * min(ny, nx)**2)]``, defaulting to ``4.0`` when
+    ``sum(I) <= 0`` or ``sum(I**2) <= 0``) and iteratively matched to the stamp
     covariance with 0.5 damping on both centroid and second-moment updates (factor-of-2
     correction matching Hirata-Seljak / ``SdssShape`` for a Gaussian signal). Signed
     negative pixels (such as empirical PSF wings) are preserved without clipping.
 
-    If the weighted sum becomes non-positive or non-finite, or the covariance collapses
-    or loses strict positive-definiteness (``ixx * iyy <= (1 + 1e-6) * ixy**2``),
-    returns a deterministic isotropic fallback ``(0.0, 0.0, sig2, sig2, 0.0)`` with
+    If the weighted sum becomes non-positive or non-finite, the covariance collapses
+    or loses strict positive-definiteness (``ixx * iyy <= (1 + 1e-6) * ixy**2``), or
+    iteration exhausts ``max_iter`` without reaching ``tol``, returns a deterministic
+    isotropic fallback ``(0.0, 0.0, sig2, sig2, 0.0)`` with
     ``sig2 = max((sum(I)**2 / sum(I**2)) / (4 * pi), 1e-4)`` (or ``1.0`` when
     ``sum(I**2) == 0`` or ``sum(I) == 0``).
 
@@ -50,7 +54,7 @@ def measure_adaptive_moments(
     stamp : numpy.ndarray of float64
         Non-empty finite 2D image stamp of shape ``(ny, nx)``. Signed values are
         preserved unclipped.
-    max_iter : int, default 30
+    max_iter : int, default 100
         Maximum number of damped adaptive-moment iterations.
     tol : float, default 1e-5
         Early-stopping tolerance on the maximum absolute centroid shift [px] and
@@ -84,15 +88,17 @@ def measure_adaptive_moments(
 
     cx = 0.0
     cy = 0.0
-    mxx = 4.0
-    myy = 4.0
+    s1 = float(np.sum(arr))
+    s2 = float(np.sum(arr * arr))
+    init_var = (s1 * s1 / s2) / (4.0 * math.pi) if s1 > 0.0 and s2 > 0.0 else 4.0
+    if not math.isfinite(init_var):
+        init_var = 4.0
+    mxx = myy = min(max(init_var, 1.0), max(4.0, 0.25 * (min(ny, nx) ** 2)))
     mxy = 0.0
+    det = mxx * myy
     shift_limit = min(0.5 * min(ny, nx), max_shift)
 
     for _ in range(max_iter):
-        det = mxx * myy - mxy * mxy
-        if det <= _MIN_DET or mxx <= 0.0 or myy <= 0.0:
-            return _fallback_moments(arr)
         inv_det = 1.0 / det
         inv_xx = myy * inv_det
         inv_yy = mxx * inv_det
@@ -128,9 +134,7 @@ def measure_adaptive_moments(
 
         det_new = mxx_new * myy_new - mxy_new * mxy_new
         if not (
-            math.isfinite(cx_new)
-            and math.isfinite(cy_new)
-            and math.isfinite(det_new)
+            math.isfinite(det_new)
             and mxx_new > 0.0
             and myy_new > 0.0
             and det_new > _MIN_DET
@@ -145,11 +149,11 @@ def measure_adaptive_moments(
             abs(myy_new - myy) / myy,
             abs(mxy_new - mxy) / math.sqrt(mxx * myy),
         )
-        cx, cy, mxx, myy, mxy = cx_new, cy_new, mxx_new, myy_new, mxy_new
+        cx, cy, mxx, myy, mxy, det = cx_new, cy_new, mxx_new, myy_new, mxy_new, det_new
         if delta < tol:
-            break
+            return (cx, cy, mxx, myy, mxy)
 
-    return (cx, cy, mxx, myy, mxy)
+    return _fallback_moments(arr)
 
 
 def measure_psf_trace_sigma(kernel: NDArray[np.float64]) -> float:

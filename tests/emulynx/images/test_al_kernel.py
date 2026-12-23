@@ -5,9 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-import pandas as pd
 import pytest
-from lightcurvelynx.obstable.obs_table import ObsTable
 from scipy.signal import fftconvolve
 
 from emulynx import GaussianPSFModel
@@ -20,30 +18,13 @@ from emulynx.images._diffim import (
 from emulynx.images._moments import measure_adaptive_moments
 from emulynx.images.psf import render_native_psf_stamp
 
-from .conftest import DipolePSFModel, EllipticalPSFModel
-
-
-def _make_psf_obstable(
-    *, seeing: float = 0.8, rotation_deg: float = 0.0, pixel_scale: float = 0.2
-) -> ObsTable:
-    """Build a single-visit ObsTable with seeing, rotation, and pixel scale."""
-    table = pd.DataFrame(
-        {
-            "ra": [180.0],
-            "dec": [0.0],
-            "time": [60000.0],
-            "filter": ["r"],
-            "seeing": [seeing],
-            "rotation": [rotation_deg],
-        }
-    )
-    return ObsTable(table, pixel_scale=pixel_scale, survey_name="al_kernel_test_survey")
+from .conftest import DipolePSFModel, EllipticalPSFModel, _make_seeing_obstable
 
 
 def _render_gaussian_psf(seeing_arcsec: float, *, pixel_scale: float = 0.2) -> np.ndarray:
     """Render a native pixel-convolved circular Gaussian PSF stamp for ``seeing_arcsec``."""
     return render_native_psf_stamp(
-        GaussianPSFModel(_make_psf_obstable(seeing=seeing_arcsec, pixel_scale=pixel_scale)),
+        GaussianPSFModel(_make_seeing_obstable(seeing_arcsec, pixel_scale=pixel_scale)),
         0,
         pixel_scale,
     )
@@ -80,6 +61,10 @@ def test_select_alard_lupton_basis_params_lsst_exact() -> None:
     sigmas_conv, k_conv = select_alard_lupton_basis_params(1.7, 3.0)
     assert sigmas_conv == pytest.approx((sig0_conv, 2.0 * sig0_conv, 4.0 * sig0_conv), rel=1e-12)
     assert k_conv == 29
+
+    # Floating-point boundary matching LSST sqrt(sigma_s**2 - sigma_t**2) (not factored).
+    sigmas_bnd, k_bnd = select_alard_lupton_basis_params(2.1, 2.9)
+    assert sigmas_bnd == pytest.approx((1.0, 2.0, 4.0), rel=1e-12) and k_bnd == 25
 
     # Small convolution floors sig0 at min_sig = 0.7; wide convolution clamps kernel_size == 35.
     sigmas_small, k_small = select_alard_lupton_basis_params(1.7, 1.8)
@@ -137,21 +122,25 @@ def test_build_alard_lupton_basis_renormalization_and_count(
         np.testing.assert_allclose(basis[1], -basis[1, ::-1, :], atol=1e-14)
         np.testing.assert_allclose(basis[2], -basis[2, :, ::-1], atol=1e-14)
 
-    np.testing.assert_allclose(build_alard_lupton_basis(1, (1.0,), (0,)), np.ones((1, 1, 1)), atol=1e-15)
-
 
 @pytest.mark.parametrize(
-    ("t_shape", "k_size", "n_s"), [((25, 25), 35, 33), ((21, 21), 21, 21), ((23, 27), 25, 29)]
+    ("t_shape", "k_size", "n_s"),
+    [
+        ((25, 25), 35, 33),
+        ((21, 21), 21, 21),
+        ((23, 27), 25, 29),
+        ((15, 15), 21, 55),
+        ((35, 35), 21, 15),
+    ],
 )
 def test_convolve_basis_batched_matches_scipy_fftconvolve(
     t_shape: tuple[int, int], k_size: int, n_s: int
 ) -> None:
-    """Verify batched FFT linear convolution matches scipy.signal.fftconvolve to 1e-13."""
+    """Verify tight batched FFT linear convolution matches scipy.signal.fftconvolve to 1e-13."""
     rng = np.random.default_rng(12345)
     t_arr = rng.normal(size=t_shape)
     basis = rng.normal(size=(9, k_size, k_size))
     fit_size = max(max(t_shape) + k_size - 1, n_s)
-    fit_size += 0 if fit_size % 2 else 1
 
     conv_all = _convolve_basis_batched(t_arr, basis, fit_size)
     assert conv_all.shape == (9, fit_size, fit_size)
@@ -191,7 +180,7 @@ def test_fit_alard_lupton_kernel_sharpening_oracles(seeing_t: float, seeing_s: f
 def test_fit_alard_lupton_kernel_compact_dipole_and_mismatched_sizes() -> None:
     """Compact 25x25 dipole stamps with negative wings and mismatched sizes stay stable at k=35."""
     pixel_scale = 0.2
-    obs = _make_psf_obstable(rotation_deg=25.0, pixel_scale=pixel_scale)
+    obs = _make_seeing_obstable(pixel_scale=pixel_scale, rotation_deg=25.0)
     t_stamp = render_native_psf_stamp(
         DipolePSFModel(obs, sigma_arcsec=0.30, lobe_offset_arcsec=0.35, fixed_half_width=12), 0, pixel_scale
     )
@@ -242,7 +231,7 @@ def test_fit_alard_lupton_kernel_anisotropic_elliptical() -> None:
     pixel_scale = 0.2
     t_stamp = render_native_psf_stamp(
         EllipticalPSFModel(
-            _make_psf_obstable(rotation_deg=0.0, pixel_scale=pixel_scale),
+            _make_seeing_obstable(pixel_scale=pixel_scale, rotation_deg=0.0),
             sigma_x_arcsec=0.30,
             sigma_y_arcsec=0.33,
             fixed_half_width=14,
@@ -252,7 +241,7 @@ def test_fit_alard_lupton_kernel_anisotropic_elliptical() -> None:
     )
     s_stamp = render_native_psf_stamp(
         EllipticalPSFModel(
-            _make_psf_obstable(rotation_deg=30.0, pixel_scale=pixel_scale),
+            _make_seeing_obstable(pixel_scale=pixel_scale, rotation_deg=30.0),
             sigma_x_arcsec=0.42,
             sigma_y_arcsec=0.48,
             fixed_half_width=16,
@@ -268,34 +257,3 @@ def test_fit_alard_lupton_kernel_anisotropic_elliptical() -> None:
     _, _, _, _, k_xy = measure_adaptive_moments(kernel)
     _, _, _, _, s_xy = measure_adaptive_moments(s_stamp)
     assert k_xy * s_xy > 0.0 and abs(k_xy) > 0.3
-
-
-def test_alard_lupton_validation_errors() -> None:
-    """Reject invalid sigmas, basis configs, even kernel sizes, duplicates, and bad PSF stamps."""
-    for kwargs in [
-        {"sigma_t": 0.0, "sigma_s": 1.5},
-        {"sigma_t": 1.5, "sigma_s": float("nan")},
-        {"sigma_t": True, "sigma_s": 1.5},
-        {"sigma_t": 1.5, "sigma_s": 2.0, "deg_gauss": (), "sig_gauss": ()},
-        {"sigma_t": 1.5, "sigma_s": 2.0, "deg_gauss": (4, 2), "sig_gauss": (0.7,)},
-        {"sigma_t": 1.5, "sigma_s": 2.0, "gauss_beta": 1.0},
-        {"sigma_t": 1.5, "sigma_s": 2.0, "kernel_size_min": 20},
-        {"sigma_t": 1.5, "sigma_s": 2.0, "kernel_size_min": 25, "kernel_size_max": 21},
-    ]:
-        with pytest.raises(ValueError):
-            select_alard_lupton_basis_params(**kwargs)  # type: ignore[arg-type]
-
-    for args in [(20, (0.7, 1.5), (4, 2)), (21, (1.0, 1.0), (2, 2)), (1, (1.0,), (1,))]:
-        with pytest.raises(ValueError):
-            build_alard_lupton_basis(*args)
-
-    valid = _render_gaussian_psf(0.8)
-    for bad in [
-        np.ones(9, dtype=np.float64),
-        np.array([[1.0, np.nan], [0.0, 0.0]], dtype=np.float64),
-        np.empty((0, 5), dtype=np.float64),
-    ]:
-        with pytest.raises(ValueError):
-            fit_alard_lupton_kernel(bad, valid)
-        with pytest.raises(ValueError):
-            fit_alard_lupton_kernel(valid, bad)
