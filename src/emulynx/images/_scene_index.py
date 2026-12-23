@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
-import pandas as pd
 from numpy.typing import NDArray
 
 from .._validation import _isin_sorted_int64, _sorted_run_spans
 from ..sampler import sky_to_tangent
-from .grid import SceneGrid
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+    from .grid import SceneGrid
 
 __all__ = [
     "PointSourceTriples",
@@ -61,8 +66,6 @@ def index_scene_point_sources(
         read-only contiguous ``float64`` view preserving original row order within
         each visit.
     """
-    if covering is not None and covering.size == 0:
-        return {}
     flux_all = observations["flux_perfect"].to_numpy(dtype=np.float64)
     pos_rows = np.flatnonzero(flux_all > 0.0)
     if pos_rows.size == 0:
@@ -81,15 +84,15 @@ def index_scene_point_sources(
     order = np.argsort(sel_obs, kind="stable")
     s_obs = sel_obs[order]
     s_rows = sel_rows[order]
-    s_flux = np.ascontiguousarray(flux_all[s_rows], dtype=np.float64)
+    s_flux = flux_all[s_rows]
     sel_ra = observations["ra"].to_numpy(dtype=np.float64)[s_rows]
     sel_dec = observations["dec"].to_numpy(dtype=np.float64)[s_rows]
     x_e, y_n = sky_to_tangent(sel_ra, sel_dec, grid.ra0, grid.dec0)
     scale = grid.pixel_scale if pixel_scale is None else pixel_scale
     orig_i = grid.origin_i if origin_i is None else origin_i
     orig_j = grid.origin_j if origin_j is None else origin_j
-    s_ic = np.ascontiguousarray(x_e / scale - orig_i, dtype=np.float64)
-    s_jc = np.ascontiguousarray(y_n / scale - orig_j, dtype=np.float64)
+    s_ic = x_e / scale - orig_i
+    s_jc = y_n / scale - orig_j
     for arr in (s_ic, s_jc, s_flux):
         arr.flags.writeable = False
 

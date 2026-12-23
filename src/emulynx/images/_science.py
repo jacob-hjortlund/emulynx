@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.fft import irfft2
 from scipy.ndimage import map_coordinates
 
-from ..sampler import KeyedSampler
-from ..workspace import PSFModel
-from ._render import StaticLightPlane
-from ._scene_index import PointSourceTriples
-from .grid import ImagePlane, SceneGrid
+from .grid import ImagePlane
 from .noise import SCIENCE_NOISE_STREAM, _draw_visit_unit_noise_grid, _visit_bg_variance_and_zp
 from .psf import psf_to_fourier
+
+if TYPE_CHECKING:
+    from ..sampler import KeyedSampler
+    from ..workspace import PSFModel
+    from ._render import StaticLightPlane
+    from ._scene_index import PointSourceTriples
+    from .grid import SceneGrid
 
 __all__ = [
     "build_science_image",
@@ -34,10 +38,8 @@ def _point_sources_to_rfft(
     kx = np.fft.rfftfreq(nx) * nx
     exp_y = np.exp((-2j * math.pi / ny) * j_ov[:, None] * ky[None, :])
     exp_x = np.exp((-2j * math.pi / nx) * i_ov[:, None] * kx[None, :])
-    if ny % 2 == 0:
-        exp_y[:, ny // 2] = np.cos(math.pi * j_ov)
-    if nx % 2 == 0:
-        exp_x[:, -1] = np.cos(math.pi * i_ov)
+    exp_y[:, ny // 2] = np.cos(math.pi * j_ov)
+    exp_x[:, -1] = np.cos(math.pi * i_ov)
     return np.asarray((flux[:, None] * exp_y).T @ exp_x, dtype=np.complex128)
 
 
@@ -87,28 +89,20 @@ def synthesize_science_noiseless(
     numpy.ndarray of float64
         Noise-free science image [nJy / native pixel] with shape ``x_e_scene.shape``.
     """
-    active_sources = visit_sources if (visit_sources is not None and visit_sources[2].size > 0) else None
-    if static_light is None and active_sources is None:
-        return np.zeros(x_e_scene.shape, dtype=np.float64)
-
-    static_fft = None if static_light is None else static_light.fourier(band)
-    ps_fft = None if active_sources is None else _point_sources_to_rfft(scene_grid, active_sources)
-    if static_fft is None:
-        assert ps_fft is not None
-        total_fft = ps_fft
-    elif ps_fft is None:
-        total_fft = static_fft
+    if static_light is not None:
+        total_fft = static_light.fourier(band)
+        if visit_sources is not None:
+            total_fft = total_fft + _point_sources_to_rfft(scene_grid, visit_sources)
+        elif not bool(np.any(total_fft)):
+            return np.zeros(x_e_scene.shape, dtype=np.float64)
+    elif visit_sources is not None:
+        total_fft = _point_sources_to_rfft(scene_grid, visit_sources)
     else:
-        total_fft = static_fft + ps_fft
-
-    if not bool(np.any(total_fft)):
         return np.zeros(x_e_scene.shape, dtype=np.float64)
 
     psf_fft = psf_to_fourier(psf, obs_idx, scene_grid, convolve_pixel=True)
     ov = scene_grid.oversampling
-    scene_ov = np.asarray(irfft2(total_fft * psf_fft, s=scene_grid.shape), dtype=np.float64)
-    if ov != 1:
-        scene_ov *= ov * ov
+    scene_ov = np.asarray(irfft2(total_fft * psf_fft, s=scene_grid.shape), dtype=np.float64) * (ov * ov)
 
     i_ov = (x_e_scene - err_sci[0]) / scene_grid.pixel_scale - scene_grid.origin_i
     j_ov = (y_n_scene - err_sci[1]) / scene_grid.pixel_scale - scene_grid.origin_j
@@ -174,7 +168,6 @@ def build_science_image(
     sci_var = np.maximum(noiseless, 0.0)
     sci_var *= zp
     sci_var += bg_var
-    sci_var = np.ascontiguousarray(sci_var, dtype=np.float64)
 
     rel_i_2d = np.broadcast_to((origin_i + np.arange(nx, dtype=np.int64))[None, :], (ny, nx))
     rel_j_2d = np.broadcast_to((origin_j + np.arange(ny, dtype=np.int64))[:, None], (ny, nx))
@@ -192,7 +185,6 @@ def build_science_image(
     sci_data = np.sqrt(sci_var)
     sci_data *= unit_noise
     sci_data += noiseless
-    sci_data = np.ascontiguousarray(sci_data, dtype=np.float64)
     sci_data.flags.writeable = False
     sci_var.flags.writeable = False
     return ImagePlane(

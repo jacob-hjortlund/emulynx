@@ -516,8 +516,8 @@ class _SceneTemplateCache:
                 work["components"].observations,
                 grid,
                 pixel_scale=grid.native_pixel_scale,
-                origin_i=layout[2],
-                origin_j=layout[3],
+                origin_i=origin_i_nat,
+                origin_j=origin_j_nat,
                 covering=covering,
             )
         return cache
