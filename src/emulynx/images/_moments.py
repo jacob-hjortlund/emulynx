@@ -91,8 +91,6 @@ def measure_adaptive_moments(
     s1 = float(np.sum(arr))
     s2 = float(np.sum(arr * arr))
     init_var = (s1 * s1 / s2) / (4.0 * math.pi) if s1 > 0.0 and s2 > 0.0 else 4.0
-    if not math.isfinite(init_var):
-        init_var = 4.0
     mxx = myy = min(max(init_var, 1.0), max(4.0, 0.25 * (min(ny, nx) ** 2)))
     mxy = 0.0
     det = mxx * myy
