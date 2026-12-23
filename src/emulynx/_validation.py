@@ -44,6 +44,13 @@ def normalize_path_arg(val: Any, *, name: str) -> Path:
     return Path(raw)
 
 
+def require_bool(value: Any, *, name: str) -> bool:
+    """Validate a boolean scalar (Python ``bool`` or ``np.bool_``) and return Python ``bool``."""
+    if not isinstance(value, bool | np.bool_):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}.")
+    return bool(value)
+
+
 def require_int(
     val: Any,
     *,

@@ -17,6 +17,7 @@ from .._validation import (
     _isin_sorted_int64,
     _sorted_run_spans,
     coerce_float64_array,
+    require_bool,
     require_float,
     require_int,
 )
@@ -86,10 +87,7 @@ class TemplatePSF:
 
     def __post_init__(self) -> None:
         _set = object.__setattr__
-        if not isinstance(self.is_isotropic, bool):
-            raise TypeError(
-                f"TemplatePSF.is_isotropic must be a bool, got {type(self.is_isotropic).__name__}."
-            )
+        _set(self, "is_isotropic", require_bool(self.is_isotropic, name="TemplatePSF.is_isotropic"))
         kernel_arr = np.array(coerce_float64_array(self.kernel, name="kernel"), dtype=np.float64, copy=True)
         if kernel_arr.ndim != 2 or kernel_arr.shape[0] != kernel_arr.shape[1] or kernel_arr.shape[0] % 2 == 0:
             raise ValueError(f"TemplatePSF kernel must be 2D square odd-sized, got shape {kernel_arr.shape}.")
@@ -451,9 +449,7 @@ class _BandAccumState:
     sum_w_err_e: float
     sum_w_err_n: float
     sum_w_psf: NDArray[np.float64] | None = None
-    psf_half: int = -1
     sum_w_true_psf: NDArray[np.float64] | None = None
-    true_psf_half: int = -1
 
 
 @dataclass
@@ -667,14 +663,14 @@ def _add_visit_transients(
 
 def _add_weighted_psf(
     sum_w_psf: NDArray[np.float64] | None,
-    psf_half: int,
     canon_psf: NDArray[np.float64],
-    half_v: int,
     weight: float,
-) -> tuple[NDArray[np.float64], int]:
+) -> NDArray[np.float64]:
     """Add ``weight * canon_psf`` into ``sum_w_psf``, center-padding only when widening."""
     if sum_w_psf is None:
-        return weight * canon_psf, half_v
+        return weight * canon_psf
+    psf_half = sum_w_psf.shape[0] // 2
+    half_v = canon_psf.shape[0] // 2
     if half_v > psf_half:
         sum_w_psf = _center_pad_kernel(sum_w_psf, half_v)
         psf_half = half_v
@@ -683,7 +679,7 @@ def _add_weighted_psf(
         sum_w_psf[pad : pad + size, pad : pad + size] += weight * canon_psf
     else:
         sum_w_psf += weight * canon_psf
-    return sum_w_psf, psf_half
+    return sum_w_psf
 
 
 def _init_band_state(
@@ -787,10 +783,7 @@ def _accumulate_coadd_visits(
         w_v = 1.0 / bg_v
         true_half_v = psf_native_half_width(psf, obs_idx)
         true_canon_v = render_native_psf_stamp(psf, obs_idx, native_scale, half_width=true_half_v)
-        est_half_v, est_canon_v = true_half_v, true_canon_v
-        if track_true:
-            est_half_v = psf_native_half_width(psf_est, obs_idx)
-            est_canon_v = render_native_psf_stamp(psf_est, obs_idx, native_scale, half_width=est_half_v)
+        est_canon_v = render_native_psf_stamp(psf_est, obs_idx, native_scale) if track_true else true_canon_v
         img_v = _convolve_static_light_native(static_fft, psf, obs_idx, grid, layout)
         transients_v = cache.transients_by_obs.get(obs_idx)
         if transients_v is not None:
@@ -816,19 +809,13 @@ def _accumulate_coadd_visits(
             stream=TEMPLATE_NOISE_STREAM,
         )
 
-        # Evict cached entry before mutating prev's buffers so mid-extension failures cannot poison retries.
-        cache.accumulators.pop(band, None)
         state.w_sum += w_v
         state.weights_raw.append(w_v)
         state.sum_w_img += w_v * (img_v + np.sqrt(var_v) * z_v)
         state.sum_w2_var += (w_v * w_v) * var_v
-        state.sum_w_psf, state.psf_half = _add_weighted_psf(
-            state.sum_w_psf, state.psf_half, est_canon_v, est_half_v, w_v
-        )
+        state.sum_w_psf = _add_weighted_psf(state.sum_w_psf, est_canon_v, w_v)
         if track_true:
-            state.sum_w_true_psf, state.true_psf_half = _add_weighted_psf(
-                state.sum_w_true_psf, state.true_psf_half, true_canon_v, true_half_v, w_v
-            )
+            state.sum_w_true_psf = _add_weighted_psf(state.sum_w_true_psf, true_canon_v, w_v)
         if band_err is not None:
             state.sum_w_err_e += w_v * float(band_err[0][pos])
             state.sum_w_err_n += w_v * float(band_err[1][pos])

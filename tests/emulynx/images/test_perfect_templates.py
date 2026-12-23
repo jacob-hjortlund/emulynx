@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -598,7 +599,7 @@ def test_perfect_templates_expands_grid_for_cutout_size_and_psf_support(
 
 
 def test_template_psf_is_isotropic_and_template_true_psf_validation() -> None:
-    """Validate TemplatePSF.is_isotropic strict bool typing and Template.true_psf scale matching."""
+    """Validate TemplatePSF.is_isotropic bool normalization and Template.true_psf scale matching."""
     kernel = _make_unit_kernel(5)
     tpsf_default = TemplatePSF(kernel=kernel, pixel_scale=0.2)
     assert tpsf_default.is_isotropic is False
@@ -606,7 +607,11 @@ def test_template_psf_is_isotropic_and_template_true_psf_validation() -> None:
     tpsf_iso = TemplatePSF(kernel=kernel, pixel_scale=0.2, is_isotropic=True)
     assert tpsf_iso.is_isotropic is True
 
-    for bad_iso in (1, np.bool_(True)):
+    for raw_iso, expected in ((np.bool_(True), True), (np.bool_(False), False)):
+        tpsf_np = TemplatePSF(kernel=kernel, pixel_scale=0.2, is_isotropic=raw_iso)  # type: ignore[arg-type]
+        assert type(tpsf_np.is_isotropic) is bool and tpsf_np.is_isotropic is expected
+
+    for bad_iso in (1, 0, "true", None):
         with pytest.raises(TypeError, match="is_isotropic"):
             TemplatePSF(kernel=kernel, pixel_scale=0.2, is_isotropic=bad_iso)  # type: ignore[arg-type]
 
@@ -624,50 +629,19 @@ def test_template_psf_is_isotropic_and_template_true_psf_validation() -> None:
     close_true_psf = TemplatePSF(
         kernel=kernel, pixel_scale=0.2 * (1.0 + 0.5 * _UNIFORM_SCALE_RTOL), is_isotropic=False
     )
-    tmpl_dual = Template(
-        image=plane,
-        psf=tpsf_iso,
-        mean_variance=0.0,
-        err_tmpl=(0.0, 0.0),
-        obs_indices=(0,),
-        weights=(1.0,),
-        true_psf=close_true_psf,
-    )
+    tmpl_dual = replace(tmpl_default, true_psf=close_true_psf)
     assert tmpl_dual.true_psf is close_true_psf
 
     for bad_psf in (None, kernel):
         with pytest.raises(TypeError, match=r"Template\.psf"):
-            Template(
-                image=plane,
-                psf=bad_psf,  # type: ignore[arg-type]
-                mean_variance=0.0,
-                err_tmpl=(0.0, 0.0),
-                obs_indices=(0,),
-                weights=(1.0,),
-            )
+            replace(tmpl_default, psf=bad_psf)  # type: ignore[arg-type]
 
     with pytest.raises(TypeError, match="true_psf"):
-        Template(
-            image=plane,
-            psf=tpsf_iso,
-            mean_variance=0.0,
-            err_tmpl=(0.0, 0.0),
-            obs_indices=(0,),
-            weights=(1.0,),
-            true_psf=kernel,  # type: ignore[arg-type]
-        )
+        replace(tmpl_default, true_psf=kernel)  # type: ignore[arg-type]
 
     mismatched_true_psf = TemplatePSF(kernel=kernel, pixel_scale=0.2 * (1.0 + 2.0 * _UNIFORM_SCALE_RTOL))
     with pytest.raises(ValueError, match="true_psf"):
-        Template(
-            image=plane,
-            psf=tpsf_iso,
-            mean_variance=0.0,
-            err_tmpl=(0.0, 0.0),
-            obs_indices=(0,),
-            weights=(1.0,),
-            true_psf=mismatched_true_psf,
-        )
+        replace(tmpl_default, true_psf=mismatched_true_psf)
 
 
 @pytest.mark.parametrize("profile", [Gaussian(), Moffat(beta=2.5)], ids=["gaussian", "moffat_2p5"])
@@ -802,7 +776,7 @@ def test_perfect_templates_dual_psf_separation_and_signed_wings(
     assert tmpl.true_psf.kernel.shape != tmpl.psf.kernel.shape
 
 
-def test_render_native_psf_stamp_and_perfect_templates_reject_wrong_shape(
+def test_perfect_templates_rejects_malformed_psf_render_shape(
     make_seeing_obstable: Callable[..., ObsTable],
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
@@ -816,14 +790,10 @@ def test_render_native_psf_stamp_and_perfect_templates_reject_wrong_shape(
             return np.full((size, size), 1.0 / (size * size), dtype=np.float64)
 
     obs = make_seeing_obstable(0.8, pixel_scale=0.2)
-    bad_psf = _WrongShapePSFModel(obs, fixed_half_width=5)
-    with pytest.raises(ValueError, match="PSFModel.render returned shape"):
-        render_native_psf_stamp(bad_psf, 0, 0.2, rotation=0.0)
-
     visit = make_visit_context(0, 60000.0, "r", pixel_scale=0.2)
     work = make_workspace(survey_info=make_survey_from_obstable(obs), visit=visit)
     with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
-        work["psf"] = bad_psf
+        work["psf"] = _WrongShapePSFModel(obs, fixed_half_width=5)
     run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
     with pytest.raises(ValueError, match="PSFModel.render returned shape"):
         run_stage_in_workspace(work, PerfectTemplates(), stage_idx=2)
