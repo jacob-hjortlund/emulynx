@@ -100,6 +100,32 @@ def _make_lsst_objects(
     return pd.DataFrame(data, index=idx)
 
 
+def _make_lsst_candidates(
+    ra: ArrayLike,
+    dec: ArrayLike,
+    *,
+    obs_idx: int = 0,
+    snr_perfect: float = 10.0,
+) -> pd.DataFrame:
+    """Build a canonical ``candidates`` DataFrame anchoring footprints on ``(ra, dec)``."""
+    ra_arr = np.asarray(ra, dtype=np.float64)
+    dec_arr = np.asarray(dec, dtype=np.float64)
+    n = len(ra_arr)
+    z = np.zeros(n, dtype=np.int64)
+    return pd.DataFrame(
+        {
+            "scene_id": z,
+            "obs_idx": np.full(n, obs_idx, dtype=np.int64),
+            "ra": ra_arr,
+            "dec": dec_arr,
+            "snr_perfect": np.full(n, snr_perfect, dtype=np.float64),
+            "_draw_cell_i": z,
+            "_draw_cell_j": z,
+            "_draw_slot": np.arange(n, dtype=np.int64),
+        }
+    )
+
+
 def _make_lsst_detections(
     ra: list[float] | None = None,
     dec: list[float] | None = None,
@@ -191,6 +217,12 @@ def make_lsst_visit() -> Callable[..., VisitContext]:
 def make_lsst_objects() -> Callable[..., pd.DataFrame]:
     """Return a factory constructing canonical-schema LSST ``objects`` DataFrames."""
     return _make_lsst_objects
+
+
+@pytest.fixture
+def make_lsst_candidates() -> Callable[..., pd.DataFrame]:
+    """Return a factory constructing canonical LSST ``candidates`` DataFrames."""
+    return _make_lsst_candidates
 
 
 @pytest.fixture

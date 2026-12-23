@@ -385,14 +385,6 @@ _INTERNAL_DTYPES = {
 }
 
 
-def _make_cands(ra: list[float], dec: list[float]) -> pd.DataFrame:
-    """Build a minimal canonical ``candidates`` frame."""
-    z, n = np.zeros(len(ra), dtype=np.int64), len(ra)
-    cols = {"scene_id": z, "obs_idx": z, "ra": np.asarray(ra, float), "dec": np.asarray(dec, float)}
-    cols |= {"snr_perfect": np.full(n, 10.0), "_draw_cell_i": z, "_draw_cell_j": z}
-    return pd.DataFrame(cols | {"_draw_slot": np.arange(n, dtype=np.int64)})
-
-
 def _assert_empty_dets(df: pd.DataFrame) -> None:
     """Assert canonical empty ``detections`` schema, dtypes, and ``RangeIndex(0)``."""
     base = empty_detections_frame()
@@ -461,6 +453,7 @@ def test_pixel_detection_config_validation_and_interaction_radius(
 def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
     make_lsst_plane: Callable[..., ImagePlane],
     make_lsst_survey: Callable[..., SurveyInfo],
+    make_lsst_candidates: Callable[..., pd.DataFrame],
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
 ) -> None:
@@ -478,7 +471,10 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
             return self
 
     dw = frozenset({"difference_image"})
-    for cands, exp in ((empty_candidates_frame(), []), (_make_cands([180.0], [0.0]), ["difference_image"])):
+    for cands, exp in (
+        (empty_candidates_frame(), []),
+        (make_lsst_candidates([180.0], [0.0]), ["difference_image"]),
+    ):
         work = make_workspace(survey_info=info, stamp_size=51)
         calls: list[str] = []
         work._set_visit(VisitContext(0, 60000.0, "r", 0.2, 0.0, None, None))
@@ -517,10 +513,10 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
     off_interior_ra, off_interior_dec = spike_plane.pixel_to_sky(1.0, 1.0)
     bg_ra, bg_dec = spike_plane.pixel_to_sky(10.0, 10.0)
     for plane, cands in (
-        (make_lsst_plane(np.ones((6, 6)), np.ones((6, 6))), _make_cands([180.0], [0.0])),
-        (make_lsst_plane(np.zeros((45, 45)), np.ones((45, 45))), _make_cands([180.0], [0.0])),
-        (spike_plane, _make_cands([float(off_interior_ra)], [float(off_interior_dec)])),
-        (spike_plane, _make_cands([float(bg_ra)], [float(bg_dec)])),
+        (make_lsst_plane(np.ones((6, 6)), np.ones((6, 6))), make_lsst_candidates([180.0], [0.0])),
+        (make_lsst_plane(np.zeros((45, 45)), np.ones((45, 45))), make_lsst_candidates([180.0], [0.0])),
+        (spike_plane, make_lsst_candidates([float(off_interior_ra)], [float(off_interior_dec)])),
+        (spike_plane, make_lsst_candidates([float(bg_ra)], [float(bg_dec)])),
     ):
         _assert_empty_dets(_run_pd(work_m, st, run_stage_in_workspace, plane, cands))
 
@@ -528,6 +524,7 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
 def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     make_lsst_plane: Callable[..., ImagePlane],
     make_lsst_survey: Callable[..., SurveyInfo],
+    make_lsst_candidates: Callable[..., pd.DataFrame],
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
 ) -> None:
@@ -545,7 +542,7 @@ def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     )
     (ra_pos, dec_pos), (ra_neg, dec_neg) = plane.pixel_to_sky(22.0, 25.0), plane.pixel_to_sky(48.0, 46.0)
     work = make_workspace(survey_info=info, stamp_size=51, seed=7)
-    cands = _make_cands([float(ra_pos), float(ra_neg)], [float(dec_pos), float(dec_neg)])
+    cands = make_lsst_candidates([float(ra_pos), float(ra_neg)], [float(dec_pos), float(dec_neg)])
     dets = _run_pd(work, PixelDetection(), run_stage_in_workspace, plane, cands, rot=rot)
     assert list(dets.columns) == list(_EMPTY_PIXEL_DET_FRAME.columns)
     assert dict(dets.dtypes) == dict(_EMPTY_PIXEL_DET_FRAME.dtypes)
@@ -566,7 +563,7 @@ def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     blend = np.zeros((60, 60))
     blend[30, 26], blend[30, 34] = 45.0, -80.0
     blend_plane = make_lsst_plane(blend, np.ones((60, 60)), origin_i=-10, origin_j=5)
-    blend_cands = _make_cands(*([float(v)] for v in blend_plane.pixel_to_sky(30.0, 30.0)))
+    blend_cands = make_lsst_candidates(*([float(v)] for v in blend_plane.pixel_to_sky(30.0, 30.0)))
     dets_merged = _run_pd(
         work, PixelDetection(deblend=False), run_stage_in_workspace, blend_plane, blend_cands
     )
@@ -602,7 +599,7 @@ def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     aniso_data = np.zeros((70, 70))
     aniso_data[35, 35] = 100.0
     aniso_plane = make_lsst_plane(aniso_data, np.ones((70, 70)))
-    aniso_cands = _make_cands(*([float(v)] for v in aniso_plane.pixel_to_sky(35.0, 35.0)))
+    aniso_cands = make_lsst_candidates(*([float(v)] for v in aniso_plane.pixel_to_sky(35.0, 35.0)))
     psf = NoisyEstimatedPSFModel(true_psf, est_psf_model)
     dets_aniso = _run_pd(work, PixelDetection(), run_stage_in_workspace, aniso_plane, aniso_cands, psf=psf)
     res_est = _smooth_difference_interior(aniso_plane, sigma_est)
