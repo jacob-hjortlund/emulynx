@@ -33,12 +33,23 @@ def _calculate_basis_sigmas(
     return tuple(sigmas)
 
 
+def _pad_center_origin(kernel: NDArray[np.float64], fy: int, fx: int) -> NDArray[np.float64]:
+    """Place kernel center ``(nky // 2, nkx // 2)`` at ``(0, 0)`` in ``(..., fy, fx)``."""
+    nky, nkx = kernel.shape[-2], kernel.shape[-1]
+    hy, hx = nky // 2, nkx // 2
+    sy, sx = nky - hy, nkx - hx
+    padded = np.zeros((*kernel.shape[:-2], fy, fx), dtype=np.float64)
+    padded[..., :sy, :sx] = kernel[..., hy:, hx:]
+    padded[..., :sy, fx - hx :] = kernel[..., hy:, :hx]
+    padded[..., fy - hy :, :sx] = kernel[..., :hy, hx:]
+    padded[..., fy - hy :, fx - hx :] = kernel[..., :hy, :hx]
+    return padded
+
+
 def _convolve_basis_batched(
     template_psf: NDArray[np.float64], basis: NDArray[np.float64], fit_size: int
 ) -> NDArray[np.float64]:
     """Convolve centered odd ``template_psf`` with all basis kernels via one alias-free batched FFT."""
-    n_basis, kernel_size, _ = basis.shape
-    h = kernel_size // 2
     # fit_size >= n_t + kernel_size - 1 ensures j0, i0 >= h, keeping linear support inside [0, fit_size).
     fft_n = int(next_fast_len(fit_size, real=True))
 
@@ -47,11 +58,7 @@ def _convolve_basis_batched(
     j0, i0 = (fit_size - nt_y) // 2, (fit_size - nt_x) // 2
     t_in[j0 : j0 + nt_y, i0 : i0 + nt_x] = template_psf
 
-    b_in = np.zeros((n_basis, fft_n, fft_n), dtype=np.float64)
-    b_in[:, : h + 1, : h + 1] = basis[:, h:, h:]
-    b_in[:, : h + 1, -h:] = basis[:, h:, :h]
-    b_in[:, -h:, : h + 1] = basis[:, :h, h:]
-    b_in[:, -h:, -h:] = basis[:, :h, :h]
+    b_in = _pad_center_origin(basis, fft_n, fft_n)
 
     prod = rfft2(b_in, axes=(-2, -1))
     prod *= rfft2(t_in)[None, :, :]
@@ -273,19 +280,6 @@ def fit_alard_lupton_kernel(
     kernel = np.ascontiguousarray(np.tensordot(coeffs, basis, axes=(0, 0)), dtype=np.float64)
     kernel.flags.writeable = False
     return kernel
-
-
-def _pad_center_origin(kernel: NDArray[np.float64], fy: int, fx: int) -> NDArray[np.float64]:
-    """Place 2D ``kernel`` with center ``(ny // 2, nx // 2)`` at ``(0, 0)`` in ``(fy, fx)``."""
-    nky, nkx = kernel.shape
-    hy, hx = nky // 2, nkx // 2
-    sy, sx = nky - hy, nkx - hx
-    padded = np.zeros((fy, fx), dtype=np.float64)
-    padded[:sy, :sx] = kernel[hy:, hx:]
-    padded[:sy, fx - hx :] = kernel[hy:, :hx]
-    padded[fy - hy :, :sx] = kernel[:hy, hx:]
-    padded[fy - hy :, fx - hx :] = kernel[:hy, :hx]
-    return padded
 
 
 def subtract_and_decorrelate(
