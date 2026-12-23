@@ -32,28 +32,6 @@ from emulynx.vetting import VettingStage
 from emulynx.workspace import Workspace, empty_candidates_frame, empty_detections_frame
 
 
-def _make_plane(
-    data: np.ndarray,
-    variance: np.ndarray | None,
-    *,
-    valid_bounds: tuple[int, int, int, int] | None = None,
-    origin_i: int = 0,
-    origin_j: int = 0,
-) -> ImagePlane:
-    """Build a minimal north-up ``ImagePlane`` for pixel-detection unit tests."""
-    return ImagePlane(
-        data=data,
-        variance=variance,
-        ra0=180.0,
-        dec0=0.0,
-        rotation=0.0,
-        pixel_scale=0.2,
-        origin_i=origin_i,
-        origin_j=origin_j,
-        valid_bounds=valid_bounds,
-    )
-
-
 def _disk_area(r: int) -> int:
     """Return exact pixel count of integer circular disk ``dy**2 + dx**2 <= r**2``."""
     d = np.arange(-r, r + 1, dtype=np.int64)
@@ -90,6 +68,7 @@ def test_disjoint_set_union_find_operations() -> None:
 def test_smooth_difference_interior_kernel_width_and_valid_shrink(
     sigma_px: float,
     valid_bounds: tuple[int, int, int, int] | None,
+    make_lsst_plane: Callable[..., ImagePlane],
 ) -> None:
     """Verify odd kernel width, interior shrinking, valid-region isolation, and variance scaling."""
     k_size = (int(sigma_px * 7.0 + 0.5) // 2) * 2 + 1
@@ -108,7 +87,7 @@ def test_smooth_difference_interior_kernel_width_and_valid_shrink(
     data[j0:j1, i0:i1] = const_val
     var[j0:j1, i0:i1] = const_var
 
-    plane = _make_plane(data, var, valid_bounds=valid_bounds, origin_i=-10, origin_j=7)
+    plane = make_lsst_plane(data, var, valid_bounds=valid_bounds, origin_i=-10, origin_j=7)
     res = _smooth_difference_interior(plane, sigma_px)
     assert res is not None
     smooth_data, sig_map, i_det0, j_det0 = res
@@ -127,7 +106,9 @@ def test_smooth_difference_interior_kernel_width_and_valid_shrink(
     np.testing.assert_allclose(sig_map, expected_sig, rtol=1e-13, atol=1e-13)
 
 
-def test_smooth_difference_interior_too_small_zero_var_and_white_noise() -> None:
+def test_smooth_difference_interior_too_small_zero_var_and_white_noise(
+    make_lsst_plane: Callable[..., ImagePlane],
+) -> None:
     """Verify None when valid region <= 2*pad, warning-free zero variance, and unit noise variance."""
     sigma_px = 1.5
     k_size = (int(sigma_px * 7.0 + 0.5) // 2) * 2 + 1
@@ -135,10 +116,10 @@ def test_smooth_difference_interior_too_small_zero_var_and_white_noise() -> None
 
     # Exactly 2*pad along height or width returns None; 2*pad + 1 returns (1, 1).
     for shape in ((2 * pad, 2 * pad + 3), (2 * pad + 3, 2 * pad), (2 * pad - 1, 2 * pad - 1)):
-        plane = _make_plane(np.ones(shape, dtype=np.float64), np.ones(shape, dtype=np.float64))
+        plane = make_lsst_plane(np.ones(shape, dtype=np.float64), np.ones(shape, dtype=np.float64))
         assert _smooth_difference_interior(plane, sigma_px) is None
 
-    min_plane = _make_plane(
+    min_plane = make_lsst_plane(
         np.full((2 * pad + 1, 2 * pad + 1), 3.0, dtype=np.float64),
         np.full((2 * pad + 1, 2 * pad + 1), 4.0, dtype=np.float64),
     )
@@ -148,7 +129,7 @@ def test_smooth_difference_interior_too_small_zero_var_and_white_noise() -> None
     assert (min_res[2], min_res[3]) == (pad, pad)
 
     # Empty valid_bounds returns None even when pad == 0 (tiny sigma_px).
-    empty_vb_plane = _make_plane(
+    empty_vb_plane = make_lsst_plane(
         np.ones((10, 10), dtype=np.float64),
         np.ones((10, 10), dtype=np.float64),
         valid_bounds=(4, 4, 4, 4),
@@ -160,7 +141,7 @@ def test_smooth_difference_interior_too_small_zero_var_and_white_noise() -> None
     imp_var = np.full((25, 25), 2.0, dtype=np.float64)
     imp_data[12, 12] = 10.0
     imp_var[12, 12] = 6.0  # +4.0 variance impulse on top of 2.0 background
-    imp_res = _smooth_difference_interior(_make_plane(imp_data, imp_var), sigma_px)
+    imp_res = _smooth_difference_interior(make_lsst_plane(imp_data, imp_var), sigma_px)
     assert imp_res is not None
     u = np.arange(-pad, pad + 1, dtype=np.float64)
     g = np.exp(-0.5 * (u / sigma_px) ** 2)
@@ -180,7 +161,7 @@ def test_smooth_difference_interior_too_small_zero_var_and_white_noise() -> None
     )
 
     # Zero variance yields S == 0.0 everywhere without division RuntimeWarnings.
-    zero_var_plane = _make_plane(
+    zero_var_plane = make_lsst_plane(
         np.full((20, 22), 5.0, dtype=np.float64),
         np.zeros((20, 22), dtype=np.float64),
     )
@@ -191,7 +172,7 @@ def test_smooth_difference_interior_too_small_zero_var_and_white_noise() -> None
     np.testing.assert_array_equal(zv_res[1], np.zeros_like(zv_res[1]))
 
     # Missing variance raises ValueError.
-    no_var_plane = _make_plane(np.ones((20, 20), dtype=np.float64), None)
+    no_var_plane = make_lsst_plane(np.ones((20, 20), dtype=np.float64), None)
     with pytest.raises(ValueError, match="variance"):
         _smooth_difference_interior(no_var_plane, sigma_px)
 
@@ -202,7 +183,7 @@ def test_smooth_difference_interior_too_small_zero_var_and_white_noise() -> None
     side = n_blocks * k_size
     noise_data = rng.normal(0.0, math.sqrt(s_var), size=(side, side))
     noise_var = np.full((side, side), s_var, dtype=np.float64)
-    noise_res = _smooth_difference_interior(_make_plane(noise_data, noise_var), sigma_px)
+    noise_res = _smooth_difference_interior(make_lsst_plane(noise_data, noise_var), sigma_px)
     assert noise_res is not None
     sig_map = noise_res[1]
     indep_samples = sig_map[::k_size, ::k_size].ravel()
@@ -489,6 +470,7 @@ def test_pixel_detection_config_validation_and_interaction_radius(
 
 
 def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
+    make_lsst_plane: Callable[..., ImagePlane],
     make_lsst_survey: Callable[..., SurveyInfo],
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
@@ -542,12 +524,12 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
 
     work_m, spike = make_workspace(survey_info=info, stamp_size=51), np.zeros((45, 45))
     spike[22, 22] = 40.0
-    spike_plane = _make_plane(spike, np.ones((45, 45)))
+    spike_plane = make_lsst_plane(spike, np.ones((45, 45)))
     off_interior_ra, off_interior_dec = spike_plane.pixel_to_sky(1.0, 1.0)
     bg_ra, bg_dec = spike_plane.pixel_to_sky(10.0, 10.0)
     for plane, cands in (
-        (_make_plane(np.ones((6, 6)), np.ones((6, 6))), _make_cands([180.0], [0.0])),
-        (_make_plane(np.zeros((45, 45)), np.ones((45, 45))), _make_cands([180.0], [0.0])),
+        (make_lsst_plane(np.ones((6, 6)), np.ones((6, 6))), _make_cands([180.0], [0.0])),
+        (make_lsst_plane(np.zeros((45, 45)), np.ones((45, 45))), _make_cands([180.0], [0.0])),
         (spike_plane, _make_cands([float(off_interior_ra)], [float(off_interior_dec)])),
         (spike_plane, _make_cands([float(bg_ra)], [float(bg_dec)])),
     ):
@@ -555,6 +537,7 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
 
 
 def test_pixel_detection_bipolar_candidate_filter_and_deblend(
+    make_lsst_plane: Callable[..., ImagePlane],
     make_lsst_survey: Callable[..., SurveyInfo],
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
@@ -563,8 +546,13 @@ def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     info, origin_i, origin_j, rot = make_lsst_survey(filters=("r",), seeing=[0.8]), -15, 20, 25.0
     data = np.zeros((70, 70))
     data[25, 22], data[46, 48], data[25, 50] = 60.0, -80.0, 75.0  # +cand, -cand, unseeded spike
-    plane = ImagePlane(
-        data, np.ones((70, 70)), 180.0, 0.0, rot, 0.2, origin_i, origin_j, valid_bounds=(2, 68, 2, 68)
+    plane = make_lsst_plane(
+        data,
+        np.ones((70, 70)),
+        rotation=rot,
+        origin_i=origin_i,
+        origin_j=origin_j,
+        valid_bounds=(2, 68, 2, 68),
     )
     (ra_pos, dec_pos), (ra_neg, dec_neg) = plane.pixel_to_sky(22.0, 25.0), plane.pixel_to_sky(48.0, 46.0)
     work = make_workspace(survey_info=info, stamp_size=51, seed=7)
@@ -588,7 +576,7 @@ def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     # Overlapping bipolar peaks: deblend=False vs deblend=True vs max_deblend_footprint_area cap.
     blend = np.zeros((60, 60))
     blend[30, 26], blend[30, 34] = 45.0, -80.0
-    blend_plane = _make_plane(blend, np.ones((60, 60)), origin_i=-10, origin_j=5)
+    blend_plane = make_lsst_plane(blend, np.ones((60, 60)), origin_i=-10, origin_j=5)
     blend_cands = _make_cands(*([float(v)] for v in blend_plane.pixel_to_sky(30.0, 30.0)))
     dets_merged = _run_pd(
         work, PixelDetection(deblend=False), run_stage_in_workspace, blend_plane, blend_cands
@@ -624,7 +612,7 @@ def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     sigma_est = psf_det_sigma_px(est_psf_model, 0, 0.2)
     aniso_data = np.zeros((70, 70))
     aniso_data[35, 35] = 100.0
-    aniso_plane = _make_plane(aniso_data, np.ones((70, 70)))
+    aniso_plane = make_lsst_plane(aniso_data, np.ones((70, 70)))
     aniso_cands = _make_cands(*([float(v)] for v in aniso_plane.pixel_to_sky(35.0, 35.0)))
     psf = NoisyEstimatedPSFModel(true_psf, est_psf_model)
     dets_aniso = _run_pd(work, PixelDetection(), run_stage_in_workspace, aniso_plane, aniso_cands, psf=psf)

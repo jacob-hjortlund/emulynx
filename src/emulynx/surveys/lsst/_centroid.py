@@ -6,6 +6,7 @@ import math
 from typing import TYPE_CHECKING
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from numpy.typing import NDArray
 
 if TYPE_CHECKING:
@@ -29,6 +30,8 @@ def _build_near_edge_kernel() -> NDArray[np.float64]:
 
 
 _NEAR_EDGE_KERNEL: NDArray[np.float64] = _build_near_edge_kernel()
+_NEAR_EDGE_KERNEL2: NDArray[np.float64] = _NEAR_EDGE_KERNEL * _NEAR_EDGE_KERNEL
+_NEAR_EDGE_KERNEL2.flags.writeable = False
 
 
 def _inter4(vm: float, v0: float, vp: float, is_negative: bool) -> float | None:
@@ -82,11 +85,12 @@ def _smooth_and_bin_patch(
     px: int,
     py: int,
     kernel: NDArray[np.float64],
+    kernel2: NDArray[np.float64],
     smoothing_sigma: float,
     bin_x: int,
     bin_y: int,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
-    """Mean-bin and convolve the central 3x3 patch around ``(px, py)`` per ``SdssCentroid.cc:242-282``."""
+    """Mean-bin and correlate the central 3x3 patch around ``(px, py)`` per ``SdssCentroid.cc:242-282``."""
     vh, vw = data_v.shape
     kh, kw = kernel.shape
     x0 = px - bin_x * (2 + kw // 2)
@@ -105,19 +109,10 @@ def _smooth_and_bin_patch(
         binned_d = sub_d.reshape(kh + 4, bin_y, kw + 4, bin_x).mean(axis=(1, 3))
         binned_v = sub_v.reshape(kh + 4, bin_y, kw + 4, bin_x).sum(axis=(1, 3)) / (n_bin * n_bin)
 
-    k_flip = kernel[::-1, ::-1]
-    k_flip2 = k_flip * k_flip
-    oy0 = 2 * (kh // 2) + 2 - kh
-    ox0 = 2 * (kw // 2) + 2 - kw
-    im3 = np.empty((3, 3), dtype=np.float64)
-    var3 = np.empty((3, 3), dtype=np.float64)
-    for dj in range(3):
-        ry = oy0 + dj
-        for di in range(3):
-            rx = ox0 + di
-            im3[dj, di] = float(np.sum(binned_d[ry : ry + kh, rx : rx + kw] * k_flip))
-            var3[dj, di] = float(np.sum(binned_v[ry : ry + kh, rx : rx + kw] * k_flip2))
-
+    win_d = sliding_window_view(binned_d[1 : kh + 3, 1 : kw + 3], (kh, kw))
+    win_v = sliding_window_view(binned_v[1 : kh + 3, 1 : kw + 3], (kh, kw))
+    im3 = np.einsum("ijab,ab->ij", win_d, kernel)
+    var3 = np.einsum("ijab,ab->ij", win_v, kernel2)
     var3 *= bin_x * bin_y * (4.0 * math.pi * smoothing_sigma * smoothing_sigma)
     return (im3, var3)
 
@@ -239,14 +234,18 @@ def _refine_binned_centroid(
     xc, yc, dxc, dyc = 0.0, 0.0, 0.0, 0.0
     stop_binning = False
     binsize = 1
+    kernel2 = kernel * kernel
 
     while binsize <= binmax:
-        patch = _smooth_and_bin_patch(data_v, var_v, px, py, kernel, smoothing_sigma, bin_x, bin_y)
+        patch = _smooth_and_bin_patch(data_v, var_v, px, py, kernel, kernel2, smoothing_sigma, bin_x, bin_y)
         if patch is None:
             kernel = _NEAR_EDGE_KERNEL
+            kernel2 = _NEAR_EDGE_KERNEL2
             smoothing_sigma = _NEAR_EDGE_SIGMA
             stop_binning = True
-            patch = _smooth_and_bin_patch(data_v, var_v, px, py, kernel, smoothing_sigma, bin_x, bin_y)
+            patch = _smooth_and_bin_patch(
+                data_v, var_v, px, py, kernel, kernel2, smoothing_sigma, bin_x, bin_y
+            )
             if patch is None:
                 return None
 
@@ -304,13 +303,13 @@ def sdss_centroid_pixel(
     Faithfully ports ``lsst::meas::base::SdssCentroidAlgorithm``
     (``SdssCentroid.cc``) and ``CentroidChecker`` (``CentroidUtilities.cc``),
     operating strictly inside ``plane.valid_slices``. Starting from unbinned
-    pixels (``bin_x = bin_y = 1``), the algorithm smooths with ``psf_kernel``
-    (falling back to a centered 5x5 ``sigma=0.5`` Gaussian on ``NEAR_EDGE``),
-    performs signed quadratic curvature checks and coupled 2D quartic stripe
-    refinement (falling back to quadratic on stripe failure), computes
-    per-axis uncertainties via ``astrom_errors``, and independently doubles
-    ``bin_x`` / ``bin_y`` while widths or shifts exceed the ``wfac`` criterion
-    up to ``binmax``.
+    pixels (``bin_x = bin_y = 1``), the algorithm correlates with ``psf_kernel``
+    (matching ``afw::math::convolve`` and falling back to a centered 5x5
+    ``sigma=0.5`` Gaussian on ``NEAR_EDGE``), performs signed quadratic
+    curvature checks and coupled 2D quartic stripe refinement (falling back to
+    quadratic on stripe failure), computes per-axis uncertainties via
+    ``astrom_errors``, and independently doubles ``bin_x`` / ``bin_y`` while
+    widths or shifts exceed the ``wfac`` criterion up to ``binmax``.
 
     Parameters
     ----------
@@ -321,8 +320,8 @@ def sdss_centroid_pixel(
         Initial 0-based image-local column (``peak_i``) and row (``peak_j``)
         peak pixel indices [px].
     psf_kernel : numpy.ndarray of float64
-        Non-empty 2D unit-sum local PSF convolution kernel centered on the
-        visit PSF.
+        Odd-sized centered 2D unit-sum local PSF kernel cross-correlated with
+        the image (matching ``afw::math::convolve``).
     psf_sigma_px : float
         Strictly positive finite PSF determinant radius [px] used for variance
         rescaling (``4 * pi * sigma**2``) and error estimation.
@@ -359,14 +358,22 @@ def sdss_centroid_pixel(
     ------
     ValueError
         If ``plane.variance`` is ``None``.
+
+    Notes
+    -----
+    ``psf_kernel`` is cross-correlated (unflipped) with the image, matching
+    LSST ``afw::math::convolve`` so an asymmetric PSF produces a strictly even
+    autocorrelation peaked at the true source center. Non-finite quadratic
+    steps (``NaN``) fail the step-size check and are treated as fatal
+    (returning the peak pixel coordinates and ``(nan, nan)`` uncertainties)
+    rather than propagating ``NaN`` coordinates.
     """
     if plane.variance is None:
         raise ValueError("sdss_centroid_pixel requires plane.variance to be set.")
-    kernel = np.asarray(psf_kernel, dtype=np.float64)
 
     vj, vi = plane.valid_slices
-    j0, j1 = int(vj.start), int(vj.stop)
-    i0, i1 = int(vi.start), int(vi.stop)
+    j0, j1 = vj.start, vj.stop
+    i0, i1 = vi.start, vi.stop
     vh, vw = j1 - j0, i1 - i0
     px, py = peak_i - i0, peak_j - j0
     if not (0 <= px < vw and 0 <= py < vh):
@@ -377,7 +384,7 @@ def sdss_centroid_pixel(
         plane.variance[vj, vi],
         px,
         py,
-        kernel,
+        psf_kernel,
         psf_sigma_px,
         is_negative=is_negative,
         binmax=binmax,
@@ -446,10 +453,12 @@ def propagate_pixel_covariance_to_sky(
     ra, dec = float(ra_a), float(dec_a)
     if not (math.isfinite(x_err) and math.isfinite(y_err)):
         return (ra, dec, np.nan, np.nan, np.nan)
-    jac = 3600.0 * plane.local_tan_cd(x_c_f, y_c_f)
+    ((cd00, cd01), (cd10, cd11)) = plane.local_tan_cd(x_c_f, y_c_f).tolist()
+    j00, j01 = 3600.0 * cd00, 3600.0 * cd01
+    j10, j11 = 3600.0 * cd10, 3600.0 * cd11
     vx = float(x_err) * float(x_err)
     vy = float(y_err) * float(y_err)
-    ra_err = math.sqrt(jac[0, 0] * jac[0, 0] * vx + jac[0, 1] * jac[0, 1] * vy)
-    dec_err = math.sqrt(jac[1, 0] * jac[1, 0] * vx + jac[1, 1] * jac[1, 1] * vy)
-    ra_dec_cov = float(jac[0, 0] * jac[1, 0] * vx + jac[0, 1] * jac[1, 1] * vy)
+    ra_err = math.sqrt(j00 * j00 * vx + j01 * j01 * vy)
+    dec_err = math.sqrt(j10 * j10 * vx + j11 * j11 * vy)
+    ra_dec_cov = j00 * j10 * vx + j01 * j11 * vy
     return (ra, dec, ra_err, dec_err, ra_dec_cov)

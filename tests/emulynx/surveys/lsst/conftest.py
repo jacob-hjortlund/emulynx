@@ -12,9 +12,10 @@ import pytest
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedFrame
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 
 from emulynx.hats_io import _canonicalize_validated_arrays, _sky_to_unit_vectors_canon
+from emulynx.images.grid import ImagePlane
 from emulynx.sampler import _sky_to_tangent_validated, _tangent_to_sky_validated
 from emulynx.surveys.lsst import BipartiteAssociation, NearestNeighbourAssociation, ObjectUpdate
 from emulynx.surveys.lsst.summaries import BAND_FLUX_METRICS, LSST_BANDS
@@ -156,6 +157,30 @@ def _make_lsst_detections(
     if extra:
         data.update(extra)
     return pd.DataFrame(data, index=idx)
+
+
+def _make_lsst_plane(
+    data: NDArray[np.float64],
+    variance: NDArray[np.float64] | None,
+    *,
+    ra0: float = 180.0,
+    dec0: float = 0.0,
+    rotation: float = 0.0,
+    pixel_scale: float = 0.2,
+    origin_i: int = 0,
+    origin_j: int = 0,
+    valid_bounds: tuple[int, int, int, int] | None = None,
+) -> ImagePlane:
+    """Build a lightweight ``ImagePlane`` for LSST pixel-stage unit tests."""
+    return ImagePlane(
+        data, variance, ra0, dec0, rotation, pixel_scale, origin_i, origin_j, valid_bounds=valid_bounds
+    )
+
+
+@pytest.fixture
+def make_lsst_plane() -> Callable[..., ImagePlane]:
+    """Return a factory constructing lightweight ``ImagePlane`` instances for LSST tests."""
+    return _make_lsst_plane
 
 
 @pytest.fixture
