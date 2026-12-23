@@ -221,6 +221,8 @@ class Stage:
         Execution cadence: ``'visit'``, ``'scene'``, or ``'survey'`` (``SceneStage`` only).
     on_demand : bool
         If True, execution defers until a downstream stage reads a product in ``writes``.
+    requires_output_path : bool
+        If True, :meth:`check_compatibility` rejects in-memory runs where ``output_path`` is ``None``.
     reads : tuple of str
         Workspace product names read during :meth:`run`.
     writes : tuple of (str or ProductSpec)
@@ -239,6 +241,7 @@ class Stage:
 
     scope: StageScope = "visit"
     on_demand: bool = False
+    requires_output_path: bool = False
 
     reads: tuple[str, ...] = ()
     writes: tuple[str | ProductSpec, ...] = ()
@@ -355,7 +358,17 @@ class Stage:
             Resolved per-class ``group_cols`` mapping for the run.
         class_labels : sequence of str, optional
             Active class labels present in the run's simulation inputs.
+
+        Raises
+        ------
+        CompatibilityError
+            If :attr:`requires_output_path` is True and ``output_path`` is ``None``.
         """
+        if self.requires_output_path and output_path is None:
+            raise CompatibilityError(
+                f"{type(self).__name__} requires output_path to be specified "
+                "(in-memory runs are not supported)."
+            )
 
     def required_interaction_radius(
         self,

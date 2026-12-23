@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import pickle
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -579,6 +580,19 @@ def test_stage_required_interaction_radius_and_scene_stage_check_noop(
 def test_stage_required_image_cutout_size_default() -> None:
     """Base Stage defaults required_image_cutout_size to 0."""
     assert Stage().required_image_cutout_size(stamp_size=51) == 0
+
+
+def test_stage_requires_output_path_enforcement(simple_survey_info: SurveyInfo, tmp_path: Path) -> None:
+    """Stage.requires_output_path defaults False and rejects output_path=None when True."""
+    assert Stage().requires_output_path is False
+
+    class _FileWritingStage(Stage):
+        requires_output_path = True
+
+    emu = PipelineEmulator([SceneStage(), _FileWritingStage()], stamp_size=51)
+    with pytest.raises(CompatibilityError, match="output_path"):
+        emu.check_compatibility(simple_survey_info, output_path=None)
+    emu.check_compatibility(simple_survey_info, output_path=tmp_path)
 
 
 def test_unique_obstable_filters_series_scalar_and_hazards(monkeypatch: pytest.MonkeyPatch) -> None:
