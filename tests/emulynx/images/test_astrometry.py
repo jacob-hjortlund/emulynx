@@ -13,10 +13,15 @@ from lightcurvelynx.obstable.obs_table import ObsTable
 from emulynx.images import (
     DEFAULT_ASTROMETRIC_ERROR_ARCSEC,
     DEFAULT_DETECTOR_CELL_PX,
+    FLUX_SCALE_STREAM,
+    SCIENCE_NOISE_STREAM,
+    TEMPLATE_NOISE_STREAM,
     detector_cell_indices,
     draw_astrometric_error,
+    draw_flux_scale_error,
     rotate_tangent_to_frame,
 )
+from emulynx.images.astrometry import _EAST_STREAM, _NORTH_STREAM
 from emulynx.sampler import KeyedSampler
 from emulynx.sampler import rotate_tangent_to_frame as sampler_rotate_tangent_to_frame
 
@@ -392,3 +397,130 @@ def test_astrometry_validation_and_overflow() -> None:
         detector_cell_indices(sampler, 0, 180.0, 89.9999999999, pixel_scale=0.2)
     with pytest.raises(ValueError, match="safe int64 range"):
         draw_astrometric_error(sampler, 0, 180.0, 89.9999999999, pixel_scale=0.2, astrometric_error=0.010)
+
+
+def test_draw_flux_scale_error_zero_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Zero flux_scale_error returns exact 1.0 without RNG draws while validating inputs."""
+    assert FLUX_SCALE_STREAM == "emulynx.flux_scale_error"
+    pixel_scale = 0.2
+    sampler = KeyedSampler(
+        seed=53, survey_name="astrometry_test", obstable=_make_astrometry_obstable(n_rows=2)
+    )
+
+    def _forbid_normal(*args: object, **kwargs: object) -> None:
+        pytest.fail("sampler._normal must not be called when flux_scale_error == 0.0")
+
+    monkeypatch.setattr(sampler, "_normal", _forbid_normal)
+
+    s_one = draw_flux_scale_error(sampler, 0, 180.0, 0.0, pixel_scale=pixel_scale, flux_scale_error=0.0)
+    assert type(s_one) is float and s_one == 1.0
+
+    obs_col = np.array([[0], [1]], dtype=np.int64)
+    ra_row = np.array([[180.0, 180.01, 179.99]], dtype=np.float64)
+    dec_row = np.array([[0.0, 0.01, -0.01]], dtype=np.float64)
+    arr_ones = draw_flux_scale_error(
+        sampler, obs_col, ra_row, dec_row, pixel_scale=pixel_scale, flux_scale_error=0.0
+    )
+    assert isinstance(arr_ones, np.ndarray) and arr_ones.dtype == np.float64 and arr_ones.shape == (2, 3)
+    np.testing.assert_array_equal(arr_ones, np.ones((2, 3), dtype=np.float64))
+
+    empty_ones = draw_flux_scale_error(sampler, 0, [], [], pixel_scale=pixel_scale, flux_scale_error=0.0)
+    assert isinstance(empty_ones, np.ndarray) and empty_ones.dtype == np.float64 and empty_ones.shape == (0,)
+
+    # Validation still executes when flux_scale_error == 0.0.
+    with pytest.raises(IndexError):
+        draw_flux_scale_error(sampler, 2, 180.0, 0.0, pixel_scale=pixel_scale, flux_scale_error=0.0)
+    with pytest.raises(ValueError):
+        draw_flux_scale_error(sampler, 0, np.nan, 0.0, pixel_scale=pixel_scale, flux_scale_error=0.0)
+    with pytest.raises(ValueError):
+        draw_flux_scale_error(sampler, 0, 180.0, 91.0, pixel_scale=pixel_scale, flux_scale_error=0.0)
+    with pytest.raises(ValueError):
+        draw_flux_scale_error(
+            sampler, 0, 180.0, 0.0, pixel_scale=pixel_scale, flux_scale_error=0.0, cell_size_px=0
+        )
+    with pytest.raises(TypeError):
+        draw_flux_scale_error(
+            sampler, 0, 180.0, 0.0, pixel_scale=pixel_scale, flux_scale_error=0.0, cell_size_px=True
+        )
+    with pytest.raises(ValueError, match="safe int64 range"):
+        draw_flux_scale_error(sampler, 0, 180.0, 89.9999999999, pixel_scale=pixel_scale, flux_scale_error=0.0)
+
+    monkeypatch.undo()
+    for bad_err in (-0.001, np.nan, np.inf, -np.inf, True):
+        with pytest.raises(ValueError):
+            draw_flux_scale_error(
+                sampler,
+                0,
+                180.0,
+                0.0,
+                pixel_scale=pixel_scale,
+                flux_scale_error=bad_err,  # type: ignore[arg-type]
+            )
+
+
+def test_draw_flux_scale_error_cell_sharing_order_invariance_and_streams() -> None:
+    """Flux scale is shared per cell, independent across cells/visits/order, and stream-isolated."""
+    pixel_scale = 0.2
+    sampler = KeyedSampler(
+        seed=59,
+        survey_name="astrometry_test",
+        obstable=_make_astrometry_obstable(n_rows=3, rotation=[0.0, 30.0, 60.0]),
+    )
+
+    ra_pair, dec_pair = sampler.tangent_to_sky(np.array([-50.0, 150.0]) * pixel_scale, [0.0, 0.0], 0)
+    ra_adj, dec_adj = sampler.tangent_to_sky(2200.0 * pixel_scale, 0.0, 0)
+
+    s_a = draw_flux_scale_error(sampler, 0, float(ra_pair[0]), float(dec_pair[0]), pixel_scale=pixel_scale)
+    s_b = draw_flux_scale_error(sampler, 0, float(ra_pair[1]), float(dec_pair[1]), pixel_scale=pixel_scale)
+    assert type(s_a) is float and type(s_b) is float
+    assert s_a == s_b
+
+    s_adj = draw_flux_scale_error(sampler, 0, float(ra_adj), float(dec_adj), pixel_scale=pixel_scale)
+    s_v1 = draw_flux_scale_error(sampler, 1, float(ra_pair[0]), float(dec_pair[0]), pixel_scale=pixel_scale)
+    assert s_adj != s_a
+    assert s_v1 != s_a
+
+    # Reversed/repeated vector ordering matches scalar draws bit-for-bit.
+    obs_vec = np.array([2, 0, 1, 0], dtype=np.int64)
+    ra_vec = np.array(
+        [float(ra_adj), float(ra_pair[1]), float(ra_pair[0]), float(ra_pair[0])], dtype=np.float64
+    )
+    dec_vec = np.array(
+        [float(dec_adj), float(dec_pair[1]), float(dec_pair[0]), float(dec_pair[0])], dtype=np.float64
+    )
+    vec = draw_flux_scale_error(sampler, obs_vec, ra_vec, dec_vec, pixel_scale=pixel_scale)
+    assert isinstance(vec, np.ndarray) and vec.dtype == np.float64 and vec.shape == (4,)
+    assert vec[1] == s_a and vec[2] == s_v1 and vec[3] == s_a
+    assert vec[0] == draw_flux_scale_error(sampler, 2, float(ra_adj), float(dec_adj), pixel_scale=pixel_scale)
+
+    # Empty array shape preserved even when flux_scale_error > 0.
+    empty_res = draw_flux_scale_error(sampler, 0, [], [], pixel_scale=pixel_scale, flux_scale_error=0.005)
+    assert isinstance(empty_res, np.ndarray) and empty_res.dtype == np.float64 and empty_res.shape == (0,)
+
+    # Stream is distinct and yields different normal draws than astrometry and pixel-noise streams.
+    other_streams = (_EAST_STREAM, _NORTH_STREAM, SCIENCE_NOISE_STREAM, TEMPLATE_NOISE_STREAM)
+    assert FLUX_SCALE_STREAM not in other_streams
+    ci, cj = detector_cell_indices(sampler, 0, float(ra_pair[0]), float(dec_pair[0]), pixel_scale=pixel_scale)
+    z_flux = float(sampler._normal(FLUX_SCALE_STREAM, 0, ci, cj).item())
+    for other in other_streams:
+        assert float(sampler._normal(other, 0, ci, cj).item()) != z_flux
+
+
+def test_draw_flux_scale_error_statistical_distribution() -> None:
+    """Across 2,000 independent cells, mean is 1.0 +/- 0.001 and std matches 0.005 within 10%."""
+    n_cells = 2000
+    pixel_scale = 0.2
+    sigma = 0.005
+    sampler = KeyedSampler(
+        seed=67, survey_name="astrometry_test", obstable=_make_astrometry_obstable(n_rows=n_cells)
+    )
+    obs_all = np.arange(n_cells, dtype=np.int64)
+    ra_all = np.full(n_cells, 180.0, dtype=np.float64)
+    dec_all = np.full(n_cells, 0.0, dtype=np.float64)
+
+    scales = draw_flux_scale_error(
+        sampler, obs_all, ra_all, dec_all, pixel_scale=pixel_scale, flux_scale_error=sigma
+    )
+    assert isinstance(scales, np.ndarray) and scales.dtype == np.float64 and scales.shape == (n_cells,)
+    assert abs(float(np.mean(scales)) - 1.0) <= 0.001
+    assert abs(float(np.std(scales)) - sigma) <= 0.10 * sigma

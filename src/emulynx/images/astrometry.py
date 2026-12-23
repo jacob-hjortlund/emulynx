@@ -1,4 +1,4 @@
-"""Boresight-centered detector-cell astrometric error helpers."""
+"""Boresight-centered detector-cell astrometric and flux-scale error helpers."""
 
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ from ..sampler import (
 __all__ = [
     "DEFAULT_ASTROMETRIC_ERROR_ARCSEC",
     "DEFAULT_DETECTOR_CELL_PX",
+    "FLUX_SCALE_STREAM",
     "detector_cell_indices",
     "draw_astrometric_error",
+    "draw_flux_scale_error",
     "rotate_tangent_to_frame",
 ]
 
@@ -29,6 +31,9 @@ DEFAULT_DETECTOR_CELL_PX: int = 4000
 
 DEFAULT_ASTROMETRIC_ERROR_ARCSEC: float = 0.010
 """Default per-axis RMS astrometric error [arcsec] per visit and detector cell."""
+
+FLUX_SCALE_STREAM: str = "emulynx.flux_scale_error"
+"""Reserved keyed-sampler stream for per-visit, per-detector-cell flux-scale errors."""
 
 _EAST_STREAM: str = "emulynx.astrometric_error_east"
 _NORTH_STREAM: str = "emulynx.astrometric_error_north"
@@ -233,3 +238,76 @@ def draw_astrometric_error(
     if is_scalar:
         return float(d_east.item()), float(d_north.item())
     return np.asarray(d_east, dtype=np.float64), np.asarray(d_north, dtype=np.float64)
+
+
+def draw_flux_scale_error(
+    sampler: KeyedSampler,
+    obs_idx: int | ArrayLike,
+    ra_deg: float | ArrayLike,
+    dec_deg: float | ArrayLike,
+    *,
+    pixel_scale: float,
+    flux_scale_error: float = 0.005,
+    cell_size_px: int = DEFAULT_DETECTOR_CELL_PX,
+) -> float | NDArray[np.float64]:
+    """Draw keyed multiplicative per-cell flux-scale errors for visits.
+
+    Targets falling in the same ``(obs_idx, cell_i, cell_j)`` share an identical
+    Gaussian draw ``1 + flux_scale_error * z`` with ``z ~ Normal(0, 1)`` from the
+    reserved stream :data:`FLUX_SCALE_STREAM` (``"emulynx.flux_scale_error"``).
+    Distinct cells or visits receive independent draws.
+
+    Parameters
+    ----------
+    sampler : KeyedSampler
+        Stateless keyed random sampler attached to the survey ``ObsTable``.
+    obs_idx : int or array-like of int
+        Non-boolean visit row index or indices into ``sampler.obstable``.
+    ra_deg, dec_deg : float or array-like of float
+        Target sky coordinates [deg] (``dec_deg`` in ``[-90, 90]``), broadcast with
+        ``obs_idx``.
+    pixel_scale : float
+        Detector pixel scale [arcsec / pixel]; must be strictly positive and finite.
+    flux_scale_error : float, optional
+        Fractional Gaussian RMS flux-scale error (dimensionless, default ``0.005``).
+        Must be finite and ``>= 0.0``. When ``0.0``, validates visit bounds,
+        coordinates, and detector-cell projection and returns ``1.0`` without
+        invoking the RNG.
+    cell_size_px : int, optional
+        Square detector-cell width [pixels] (default :data:`DEFAULT_DETECTOR_CELL_PX`).
+        Must be a non-boolean integer ``>= 1``.
+
+    Returns
+    -------
+    float or numpy.ndarray of float64
+        Multiplicative flux-scale factor(s) centered on ``1.0``. Returns a Python
+        ``float`` when all of ``obs_idx``, ``ra_deg``, and ``dec_deg`` are 0D scalars,
+        otherwise a ``float64`` array with their broadcast shape.
+
+    Raises
+    ------
+    TypeError
+        If ``obs_idx`` or ``cell_size_px`` is boolean or non-integer.
+    IndexError
+        If any ``obs_idx`` lies outside ``[0, len(sampler.obstable))``.
+    ValueError
+        If ``sampler.obstable`` is ``None``, parameters are invalid/non-finite/negative,
+        input pandas ``Series`` have misaligned indexes, coordinates are non-finite or
+        outside ``dec`` ``[-90, 90]``, or projected pixel coordinates exceed
+        ``_MAX_LATTICE_COORD``.
+    """
+    scale_err = require_float(
+        flux_scale_error, name="flux_scale_error", min_val=0.0, strict_min=False, allow_inf=False
+    )
+    obstable, scale, cell_px, obs_arr, ra_arr, dec_arr, out_shape = _prepare_astrometry_inputs(
+        sampler, obs_idx, ra_deg, dec_deg, pixel_scale=pixel_scale, cell_size_px=cell_size_px
+    )
+    cell_i, cell_j = _cell_indices_validated(
+        sampler, obstable, obs_arr, ra_arr, dec_arr, pixel_scale=scale, cell_size_px=cell_px
+    )
+    if scale_err == 0.0:
+        result = np.ones(out_shape, dtype=np.float64)
+    else:
+        z = sampler._normal(FLUX_SCALE_STREAM, obs_arr, cell_i, cell_j)
+        result = np.asarray(1.0 + scale_err * z, dtype=np.float64).reshape(out_shape)
+    return float(result.item()) if out_shape == () else result

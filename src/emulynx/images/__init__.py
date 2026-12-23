@@ -8,8 +8,10 @@ if TYPE_CHECKING:
     from ._render import StaticLightPlane as StaticLightPlane
     from .astrometry import DEFAULT_ASTROMETRIC_ERROR_ARCSEC as DEFAULT_ASTROMETRIC_ERROR_ARCSEC
     from .astrometry import DEFAULT_DETECTOR_CELL_PX as DEFAULT_DETECTOR_CELL_PX
+    from .astrometry import FLUX_SCALE_STREAM as FLUX_SCALE_STREAM
     from .astrometry import detector_cell_indices as detector_cell_indices
     from .astrometry import draw_astrometric_error as draw_astrometric_error
+    from .astrometry import draw_flux_scale_error as draw_flux_scale_error
     from .astrometry import rotate_tangent_to_frame as rotate_tangent_to_frame
     from .galaxy_light import GalaxyLight as GalaxyLight
     from .grid import ImagePlane as ImagePlane
@@ -45,6 +47,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CoaddTemplates": (".templates", "CoaddTemplates"),
     "DEFAULT_ASTROMETRIC_ERROR_ARCSEC": (".astrometry", "DEFAULT_ASTROMETRIC_ERROR_ARCSEC"),
     "DEFAULT_DETECTOR_CELL_PX": (".astrometry", "DEFAULT_DETECTOR_CELL_PX"),
+    "FLUX_SCALE_STREAM": (".astrometry", "FLUX_SCALE_STREAM"),
     "GalaxyLight": (".galaxy_light", "GalaxyLight"),
     "Gaussian": (".psf", "Gaussian"),
     "ImagePlane": (".grid", "ImagePlane"),
@@ -68,6 +71,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "compute_scene_reference": (".grid", "compute_scene_reference"),
     "detector_cell_indices": (".astrometry", "detector_cell_indices"),
     "draw_astrometric_error": (".astrometry", "draw_astrometric_error"),
+    "draw_flux_scale_error": (".astrometry", "draw_flux_scale_error"),
     "draw_visit_pixel_noise": (".noise", "draw_visit_pixel_noise"),
     "psf_native_half_width": (".psf", "psf_native_half_width"),
     "psf_to_fourier": (".psf", "psf_to_fourier"),
