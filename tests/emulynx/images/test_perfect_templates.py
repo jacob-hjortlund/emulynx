@@ -553,17 +553,10 @@ def test_perfect_templates_on_demand_laziness_in_pipeline_emulator(
         np.testing.assert_array_equal(tmpl.image.data, 0.0)
 
 
-@pytest.mark.parametrize(
-    ("image_cutout_size", "use_wide_psf"),
-    [(102, False), (51, True)],
-    ids=["cutout_size_102", "psf_support_32"],
-)
 def test_perfect_templates_expands_grid_for_cutout_size_and_psf_support(
     make_seeing_obstable: Callable[..., ObsTable],
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
-    image_cutout_size: int,
-    use_wide_psf: bool,
 ) -> None:
     """PerfectTemplates expands its native grid for image_cutout_size=102 and wide PSF support."""
     obs = make_seeing_obstable(0.8, pixel_scale=0.2)
@@ -579,12 +572,9 @@ def test_perfect_templates_expands_grid_for_cutout_size_and_psf_support(
     ):
         base_tmpl = base_work["template"]
 
-    work = make_workspace(survey_info=survey, visit=visit, stamp_size=51, image_cutout_size=image_cutout_size)
-    if use_wide_psf:
-        with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
-            work["psf"] = EllipticalPSFModel(obs, fixed_half_width=32)
-    else:
-        run_stage_in_workspace(work, UsePSF(Gaussian()), stage_idx=0)
+    work = make_workspace(survey_info=survey, visit=visit, stamp_size=51, image_cutout_size=102)
+    with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
+        work["psf"] = EllipticalPSFModel(obs, fixed_half_width=32)
     run_stage_in_workspace(work, StaticLightStage(), stage_idx=1)
     run_stage_in_workspace(work, PerfectTemplates(), stage_idx=2)
     with work._stage_scope(

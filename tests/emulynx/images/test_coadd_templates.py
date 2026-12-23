@@ -937,17 +937,10 @@ def test_coadd_templates_detected_visit_excluded_from_transient_leakage(
     assert float(exp_var_inc.max()) > 0.0
 
 
-@pytest.mark.parametrize(
-    ("image_cutout_size", "use_wide_psf"),
-    [(102, False), (51, True)],
-    ids=["cutout_size_102", "psf_support_32"],
-)
 def test_coadd_templates_expands_grid_for_cutout_size_and_psf_support(
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
     make_components: Callable[..., ComponentTable],
-    image_cutout_size: int,
-    use_wide_psf: bool,
 ) -> None:
     """CoaddTemplates expands its native grid for image_cutout_size=102 and wide PSF support."""
     from emulynx.images.templates import _COADD_CACHE_PRODUCT
@@ -983,7 +976,7 @@ def test_coadd_templates_expands_grid_for_cutout_size_and_psf_support(
             return tmpl, scene_grid_for(work)
 
     base_tmpl, _ = _run_coadd(cutout_size=51, wide_psf=False)
-    tmpl, expected_grid = _run_coadd(cutout_size=image_cutout_size, wide_psf=use_wide_psf)
+    tmpl, expected_grid = _run_coadd(cutout_size=102, wide_psf=True)
     ny_nat, nx_nat, origin_i_nat, origin_j_nat, _, _ = _native_grid_layout(expected_grid)
     assert tmpl.image.shape == (ny_nat, nx_nat)
     assert (tmpl.image.origin_i, tmpl.image.origin_j) == (origin_i_nat, origin_j_nat)

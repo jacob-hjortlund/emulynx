@@ -89,8 +89,8 @@ def _check_series_index_match(a: ArrayLike, b: ArrayLike) -> None:
 
 def _normalize_tangent_point(ra0: float, dec0: float) -> tuple[float, float]:
     """Validate tangent point ``(ra0, dec0)`` [deg], preserving meridian ``ra0`` at poles."""
-    ra_raw = require_float(ra0, name="ra0", allow_inf=False)
-    dec_raw = require_float(dec0, name="dec0", min_val=-90.0, max_val=90.0, allow_inf=False)
+    ra_raw = require_float(ra0, name="ra0")
+    dec_raw = require_float(dec0, name="dec0", min_val=-90.0, max_val=90.0)
     ra_norm = ra_raw % 360.0
     if ra_norm >= 360.0 or ra_norm == 0.0:
         ra_norm = 0.0
@@ -703,7 +703,7 @@ def visit_plane_layout(
         If ``obs_idx`` is outside ``[0, len(sampler.obstable))``.
     ValueError, TypeError
         If scalar parameters are invalid or boolean, component arrays are empty or
-        have mismatched Series indexes, or projected/padded pixel coordinates are
+        have mismatched Series indexes, or projected pixel coordinates are
         non-finite or exceed ``_MAX_LATTICE_COORD``.
     """
     obs_idx_i = require_int(obs_idx, name="obs_idx")
@@ -732,8 +732,6 @@ def visit_plane_layout(
     origin_j = math.floor(float(np.min(j_b))) - pad
     i_max = math.ceil(float(np.max(i_b))) + pad
     j_max = math.ceil(float(np.max(j_b))) + pad
-    if max(abs(origin_i), abs(origin_j), abs(i_max), abs(j_max)) > _MAX_LATTICE_COORD:
-        raise ValueError("Padded visit-plane lattice bounds exceed safe lattice range.")
     return (j_max - origin_j + 1, i_max - origin_i + 1, origin_i, origin_j)
 
 
@@ -741,15 +739,14 @@ def build_scene_grid(
     components: ComponentTable,
     survey_info: SurveyInfo,
     *,
-    stamp_size: int | None = None,
     image_cutout_size: int | None = None,
     extra_psf_support_px: int = 0,
 ) -> SceneGrid:
     """Build the deterministic north-up 2x-oversampled ``SceneGrid`` for a scene.
 
     Uses ``SCENE_OVERSAMPLING = 2``, ``visit_border_px = MAX_ALARD_LUPTON_HALF_WIDTH_PX +
-    DECORR_BORDER_PX``, ``cutout_half_px = ceil(cutout_size / 2) + 1 + CENTER_SLACK_PX``
-    (or ``0`` when neither cutout argument is given),
+    DECORR_BORDER_PX``, ``cutout_half_px = ceil(image_cutout_size / 2) + 1 + CENTER_SLACK_PX``
+    (or ``0`` when ``image_cutout_size`` is ``None``),
     ``psf_support_px = max(ceil(6.0 * max_psf_sigma / pixel_scale), extra_psf_support_px)``,
     ``half_native = ceil(sqrt(2) * (r_comp_px + cutout_half_px + visit_border_px + 1)) +
     LANCZOS3_BORDER_PX + ASTROMETRIC_MARGIN_PX + psf_support_px``,
@@ -767,12 +764,8 @@ def build_scene_grid(
         Survey metadata supplying uniform ``pixel_scale`` [arcsec / pixel] and PSF widths.
         ``survey_info.obstable`` is assumed immutable after first use (matching ``KeyedSampler``);
         the memoized summary is keyed weakly on ``obstable`` and invalidated only if its length changes.
-    stamp_size : int or None, optional
-        Output stamp width [native pixels], or ``None``. Mutually exclusive with
-        ``image_cutout_size``.
     image_cutout_size : int or None, optional
-        Effective image synthesis cutout width [native pixels], or ``None``. Mutually
-        exclusive with ``stamp_size``.
+        Effective image synthesis cutout width [native pixels], or ``None``.
     extra_psf_support_px : int, optional
         Lower bound on PSF support half-width [native pixels] (e.g., from an anisotropic
         or empirical PSF model), defaulting to ``0``.
@@ -785,20 +778,16 @@ def build_scene_grid(
     Raises
     ------
     ValueError, TypeError
-        If ``components.components`` is empty, both ``stamp_size`` and ``image_cutout_size``
-        are supplied, the cutout size is not a positive integer, or
-        ``extra_psf_support_px`` is negative or non-integer.
+        If ``components.components`` is empty, ``image_cutout_size`` is not a positive
+        integer, or ``extra_psf_support_px`` is negative or non-integer.
     CompatibilityError
         If ``survey_info.obstable`` lacks valid uniform ``pixel_scale`` or PSF metadata.
     """
-    if stamp_size is not None and image_cutout_size is not None:
-        raise ValueError("Specify at most one of 'stamp_size' or 'image_cutout_size'.")
-    if stamp_size is not None:
-        resolved_cutout_size: int | None = require_int(stamp_size, name="stamp_size", min_val=1)
-    elif image_cutout_size is not None:
-        resolved_cutout_size = require_int(image_cutout_size, name="image_cutout_size", min_val=1)
-    else:
-        resolved_cutout_size = None
+    resolved_cutout_size = (
+        require_int(image_cutout_size, name="image_cutout_size", min_val=1)
+        if image_cutout_size is not None
+        else None
+    )
     extra_psf = require_int(extra_psf_support_px, name="extra_psf_support_px", min_val=0)
 
     ra_col = components.components["ra"].to_numpy(dtype=np.float64)

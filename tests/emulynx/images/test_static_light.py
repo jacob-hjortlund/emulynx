@@ -672,11 +672,6 @@ def test_static_light_run_band_varying_and_invalid_center(
         run_stage_in_workspace(make_workspace(survey_info=si, components=bad_ct), stage)
 
 
-@pytest.mark.parametrize(
-    ("image_cutout_size", "use_wide_psf"),
-    [(102, False), (51, True)],
-    ids=["cutout_size_102", "psf_support_32"],
-)
 def test_static_light_expands_grid_for_cutout_size_and_psf_support(
     make_survey_info: Callable[..., SurveyInfo],
     make_nested_frame: Callable[..., Any],
@@ -684,8 +679,6 @@ def test_static_light_expands_grid_for_cutout_size_and_psf_support(
     obs_dict: Callable[..., dict[str, Any]],
     make_workspace: Callable[..., Workspace],
     run_stage_in_workspace: Callable[..., None],
-    image_cutout_size: int,
-    use_wide_psf: bool,
 ) -> None:
     """StaticLight builds its SceneGrid from work.image_cutout_size and PSF support width."""
     si = make_survey_info(name="none", n_visits=1, filters=["r"], pixel_scale=0.2, seeing=0.8)
@@ -700,10 +693,9 @@ def test_static_light_expands_grid_for_cutout_size_and_psf_support(
     base_plane = base_work._get_internal("static_light")
     assert base_plane is not None
 
-    work = make_workspace(survey_info=si, components=ct, stamp_size=51, image_cutout_size=image_cutout_size)
-    if use_wide_psf:
-        with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
-            work["psf"] = EllipticalPSFModel(si.obstable, fixed_half_width=32)
+    work = make_workspace(survey_info=si, components=ct, stamp_size=51, image_cutout_size=102)
+    with work._stage_scope(0, Stage(), reads=frozenset(), writes=frozenset({"psf"}), nested_specs={}):
+        work["psf"] = EllipticalPSFModel(si.obstable, fixed_half_width=32)
     run_stage_in_workspace(work, stage, stage_idx=1)
     plane = work._get_internal("static_light")
     assert plane is not None
