@@ -14,17 +14,15 @@ from lightcurvelynx.survey_info import SurveyInfo
 from numpy.typing import NDArray
 
 from .._validation import (
-    _isin_sorted_int64,
-    _sorted_run_spans,
     coerce_float64_array,
     require_bool,
     require_float,
     require_int,
 )
 from ..exceptions import CompatibilityError
-from ..sampler import sky_to_tangent
 from ..stages import StageScope, TemplatesStage, _unique_obstable_filters, _validate_obstable_float_col
 from ..workspace import ProductSpec, PSFModel, SceneHistory, VisitContext, Workspace
+from ._scene_index import PointSourceTriples, index_scene_point_sources
 from .astrometry import DEFAULT_DETECTOR_CELL_PX, draw_astrometric_error
 from .grid import (
     _UNIFORM_SCALE_RTOL,
@@ -53,7 +51,6 @@ _COADD_CACHE_PRODUCT: str = "_coadd_template_cache"
 _EMPTY_INT64: NDArray[np.int64] = np.empty(0, dtype=np.int64)
 _EMPTY_INT64.flags.writeable = False
 _F64Pair = tuple[NDArray[np.float64], NDArray[np.float64]]
-_F64Triple = tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
 
 
 @dataclass(frozen=True, eq=False)
@@ -478,7 +475,7 @@ class _SceneTemplateCache:
     selection_cache: dict[str, Any] = field(default_factory=dict)
     _band_var_zp: dict[str, _F64Pair] = field(default_factory=dict)
     _band_astro: dict[str, _F64Pair] = field(default_factory=dict)
-    transients_by_obs: dict[int, _F64Triple] = field(default_factory=dict)
+    transients_by_obs: dict[int, PointSourceTriples] = field(default_factory=dict)
 
     @classmethod
     def from_workspace(cls, work: Workspace) -> _SceneTemplateCache:
@@ -515,8 +512,13 @@ class _SceneTemplateCache:
                 cache._obs_to_band_pos.update((o, (band_str, i)) for i, o in enumerate(obs_list))
                 cache._excluded_by_band[band_str] = np.zeros(obs_sorted.size, dtype=np.bool_)
                 cache._first_excluded_pos[band_str] = int(obs_sorted.size)
-            cache.transients_by_obs = _index_scene_transients(
-                work["components"].observations, grid, layout, covering
+            cache.transients_by_obs = index_scene_point_sources(
+                work["components"].observations,
+                grid,
+                pixel_scale=grid.native_pixel_scale,
+                origin_i=layout[2],
+                origin_j=layout[3],
+                covering=covering,
             )
         return cache
 
@@ -585,47 +587,9 @@ class _SceneTemplateCache:
         return out
 
 
-def _index_scene_transients(
-    observations: pd.DataFrame,
-    grid: SceneGrid,
-    layout: tuple[int, int, int, int, int, int],
-    covering: NDArray[np.int64],
-) -> dict[int, _F64Triple]:
-    """Index positive-flux covering transient rows by ``obs_idx`` in native pixel coordinates."""
-    flux_all = observations["flux_perfect"].to_numpy(dtype=np.float64)
-    pos_rows = np.flatnonzero(flux_all > 0.0)
-    if pos_rows.size == 0:
-        return {}
-    obs_all = observations["obs_idx"].to_numpy(dtype=np.int64)
-    obs_pos = obs_all[pos_rows]
-    in_cov = _isin_sorted_int64(obs_pos, np.sort(covering))
-    if not bool(np.any(in_cov)):
-        return {}
-
-    sel_rows = pos_rows[in_cov]
-    sel_obs = obs_pos[in_cov]
-    sel_flux = flux_all[sel_rows]
-    sel_ra = observations["ra"].to_numpy(dtype=np.float64)[sel_rows]
-    sel_dec = observations["dec"].to_numpy(dtype=np.float64)[sel_rows]
-    x_e, y_n = sky_to_tangent(sel_ra, sel_dec, grid.ra0, grid.dec0)
-    _, _, origin_i_nat, origin_j_nat, _, _ = layout
-    native_scale = grid.native_pixel_scale
-    i_c = x_e / native_scale - origin_i_nat
-    j_c = y_n / native_scale - origin_j_nat
-
-    order = np.argsort(sel_obs, kind="stable")
-    s_obs = sel_obs[order]
-    s_ic, s_jc, s_flux = i_c[order], j_c[order], sel_flux[order]
-    starts, stops = _sorted_run_spans(s_obs)
-    return {
-        int(s_obs[st]): (s_ic[st:en], s_jc[st:en], s_flux[st:en])
-        for st, en in zip(starts.tolist(), stops.tolist(), strict=True)
-    }
-
-
 def _add_visit_transients(
     img_v: NDArray[np.float64],
-    transients: _F64Triple,
+    transients: PointSourceTriples,
     psf: PSFModel,
     obs_idx: int,
     native_scale: float,
