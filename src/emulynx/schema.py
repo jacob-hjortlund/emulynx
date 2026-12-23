@@ -617,6 +617,25 @@ def _build_object_lightcurve_rows(
     return _ObjectLightcurve(mjd_arr, obs_arr, d_idx_arr, f_idx_arr, ora_arr, odec_arr), det_map
 
 
+def _resolve_row_truth_widths(ctx: _SceneAssemblyCtx, lc: _ObjectLightcurve) -> NDArray[np.float64] | None:
+    """Resolve per-row truth square width ``max(stamp_size, cutout_size)`` with ``det`` precedence."""
+    det_cs = ctx.det.stage_cols.get("cutout_size") if ctx.det is not None else None
+    for_cs = ctx.forced.stage_cols.get("cutout_size") if ctx.forced is not None else None
+    if det_cs is None and for_cs is None:
+        return None
+    cs = np.full(lc.obs_idx.size, np.nan, dtype=np.float64)
+    has_d = lc.det_idx >= 0
+    if det_cs is not None and bool(np.any(has_d)):
+        det_arr = det_cs.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+        cs[has_d] = det_arr[lc.det_idx[has_d]]
+    if for_cs is not None:
+        use_f = (~has_d) & (lc.forced_idx >= 0)
+        if bool(np.any(use_f)):
+            for_arr = for_cs.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+            cs[use_f] = for_arr[lc.forced_idx[use_f]]
+    return np.where(np.isfinite(cs) & (cs > ctx.stamp_size), cs, float(ctx.stamp_size))
+
+
 def _compute_truth_slice(
     ctx: _SceneAssemblyCtx,
     lc: _ObjectLightcurve,
@@ -647,6 +666,7 @@ def _compute_truth_slice(
         return None
 
     matched_tids: set[int] = set()
+    row_widths = _resolve_row_truth_widths(ctx, lc)
     half_width_factor = 0.5 * ctx.stamp_size
     obs_list = lc.obs_idx.tolist()
     for k in np.flatnonzero(finite_center).tolist():
@@ -672,7 +692,7 @@ def _compute_truth_slice(
             float(c_ra_arr[k]),
             float(c_dec_arr[k]),
             rot_deg=rot_deg,
-            half_width=half_width_factor * pix_scale,
+            half_width=(half_width_factor if row_widths is None else 0.5 * float(row_widths[k])) * pix_scale,
             p_ra=p_ra,
             p_dec=p_dec,
         )

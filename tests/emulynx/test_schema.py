@@ -1676,3 +1676,120 @@ def test_assemble_region_output_border_errors_and_boundary_tolerance(
     for bad_margin in (-1.0, float("nan"), float("inf"), True):
         with pytest.raises(ValueError, match="margin"):
             _assemble([], obstable, region=(0, 0), margin=bad_margin)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("rotation_deg", (0.0, 35.0))
+def test_truth_map_expands_for_per_row_cutout_size(
+    simple_obstable: ObsTable,
+    make_nested_frame: Callable[..., NestedFrame],
+    comp_row: Callable[..., dict[str, Any]],
+    obs_dict: Callable[..., dict[str, Any]],
+    rotation_deg: float,
+) -> None:
+    """Truth containment expands per row to max(stamp_size, cutout_size) with det-wins precedence."""
+    if rotation_deg == 0.0:
+        obstable = simple_obstable
+    else:
+        obstable = simple_obstable.copy()
+        obstable.add_column("rotation", np.full(len(obstable), rotation_deg))
+
+    # Component A at (180.0, 0.0); B at 36 px East (7.2", outside 51 px, inside 102 px at 0 and 35 deg);
+    # C at 20 px East (4.0", inside 51 px, outside 30 px at 0 and 35 deg).
+    ra_b, dec_b = tangent_to_sky(7.2, 0.0, 180.0, 0.0)
+    ra_c, dec_c = tangent_to_sky(4.0, 0.0, 180.0, 0.0)
+    v0 = VisitContext(0, 60000.0, "r", 0.2, rotation_deg, 0.3, None)
+    objs = _make_obj_df(scene_id=0, local_object_id=0, ra=180.0, dec=0.0, first_mjd=60000.0)
+    declared_cs = (
+        ColumnSpec("cutout_size", "detection", pd.Int16Dtype()),
+        ColumnSpec("cutout_size", "forced", pd.Int16Dtype()),
+    )
+
+    def _run_case(
+        neighbor_ra: float,
+        neighbor_dec: float,
+        *,
+        det_cs: int | Any = ...,
+        forced_cs: int | Any = ...,
+        include_det: bool = True,
+        declared: Sequence[ColumnSpec] = declared_cs,
+    ) -> NestedFrame:
+        nf = make_nested_frame(
+            [
+                comp_row(0, 180.0, 0.0, [obs_dict(obs_idx=0, mjd=60000.0, flux=100.0)]),
+                comp_row(
+                    1, float(neighbor_ra), float(neighbor_dec), [obs_dict(obs_idx=0, mjd=60000.0, flux=50.0)]
+                ),
+            ]
+        )
+        ct = build_component_table({"SNIa": nf}, survey_idx=0)
+        det_df: pd.DataFrame | None = None
+        if include_det:
+            det_data: dict[str, Any] = {
+                "scene_id": [0],
+                "obs_idx": [0],
+                "ra": [180.0],
+                "dec": [0.0],
+                "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+            }
+            if det_cs is not ...:
+                det_data["cutout_size"] = pd.array([det_cs], dtype=pd.Int16Dtype())
+            det_df = pd.DataFrame(det_data)
+        forced_df: pd.DataFrame | None = None
+        if forced_cs is not ...:
+            forced_df = pd.DataFrame(
+                {
+                    "scene_id": [0],
+                    "obs_idx": [0],
+                    "local_object_id": [0],
+                    "obj_ra": [180.0],
+                    "obj_dec": [0.0],
+                    "forced_flux": [10.0],
+                    "forced_fluxerr": [2.0],
+                    "cutout_size": pd.array([forced_cs], dtype=pd.Int16Dtype()),
+                }
+            )
+        hist = SceneHistory()
+        hist._append_visit(v0, det_df, forced_df, objs, scene_id=0)
+        frame, _ = _assemble(
+            [SceneExecutionResult(0, ct, objs, None, hist, {}, [])],
+            obstable,
+            declared_columns=declared,
+            stamp_size=51,
+        )
+        return frame
+
+    # Case 1: cutout_size absent -> only {A}.
+    f1 = _run_case(float(ra_b), float(dec_b), declared=())
+    assert list(f1["truth"].iloc[0]["truth_id"]) == [0]
+
+    # Case 2: detection cutout_size=102 (Int16) -> {A, B}.
+    f2 = _run_case(float(ra_b), float(dec_b), det_cs=102)
+    assert list(f2["truth"].iloc[0]["truth_id"]) == [0, 1]
+
+    # Case 3: detection cutout_size=pd.NA -> falls back to stamp_size=51 -> {A}.
+    f3 = _run_case(float(ra_b), float(dec_b), det_cs=pd.NA)
+    assert list(f3["truth"].iloc[0]["truth_id"]) == [0]
+
+    # Case 4: detection cutout_size=30 < stamp_size=51 -> max(51, 30) == 51 includes neighbor at 20 px.
+    f4 = _run_case(float(ra_c), float(dec_c), det_cs=30)
+    assert list(f4["truth"].iloc[0]["truth_id"]) == [0, 1]
+
+    # Case 5a: dual det+forced row with det=30, forced=102 -> det wins (W=51) -> {A}.
+    f5a = _run_case(float(ra_b), float(dec_b), det_cs=30, forced_cs=102)
+    assert list(f5a["truth"].iloc[0]["truth_id"]) == [0]
+    assert int(f5a["lightcurve"].iloc[0]["cutout_size"].iloc[0]) == 30
+
+    # Case 5b: dual det+forced row with det=pd.NA, forced=102 -> det wins (<NA> -> W=51) -> {A}.
+    f5b = _run_case(float(ra_b), float(dec_b), det_cs=pd.NA, forced_cs=102)
+    assert list(f5b["truth"].iloc[0]["truth_id"]) == [0]
+    assert pd.isna(f5b["lightcurve"].iloc[0]["cutout_size"].iloc[0])
+
+    # Case 5c: forced-only visit with forced=102 -> {A, B}.
+    f5c = _run_case(float(ra_b), float(dec_b), forced_cs=102, include_det=False)
+    assert list(f5c["truth"].iloc[0]["truth_id"]) == [0, 1]
+    assert int(f5c["lightcurve"].iloc[0]["cutout_size"].iloc[0]) == 102
+
+    # Case 5d: dual row where det omits cutout_size column while declared on det+forced -> det wins (W=51).
+    f5d = _run_case(float(ra_b), float(dec_b), forced_cs=102)
+    assert list(f5d["truth"].iloc[0]["truth_id"]) == [0]
+    assert pd.isna(f5d["lightcurve"].iloc[0]["cutout_size"].iloc[0])
