@@ -321,6 +321,7 @@ def test_default_neutral_configuration_and_readonly_properties() -> None:
         ({"alard_deg_gauss": (2,), "alard_sig_gauss": (1.0,), "alard_gauss_beta": 0.0}, ValueError),
         ({"alard_min_sig": 0.0}, ValueError),
         ({"alard_min_sig_deconv": 0.0}, ValueError),
+        ({"kernel_size_fwhm_scaling": 0.0}, ValueError),
         ({"kernel_size_fwhm_scaling": np.nan}, ValueError),
         ({"kernel_size_min": 20}, ValueError),
         ({"kernel_size_min": 1}, ValueError),
@@ -328,6 +329,7 @@ def test_default_neutral_configuration_and_readonly_properties() -> None:
         ({"kernel_size_max": 37}, ValueError),
         ({"kernel_size_max": 19}, ValueError),
         ({"astrometric_error": -0.001}, ValueError),
+        ({"flux_scale_error": -0.01}, ValueError),
         ({"flux_scale_error": 0.11}, ValueError),
         ({"cell_size_px": 0}, ValueError),
         ({"do_decorrelation": np.bool_(True)}, TypeError),
@@ -397,10 +399,11 @@ def test_output_planes_aligned_constant_bounds_and_stateless_caching(
     assert cache1 is not None and index_calls == 1
     sci2, _, _ = _assert_aligned(*env.run(work1, s_est, 2, tstage=coadd), 17)
     assert sci2.valid_bounds == sci1.valid_bounds and len(fit_log) == 2
-    assert fit_log[0][2].shape != fit_log[1][2].shape
+    assert fit_log[0][2].shape != fit_log[1][2].shape and fit_log[1][2].shape[0] > 25
     _assert_aligned(*env.run(work1, s_est, 1, tstage=coadd), 17)
     assert _read_product(work1, _sci_stage_mod._SCIENCE_DIFF_CACHE_PRODUCT) is cache1 and index_calls == 1
-    _assert_aligned(*env.run(work1, s_k25, 1, tstage=coadd), 12 + DECORR_BORDER_PX)
+    _assert_aligned(*env.run(work1, s_k25, 2, tstage=coadd), 12 + DECORR_BORDER_PX)
+    assert fit_log[-1][2].shape == (25, 25)
 
     # Reuse the same stage instance on a second point-source-only scene (static_light=None).
     info2 = make_survey_from_obstable(_obs(ra=120.0, dec=-20.0, seeing=0.9))
@@ -503,7 +506,7 @@ def test_warped_template_variance_and_decorrelation_parseval(
     )
     coadd_tmpl = _read_product(work, "template")
     assert isinstance(coadd_tmpl, Template) and coadd_tmpl.mean_variance > 0.0
-    _, _, diff_raw = _assert_aligned(*env.run(work, s_raw, 1, tmpl=coadd_tmpl, rot=35.0), 17)
+    sci_raw, _, diff_raw = _assert_aligned(*env.run(work, s_raw, 1, tmpl=coadd_tmpl, rot=35.0), 17)
     assert wt.variance is not None and diff.variance is not None and sci.bg_variance is not None
     assert diff.bg_variance is not None and wt.bg_variance == pytest.approx(
         coadd_tmpl.mean_variance, rel=1e-12
@@ -524,7 +527,9 @@ def test_warped_template_variance_and_decorrelation_parseval(
     np.testing.assert_allclose(wt.variance[bg], coadd_tmpl.mean_variance, rtol=1e-12, atol=0.0)
     np.testing.assert_allclose(diff.variance[bg], diff.bg_variance, rtol=1e-12, atol=0.0)
     sl_j, sl_i = diff.valid_slices
-    assert not np.allclose(diff.data[sl_j, sl_i], diff_raw.data[sl_j, sl_i])
+    raw_j, raw_i = diff_raw.valid_slices
+    np.testing.assert_array_equal(sci.data[sl_j, sl_i], sci_raw.data[raw_j, raw_i])
+    assert not np.allclose(diff.data[sl_j, sl_i], diff_raw.data[raw_j, raw_i])
 
     _, work_p, _ = env.galaxy_scene(seeing=(0.8, 0.9), rot=(0.0, 35.0), sigma=0.25, peak=1e6)
     sci_p, wt_p, diff_p = _assert_aligned(
