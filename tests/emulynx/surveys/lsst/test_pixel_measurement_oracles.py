@@ -9,14 +9,13 @@ from typing import Any, NamedTuple
 import numpy as np
 import pandas as pd
 import pytest
-from _image_fixtures import read_product, write_product
+from _image_fixtures import pa_diff_deg, read_product, write_product, zero_science_noise
 from _psf_fixtures import EllipticalPSFModel, NoisyEstimatedPSFModel
 from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx import GaussianPSFModel, StaticLightStage, VisitContext
 from emulynx.components import build_component_table
 from emulynx.images import CoaddTemplates, PerfectTemplates
-from emulynx.images import _science as _science_mod
 from emulynx.images._diffim import fit_alard_lupton_kernel
 from emulynx.images._moments import detector_moments_to_sky, measure_adaptive_moments
 from emulynx.images.psf import render_native_psf_stamp
@@ -78,12 +77,6 @@ def _tangent_grid_offsets(grid_n: int, spacing_px: float) -> tuple[np.ndarray, n
 def _moments_pa_deg(ixx: float, iyy: float, ixy: float) -> float:
     """Return celestial East-of-North major-axis position angle [deg] from second moments."""
     return 0.5 * math.degrees(math.atan2(2.0 * ixy, iyy - ixx))
-
-
-def _pa_diff_deg(a: float, b: float) -> float:
-    """Return smallest angular difference between two position angles modulo 180 deg."""
-    diff = abs(a - b) % 180.0
-    return min(diff, 180.0 - diff)
 
 
 def _reduced_chi2_values(meas: pd.DataFrame) -> np.ndarray:
@@ -169,9 +162,9 @@ def run_pixel_visit(
         cands = make_lsst_candidates(cand_ras, cand_decs, obs_idx=obs_idx, snr_perfect=25.0)
         write_product(work, 2, "candidates", cands)
         run_stage_in_workspace(work, PixelDetection(deblend=False), stage_idx=3)
-        det_out = read_product(work, "detections", stage_idx=4).copy(deep=True)
+        det_out = read_product(work, "detections", stage_idx=4)
         run_stage_in_workspace(work, PixelMeasurement(), stage_idx=4)
-        meas_out = read_product(work, "detections", stage_idx=5).copy(deep=True)
+        meas_out = read_product(work, "detections", stage_idx=5)
         return _PixelVisitResult(
             det=det_out,
             meas=meas_out,
@@ -427,11 +420,7 @@ def test_rotated_anisotropic_celestial_moment_parity(
 ) -> None:
     """Celestial second moments and PA match analytic and pixel-convolved PSF at 30 and 90 deg."""
     if noiseless:
-        monkeypatch.setattr(
-            _science_mod,
-            "_draw_visit_unit_noise_grid",
-            lambda *_a, rel_i_2d, **_kw: np.zeros(rel_i_2d.shape, dtype=np.float64),
-        )
+        zero_science_noise(monkeypatch)
     sigma_x, sigma_y = 0.22, 0.44
     sigma_eq = math.sqrt(sigma_x * sigma_y)
     seeing = (sigma_eq / FWHM_TO_SIGMA,)
@@ -482,8 +471,8 @@ def test_rotated_anisotropic_celestial_moment_parity(
     r1, d1 = res.diff_plane.pixel_to_sky(10.0, 11.0)
     de, dn = sky_to_tangent(float(r1), float(d1), float(r0), float(d0))
     pa_step_deg = math.degrees(math.atan2(float(de), float(dn)))
-    assert _pa_diff_deg(_moments_pa_deg(ixx, iyy, ixy), pa_step_deg) < 2.0
-    assert _pa_diff_deg(_moments_pa_deg(ixx, iyy, ixy), _moments_pa_deg(*analytic)) < 2.0
+    assert pa_diff_deg(_moments_pa_deg(ixx, iyy, ixy), pa_step_deg) < 2.0
+    assert pa_diff_deg(_moments_pa_deg(ixx, iyy, ixy), _moments_pa_deg(*analytic)) < 2.0
 
 
 def test_negative_detection_end_to_end_measurement_oracle(

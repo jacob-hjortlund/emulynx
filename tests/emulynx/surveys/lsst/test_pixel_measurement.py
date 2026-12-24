@@ -526,6 +526,7 @@ def test_pixel_measurement_triad_variance_zero_template_and_snr_preservation(
 
 def test_pixel_measurement_coexistence_with_pixel_forced(
     make_lsst_survey: Callable[..., SurveyInfo],
+    make_lsst_candidates: Callable[..., pd.DataFrame],
     make_nested_frame: Callable[..., Any],
     comp_row: Callable[..., dict[str, Any]],
     obs_dict: Callable[..., dict[str, Any]],
@@ -544,19 +545,8 @@ def test_pixel_measurement_coexistence_with_pixel_forced(
             c = work["components"].components
             visit = work.visit
             assert visit is not None
-            n = len(c)
-            z = np.zeros(n, dtype=np.int64)
-            work["candidates"] = pd.DataFrame(
-                {
-                    "scene_id": np.full(n, work.scene.scene_id, dtype=np.int64),
-                    "obs_idx": np.full(n, visit.obs_idx, dtype=np.int64),
-                    "ra": c["ra"].to_numpy(dtype=np.float64),
-                    "dec": c["dec"].to_numpy(dtype=np.float64),
-                    "snr_perfect": np.full(n, 20.0),
-                    "_draw_cell_i": z,
-                    "_draw_cell_j": z,
-                    "_draw_slot": np.arange(n, dtype=np.int64),
-                }
+            work["candidates"] = make_lsst_candidates(
+                c["ra"], c["dec"], obs_idx=visit.obs_idx, snr_perfect=20.0
             )
 
     emu = PipelineEmulator(

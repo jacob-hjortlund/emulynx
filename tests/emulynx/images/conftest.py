@@ -15,10 +15,16 @@ from _image_fixtures import (
     make_gaussian_galaxy as make_gaussian_galaxy,
 )
 from _image_fixtures import (
+    pa_diff_deg as pa_diff_deg,
+)
+from _image_fixtures import (
     read_product as read_product,
 )
 from _image_fixtures import (
     write_product as write_product,
+)
+from _image_fixtures import (
+    zero_science_noise as zero_science_noise,
 )
 from _psf_fixtures import (
     DipolePSFModel as DipolePSFModel,
@@ -49,12 +55,6 @@ def make_visit_context(obs_idx: int, mjd: float, band: str, *, pixel_scale: floa
         psf_sigma=None,
         sigma_f=None,
     )
-
-
-def pa_diff_deg(a: float, b: float) -> float:
-    """Return smallest angular difference between two position angles modulo 180 deg."""
-    diff = abs(a - b) % 180.0
-    return min(diff, 180.0 - diff)
 
 
 def make_survey_from_obstable(obstable: ObsTable, *, survey_name: str = "none") -> SurveyInfo:

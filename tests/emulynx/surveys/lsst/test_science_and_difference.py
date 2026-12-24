@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from _image_fixtures import zero_science_noise
 from _psf_fixtures import DipolePSFModel, EllipticalPSFModel, NoisyEstimatedPSFModel
 from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
 from lightcurvelynx.noise_models.base_noise_models import PoissonFluxNoiseModel
@@ -21,7 +22,6 @@ from emulynx.exceptions import CompatibilityError
 from emulynx.hats_io import partition_sky
 from emulynx.images import CoaddTemplates, ImagePlane, PerfectTemplates, Template
 from emulynx.images import ScienceAndDifference as BaseScienceAndDifference
-from emulynx.images import _science as _science_mod
 from emulynx.images.astrometry import DEFAULT_ASTROMETRIC_ERROR_ARCSEC, DEFAULT_DETECTOR_CELL_PX
 from emulynx.images.psf import render_native_psf_stamp
 from emulynx.sampler import rotate_tangent_to_frame, tangent_to_sky
@@ -623,11 +623,7 @@ def test_lsst_faint_source_poisson_flux_noise_parity(
     assert abs(float(np.mean(flux_hats)) - flux_true) < 4.0 * analytic_std / math.sqrt(n_trials)
 
     # Separate noise-free draw verifies non-vacuous injected source flux recovery.
-    monkeypatch.setattr(
-        _science_mod,
-        "_draw_visit_unit_noise_grid",
-        lambda *_a, rel_i_2d, **_kw: np.zeros(rel_i_2d.shape, dtype=np.float64),
-    )
+    zero_science_noise(monkeypatch)
     comp_nf = elx.components.build_component_table(
         {"SNIa": make_nested_frame([comp_row(0, 180.0, 0.0, [obs_dict(0, 60000.0, flux_true, "r")])])},
         survey_idx=0,

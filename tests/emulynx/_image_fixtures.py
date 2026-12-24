@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+import pytest
 from numpy.typing import NDArray
 
 from emulynx.images import ImagePlane, SceneGrid
@@ -15,8 +16,10 @@ __all__ = [
     "FakeStaticLightPlane",
     "make_gaussian_galaxy",
     "make_test_plane",
+    "pa_diff_deg",
     "read_product",
     "write_product",
+    "zero_science_noise",
 ]
 
 
@@ -59,6 +62,23 @@ def make_test_plane(
     """Build a lightweight ``ImagePlane`` for image and survey pixel-stage unit tests."""
     return ImagePlane(
         data, variance, ra0, dec0, rotation, pixel_scale, origin_i, origin_j, valid_bounds=valid_bounds
+    )
+
+
+def pa_diff_deg(a: float, b: float) -> float:
+    """Return smallest angular difference between two position angles modulo 180 deg."""
+    diff = abs(a - b) % 180.0
+    return min(diff, 180.0 - diff)
+
+
+def zero_science_noise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Monkeypatch science-image visit noise draws to deterministic zeros."""
+    import emulynx.images._science as science_mod
+
+    monkeypatch.setattr(
+        science_mod,
+        "_draw_visit_unit_noise_grid",
+        lambda *_a, rel_i_2d, **_kw: np.zeros(rel_i_2d.shape, dtype=np.float64),
     )
 
 

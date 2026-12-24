@@ -9,7 +9,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import emulynx.images._science as _science_mod
 from emulynx import GaussianPSFModel
 from emulynx.components import build_component_table
 from emulynx.images import (
@@ -33,6 +32,7 @@ from .conftest import (
     make_survey_from_obstable,
     read_product,
     write_product,
+    zero_science_noise,
 )
 
 _CORE_FORCED_COLS = (
@@ -245,11 +245,7 @@ def test_pixel_forced_zero_template_identity_and_include_science_opt_out(
 ) -> None:
     """Zero template yields diff==science forced photometry; galaxy subtraction separates them."""
     if not noisy:
-        monkeypatch.setattr(
-            _science_mod,
-            "_draw_visit_unit_noise_grid",
-            lambda *a, **kw: np.zeros(kw["rel_i_2d"].shape, dtype=np.float64),
-        )
+        zero_science_noise(monkeypatch)
     obs = make_noise_obstable(n_visits=2, seeing=(0.8, 0.8), zp=1.0, read_noise=0.0, dark_current=0.0)
     info = make_survey_from_obstable(obs)
     ra_t1, dec_t1 = tangent_to_sky(0.3, -0.2, 180.0, 0.0)
