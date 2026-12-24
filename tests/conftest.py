@@ -886,6 +886,28 @@ def assert_catalog_blinded() -> Callable[[NestedFrame], None]:
     return _assert_catalog_blinded
 
 
+def _hats_partition_paths(cat_dir: Path, hcat: Any | None = None) -> list[Path]:
+    """Return HATS partition Parquet paths sorted by ascending ``(order, pixel)``."""
+    if hcat is None:
+        import hats
+
+        hcat = hats.read_hats(cat_dir)
+    return [
+        cat_dir
+        / "dataset"
+        / f"Norder={pix.order}"
+        / f"Dir={pix.pixel // 10000 * 10000}"
+        / f"Npix={pix.pixel}.parquet"
+        for pix in sorted(hcat.get_healpix_pixels(), key=lambda p: (p.order, p.pixel))
+    ]
+
+
+@pytest.fixture
+def hats_partition_paths() -> Callable[..., list[Path]]:
+    """Return a helper listing HATS partition Parquet paths sorted by ``(order, pixel)``."""
+    return _hats_partition_paths
+
+
 @pytest.fixture
 def assert_parquet_matches_frame() -> Callable[..., None]:
     """Return a helper asserting Parquet output file(s) match an in-memory ``NestedFrame``."""

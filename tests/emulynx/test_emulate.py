@@ -11,7 +11,6 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import hats
 import joblib
 import nested_pandas as npd
 import numpy as np
@@ -1334,19 +1333,6 @@ class _FailOrSlowRegionDetect(_PosKeyedBlendDetect):
             (stage_dir / f"finished_{region[0]}_{region[1]}.txt").write_text("ok", encoding="utf-8")
 
 
-def _hats_partition_paths(cat_dir: Path) -> list[Path]:
-    """Return HATS partition Parquet paths sorted by ascending ``(order, pixel)``."""
-    hcat = hats.read_hats(cat_dir)
-    return [
-        cat_dir
-        / "dataset"
-        / f"Norder={pix.order}"
-        / f"Dir={pix.pixel // 10000 * 10000}"
-        / f"Npix={pix.pixel}.parquet"
-        for pix in sorted(hcat.get_healpix_pixels(), key=lambda p: (p.order, p.pixel))
-    ]
-
-
 def _make_two_region_fail_setup(
     make_survey_info: Callable[..., SurveyInfo],
     make_nested_frame: Callable[..., NestedFrame],
@@ -1393,6 +1379,7 @@ def test_emulate_products_parquet_and_hats_output_lsst_roundtrip(
     assert_parquet_matches_frame: Callable[..., None],
     assert_catalog_blinded: Callable[[NestedFrame], None],
     assert_expand_object_state_equal: Callable[[NestedFrame, NestedFrame], None],
+    hats_partition_paths: Callable[..., list[Path]],
 ) -> None:
     """LSSTAlertEmulator + custom stamp/category stage round-trips identically via Parquet & HATS/LSDB."""
     times = [60000.0, 60005.0, 60010.0, 60400.0]
@@ -1521,7 +1508,7 @@ def test_emulate_products_parquet_and_hats_output_lsst_roundtrip(
     assert is_valid_catalog(cat_dir, strict=True)
 
     # Confirm partition files sorted by (order, pixel) match ascending object_id and mem frame.
-    part_paths = _hats_partition_paths(cat_dir)
+    part_paths = hats_partition_paths(cat_dir)
     assert len(part_paths) >= 2
     for p in part_paths:
         oids = pq.ParquetFile(p).read(columns=["object_id"])["object_id"].to_pylist()
@@ -1876,6 +1863,7 @@ def test_emulate_products_parquet_inputs_exact_parity_all_modes(
     spawn_pool: ProcessPoolExecutor,
     assert_emulated_catalogs_equal: Callable[..., None],
     assert_parquet_matches_frame: Callable[..., None],
+    hats_partition_paths: Callable[..., list[Path]],
 ) -> None:
     """Parquet inputs match ClassRound in-memory reference bit-for-bit across all 3 output modes."""
     times = [60000.0, 60005.0, 60010.0, 60400.0]
@@ -2034,7 +2022,7 @@ def test_emulate_products_parquet_inputs_exact_parity_all_modes(
         progress_bar=False,
     )["lsst"]
     assert is_valid_catalog(cat_dir, strict=True)
-    part_paths = _hats_partition_paths(cat_dir)
+    part_paths = hats_partition_paths(cat_dir)
     assert_parquet_matches_frame(part_paths, ref, is_hats=True)
     assert not any(tmp_path.glob(".emulynx_work_*"))
 
