@@ -339,9 +339,11 @@ class PixelDetection(DetectionStage):
     Raises
     ------
     TypeError
-        If ``deblend`` is not a ``bool`` or ``max_deblend_footprint_area`` is not an ``int``.
+        If ``deblend`` is not a ``bool`` or ``max_deblend_footprint_area`` is not an ``int``
+        (including ``bool``).
     ValueError
-        If numeric parameters are non-finite, boolean, or outside their valid bounds.
+        If ``detection_threshold`` or ``footprint_grow_nsigma`` is non-finite, boolean, or
+        outside its valid bounds, or if ``max_deblend_footprint_area < 1``.
 
     Notes
     -----

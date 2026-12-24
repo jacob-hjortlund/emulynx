@@ -223,7 +223,7 @@ def test_extract_polarity_peaks_extrema_plateau_and_island_fallback() -> None:
     neg_peaks = _extract_polarity_peaks(-smooth, smooth, (-smooth) >= 5.0, is_negative=True)
     assert neg_peaks == [(11, 12, 14.0, True)]
 
-    # 3. Flat 2x2 plateau AND diagonally connected L-plateau each emit 1 lexicographically smallest (j, i).
+    # Flat 2x2 plateau AND diagonally connected L-plateau each emit 1 lexicographically smallest (j, i).
     plat_val = np.zeros((12, 12), dtype=np.float64)
     plat_val[2:4, 3:5] = 9.0  # 2x2 plateau -> smallest (j, i) = (2, 3)
     plat_val[7, 8] = 8.0
@@ -233,7 +233,7 @@ def test_extract_polarity_peaks_extrema_plateau_and_island_fallback() -> None:
     plat_peaks = _extract_polarity_peaks(plat_val, plat_sig, plat_sig >= 5.0, is_negative=False)
     assert sorted(plat_peaks) == [(2, 3, 9.0, False), (7, 8, 8.0, False)]
 
-    # 4. Island fallback alongside a normal island + multi-peak single island (dumbbell).
+    # Island fallback alongside a normal island + multi-peak single island (dumbbell).
     fb_val = np.zeros((11, 11), dtype=np.float64)
     fb_val[4, 2] = 6.0
     fb_val[4, 3] = 8.0
@@ -345,7 +345,12 @@ def test_grow_and_merge_footprints_exact_overlap_only() -> None:
         int(jj.min()),
         int(jj.max()),
     )
-    assert len(fp_ch.peaks) == 4
+    assert set(fp_ch.peaks) == {
+        (12, 8, 11.0, False),
+        (12, 16, 9.0, False),
+        (12, 12, 10.0, True),
+        (12, 20, 8.0, True),
+    }
 
     # Same-sign growth merges two separate positive islands into 1 component.
     res_same = _grow_and_merge_footprints(
@@ -597,17 +602,26 @@ def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     np.testing.assert_array_equal(dets_deblend["_peak_px_i"].to_numpy(), [24, 16])
     assert list(dets_deblend["_peak_is_negative"]) == [True, False]
     assert all(int(dets_deblend[c].iloc[0]) == int(dets_deblend[c].iloc[1]) for c in _FP_COLS)
-    width_i = int(dets_deblend["_fp_max_i"].iloc[0] - dets_deblend["_fp_min_i"].iloc[0] + 1)
-    width_j = int(dets_deblend["_fp_max_j"].iloc[0] - dets_deblend["_fp_min_j"].iloc[0] + 1)
-    cap_stage = PixelDetection(deblend=True, max_deblend_footprint_area=max(1, (width_i * width_j) // 4))
+    true_psf = GaussianPSFModel(info.obstable)
+    sigma_true = psf_det_sigma_px(true_psf, 0, 0.2)
+    blend_smooth = _smooth_difference_interior(blend_plane, sigma_true)
+    assert blend_smooth is not None
+    blend_grow = int(2.4 * sigma_true + 0.5)
+    pos_m, neg_m = blend_smooth[1] >= 5.0, (-blend_smooth[1]) >= 5.0
+    indiv_areas = (
+        _grow_and_merge_footprints(pos_m, np.zeros_like(pos_m), [], [], blend_grow).merged[0].area,
+        _grow_and_merge_footprints(np.zeros_like(neg_m), neg_m, [], [], blend_grow).merged[0].area,
+    )
+    merged_area = _grow_and_merge_footprints(pos_m, neg_m, [], [], blend_grow).merged[0].area
+    cap = 180
+    assert max(indiv_areas) < cap < merged_area
+    cap_stage = PixelDetection(deblend=True, max_deblend_footprint_area=cap)
     dets_capped = _run_pd(work, cap_stage, run_stage_in_workspace, blend_plane, blend_cands)
     assert len(dets_capped) == 1 and int(dets_capped["_peak_px_i"].iloc[0]) == 24
     assert list(dets_capped["_peak_is_negative"]) == [True]
 
-    true_psf = GaussianPSFModel(info.obstable)
     est_psf_model = EllipticalPSFModel(info.obstable, sigma_x_arcsec=0.25, sigma_y_arcsec=0.90)
     sigma_est = psf_det_sigma_px(est_psf_model, 0, 0.2)
-    sigma_true = psf_det_sigma_px(true_psf, 0, 0.2)
     aniso_data = np.zeros((70, 70))
     aniso_data[35, 35] = 100.0
     aniso_plane = _make_plane(aniso_data, np.ones((70, 70)))
