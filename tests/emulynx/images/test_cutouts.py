@@ -62,10 +62,9 @@ def _extract(
     """Invoke ``_extract_compact_cutout`` with compact test defaults."""
     psz, pb = kw.pop("psf_sz", 1), kw.pop("psf_b", _PSF1)
     d: dict[str, Any] = dict(x_c=50.0, y_c=50.0, cutout_size=30, stamp_id=1, obs_idx=0, is_detection=True)
-    d.update(science_psf_size=psz, science_psf_bytes=pb, template_psf_size=psz, template_psf_bytes=pb)
-    d.update(quantization_divisor=16.0, compact_variance=True)
+    d.update(psfs=(psz, pb, psz, pb), quantization_divisor=16.0, compact_variance=True)
     d.update(kw)
-    return _extract_compact_cutout(sci, tmpl, diff, **d)
+    return _extract_compact_cutout((sci, tmpl, diff), **d)
 
 
 def _write_all(work: em.Workspace, items: Sequence[tuple[str, Any]], start: int = 0) -> None:
@@ -109,41 +108,37 @@ def test_cutouts_configuration_metadata_and_validation(make_survey_info: Any) ->
     assert var.reads_columns["forced"] == ("local_object_id", "obj_ra", "obj_dec")
     assert var.columns == _col_specs("detection", "forced")
     bf: dict[str, Any] = {"min_cutout_size": 30, "max_cutout_size": 51, "size_col": "b"}
-    assert (
-        Cutouts(**bf, forced_cutout_size=75, include_forced=True).required_image_cutout_size(stamp_size=51)
-        == 75
-    )
+    c_f = Cutouts(**bf, forced_cutout_size=75, include_forced=True)
+    assert c_f.required_image_cutout_size(stamp_size=51) == 75
     assert Cutouts(**bf, forced_cutout_size=75).required_image_cutout_size(stamp_size=51) == 51
     assert Cutouts(**bf).forced_cutout_size == 30
 
 
 def test_cutouts_validation_rejects_invalid_args() -> None:
     """Reject invalid bounds, types, quantization divisors, and empty size_col values."""
-    val_errs: list[dict[str, Any]] = [
-        {"min_cutout_size": 60, "max_cutout_size": 50, "size_col": "b"},
-        {"min_cutout_size": 0, "max_cutout_size": 50, "size_col": "b"},
-        {"max_cutout_size": 32768, "size_col": "b"},
-        {"max_cutout_size": 50, "size_col": None},
-        {"forced_cutout_size": 0},
-        {"forced_cutout_size": 32768},
-        {"quantization_divisor": 0.0},
-        {"quantization_divisor": -4.0},
-        {"size_col": ""},
-    ]
-    for ov in val_errs:
-        with pytest.raises(ValueError):
-            Cutouts(**{"min_cutout_size": 30, "max_cutout_size": 30, **ov})
-    t_errs: tuple[dict[str, Any], ...] = ({"include_forced": 1}, {"compact_variance": "yes"})
-    for ov in t_errs:
-        with pytest.raises(TypeError):
+    bad: tuple[tuple[type[Exception], dict[str, Any]], ...] = (
+        (ValueError, {"min_cutout_size": 60, "max_cutout_size": 50, "size_col": "b"}),
+        (ValueError, {"min_cutout_size": 0, "max_cutout_size": 50, "size_col": "b"}),
+        (ValueError, {"max_cutout_size": 32768, "size_col": "b"}),
+        (ValueError, {"max_cutout_size": 50, "size_col": None}),
+        (ValueError, {"forced_cutout_size": 0}),
+        (ValueError, {"forced_cutout_size": 32768}),
+        (ValueError, {"quantization_divisor": 0.0}),
+        (ValueError, {"quantization_divisor": -4.0}),
+        (ValueError, {"size_col": ""}),
+        (TypeError, {"include_forced": 1}),
+        (TypeError, {"compact_variance": "yes"}),
+    )
+    for exc, ov in bad:
+        with pytest.raises(exc):
             Cutouts(**{"min_cutout_size": 30, "max_cutout_size": 30, **ov})
 
 
 def test_resolve_cutout_size_clamps_without_odd_parity_forcing() -> None:
     """Clamp finite cutout widths to [30, 102] without odd forcing and fallback on missing."""
     for raw, exp in zip(
-        (18, 30, 44, 51, 150, 44.0, pd.NA, np.nan, float("inf"), None),
-        (30, 30, 44, 51, 102, 44, 30, 30, 30, 30),
+        (18, 30, 44, 51, 150, 44.0, 44.5, 45.5, pd.NA, np.nan, np.inf, -np.inf, None),
+        (30, 30, 44, 51, 102, 44, 44, 46, 30, 30, 30, 30, 30),
         strict=True,
     ):
         assert _resolve_cutout_size(raw, min_cutout_size=30, max_cutout_size=102) == exp
@@ -190,7 +185,7 @@ def test_extract_compact_cutout_centering_and_payload_roundtrip(
 def test_extract_compact_cutout_returns_none_outside_valid_slices(x_c: float, y_c: float) -> None:
     """Return None when any side of the cutout extends 1 px outside diff_plane.valid_slices."""
     p = _make_plane((100, 100), vb=(16, 75, 16, 75))
-    assert _extract(p, p, p, x_c=x_c, y_c=y_c, is_detection=False) is None
+    assert _extract(p, p, p, x_c=x_c, y_c=y_c, is_detection=False, psfs=lambda: pytest.fail("psf")) is None
 
 
 def test_extract_compact_cutout_accepts_exact_valid_boundary_and_rejects_missing_variance() -> None:
@@ -251,13 +246,23 @@ def test_cutouts_empty_early_exit_and_none_planes_skip_on_demand(
     w_e = _new_visit(calls)
     for i, name in enumerate(_PLANE_NAMES, 2):
         register_spy_producer(w_e, name, stage_index=i, calls=calls)
-    _write_all(w_e, [("detections", empty_detections_frame()), ("forced", empty_forced_frame())], 5)
+    det_in = empty_detections_frame()
+    _write_all(w_e, [("detections", det_in), ("forced", empty_forced_frame())], 5)
     run_stage_in_workspace(w_e, stage, stage_idx=7)
     assert calls == []
     for prod in ("detections", "forced"):
         df = read_product(w_e, prod)
         pd.testing.assert_index_equal(df.index, pd.RangeIndex(0), exact=True)
         assert df["stamp_id"].dtype == pd.Int64Dtype() and df["cutout_size"].dtype == pd.Int16Dtype()
+    d_set = frozenset({"detections"})
+    with w_e._stage_scope(8, em.Stage(), reads=d_set, writes=d_set, nested_specs={}):
+        w_e["detections"]["extra"] = 1.0
+    assert "extra" in read_product(w_e, "detections").columns and "extra" not in det_in.columns
+    write_product(w_e, 5, "detections", empty_detections_frame())
+    run_stage_in_workspace(w_e, stage, stage_idx=7)
+    df2 = read_product(w_e, "detections")
+    assert "extra" not in df2.columns
+    pd.testing.assert_index_equal(df2.index, pd.RangeIndex(0), exact=True)
 
     # 2. Any None image plane emits all-<NA> Int64/Int16, defers 0 payloads, and isolates masks under CoW.
     plane = _make_plane((80, 80), var=4.0, bg=4.0)
@@ -277,7 +282,8 @@ def test_cutouts_empty_early_exit_and_none_planes_skip_on_demand(
             with w._stage_scope(8, em.Stage(), reads=p_set, writes=p_set, nested_specs={}):
                 w[prod].loc[0, "stamp_id"] = 42
                 assert pd.isna(w[prod].loc[0, "cutout_size"])
-            assert pd.isna(read_product(w, prod).loc[0, "cutout_size"])
+            mut = read_product(w, prod)
+            assert mut.loc[0, "stamp_id"] == 42 and pd.isna(mut.loc[0, "cutout_size"])
 
     # 3. All rows out-of-interior / non-finite emit <NA> and NEVER render science_psf or template_psf.
     psf_calls: list[str] = []
@@ -286,10 +292,8 @@ def test_cutouts_empty_early_exit_and_none_planes_skip_on_demand(
     edge = _make_plane((80, 80), var=4.0, bg=4.0, vb=(20, 60, 20, 60))
     ra_e, dec_e = map(float, edge.pixel_to_sky(21.0, 40.0))
     w_out = _new_visit(psf_calls, tmpl_val=_make_template(obs, is_isotropic=False))
-    e_rows = [
-        ("detections", _make_det_row(ra_e, dec_e)),
-        ("forced", _make_forced_row(np.nan, 0.0, local_oid=2)),
-    ]
+    det_e = pd.concat([_make_det_row(ra_e, dec_e), _make_det_row(np.nan, 0.0)], ignore_index=True)
+    e_rows = [("detections", det_e), ("forced", _make_forced_row(np.nan, 0.0, local_oid=2))]
     _write_all(w_out, [*((p, edge) for p in _PLANE_NAMES), *e_rows], 2)
     run_stage_in_workspace(w_out, stage, stage_idx=7)
     assert psf_calls == [] and w_out._finalize_scene_payloads() == []

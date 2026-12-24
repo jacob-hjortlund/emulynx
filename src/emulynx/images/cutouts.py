@@ -55,7 +55,6 @@ _FORCED_COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec("stamp_id", "forced", pd.Int64Dtype()),
     ColumnSpec("cutout_size", "forced", pd.Int16Dtype()),
 )
-_EMPTY_CUTOUT_CACHE: dict[tuple[tuple[str, ...], tuple[Any, ...]], pd.DataFrame] = {}
 _PlaneTriplet = tuple["ImagePlane", "ImagePlane", "ImagePlane"]
 _VisitPSFs = tuple[int, bytes, int, bytes]
 _PSFProvider = Callable[[], _VisitPSFs]
@@ -100,35 +99,39 @@ def _cutout_box_origin(x_c: float, y_c: float, w: int, diff_plane: ImagePlane) -
     return i0, j0
 
 
-def _encode_compact_cutout(
+def _extract_compact_cutout(
     planes: _PlaneTriplet,
+    *,
     x_c: float,
     y_c: float,
-    w: int,
+    cutout_size: int,
     stamp_id: int,
     obs_idx: int,
     is_detection: bool,
-    qdiv: float | None,
-    compact_var: bool,
-    *,
-    origin: tuple[int, int],
-    psfs: _VisitPSFs,
-) -> CompactStampPayload:
-    """Slice and encode a validated 3-plane cutout into a detached compact payload."""
+    psfs: _VisitPSFs | _PSFProvider,
+    quantization_divisor: float | None,
+    compact_variance: bool,
+) -> CompactStampPayload | None:
+    """Slice, validate bounds, and encode a 3-plane cutout into a detached payload, or None."""
     sci_plane, tmpl_plane, diff_plane = planes
+    x_cf, y_cf = float(x_c), float(y_c)
+    origin = _cutout_box_origin(x_cf, y_cf, cutout_size, diff_plane)
+    if origin is None:
+        return None
     i_min, j_min = origin
-    j_sl, i_sl = slice(j_min, j_min + w), slice(i_min, i_min + w)
-    sf, sfs, sv, svs = _encode_plane_pair(sci_plane, j_sl, i_sl, "science_image", qdiv, compact_var)
-    tf, tfs, tv, tvs = _encode_plane_pair(tmpl_plane, j_sl, i_sl, "warped_template", qdiv, compact_var)
-    df, dfs, dv, dvs = _encode_plane_pair(diff_plane, j_sl, i_sl, "difference_image", qdiv, compact_var)
-    ra_arr, dec_arr = diff_plane.pixel_to_sky(x_c, y_c)
-    cd = diff_plane.local_tan_cd(x_c, y_c)
-    sci_psf_sz, sci_psf_b, tmpl_psf_sz, tmpl_psf_b = psfs
+    j_sl, i_sl = slice(j_min, j_min + cutout_size), slice(i_min, i_min + cutout_size)
+    q, cv = quantization_divisor, compact_variance
+    sf, sfs, sv, svs = _encode_plane_pair(sci_plane, j_sl, i_sl, "science_image", q, cv)
+    tf, tfs, tv, tvs = _encode_plane_pair(tmpl_plane, j_sl, i_sl, "warped_template", q, cv)
+    df, dfs, dv, dvs = _encode_plane_pair(diff_plane, j_sl, i_sl, "difference_image", q, cv)
+    ra_arr, dec_arr = diff_plane.pixel_to_sky(x_cf, y_cf)
+    cd = diff_plane.local_tan_cd(x_cf, y_cf)
+    sci_psf_sz, sci_psf_b, tmpl_psf_sz, tmpl_psf_b = psfs() if callable(psfs) else psfs
     return CompactStampPayload(
         stamp_id=stamp_id,
         obs_idx=obs_idx,
         is_detection=is_detection,
-        cutout_size=w,
+        cutout_size=cutout_size,
         science_flux=sf,
         science_flux_scale=sfs,
         science_var=sv,
@@ -147,44 +150,13 @@ def _encode_compact_cutout(
         template_psf_bytes=tmpl_psf_b,
         ra=float(ra_arr.item()),
         dec=float(dec_arr.item()),
-        crpix_x=x_c - i_min + 1.0,
-        crpix_y=y_c - j_min + 1.0,
+        crpix_x=x_cf - i_min + 1.0,
+        crpix_y=y_cf - j_min + 1.0,
         cd11=float(cd[0, 0]),
         cd12=float(cd[0, 1]),
         cd21=float(cd[1, 0]),
         cd22=float(cd[1, 1]),
         rotpa=float(diff_plane.rotation),
-    )
-
-
-def _extract_compact_cutout(
-    sci_plane: ImagePlane,
-    tmpl_plane: ImagePlane,
-    diff_plane: ImagePlane,
-    *,
-    x_c: float,
-    y_c: float,
-    cutout_size: int,
-    stamp_id: int,
-    obs_idx: int,
-    is_detection: bool,
-    science_psf_size: int,
-    science_psf_bytes: bytes,
-    template_psf_size: int,
-    template_psf_bytes: bytes,
-    quantization_divisor: float | None,
-    compact_variance: bool,
-) -> CompactStampPayload | None:
-    """Slice, validate bounds, and encode a 3-plane cutout into a detached payload, or None."""
-    x_cf, y_cf = float(x_c), float(y_c)
-    origin = _cutout_box_origin(x_cf, y_cf, cutout_size, diff_plane)
-    if origin is None:
-        return None
-    psfs = (science_psf_size, science_psf_bytes, template_psf_size, template_psf_bytes)
-    planes = (sci_plane, tmpl_plane, diff_plane)
-    q, cv = quantization_divisor, compact_variance
-    return _encode_compact_cutout(
-        planes, x_cf, y_cf, cutout_size, stamp_id, obs_idx, is_detection, q, cv, origin=origin, psfs=psfs
     )
 
 
@@ -195,23 +167,23 @@ def _attach_cutout_columns(
     na_mask: NDArray[np.bool_] | None = None,
 ) -> pd.DataFrame:
     """Attach nullable ``stamp_id`` and ``cutout_size`` columns via one-shot isolated copy."""
-    n, idx = len(df), df.index
-    empty_r0 = (
-        n == 0 and type(idx) is pd.RangeIndex and (idx.start, idx.stop, idx.step, idx.name) == (0, 0, 1, None)
-    )
-    key = (tuple(df.columns), tuple(df.dtypes)) if empty_r0 else None
-    if key is not None and (cached := _EMPTY_CUTOUT_CACHE.get(key)) is not None:
-        return cached.copy(deep=True)
+    n = len(df)
+    if n == 0:
+        out_empty = df.copy(deep=False)
+        out_empty["stamp_id"] = pd.arrays.IntegerArray(
+            np.empty(0, dtype=np.int64), np.empty(0, dtype=np.bool_), copy=False
+        )
+        out_empty["cutout_size"] = pd.arrays.IntegerArray(
+            np.empty(0, dtype=np.int16), np.empty(0, dtype=np.bool_), copy=False
+        )
+        return out_empty
     if sids is None or szs is None or na_mask is None:
         sids, szs, na_mask = np.zeros(n, np.int64), np.zeros(n, np.int16), np.ones(n, np.bool_)
     cols = {
         "stamp_id": pd.arrays.IntegerArray(sids, na_mask, copy=False),
         "cutout_size": pd.arrays.IntegerArray(szs, na_mask, copy=False),
     }
-    out = _replace_frame_columns(df, cols)
-    if key is not None and len(_EMPTY_CUTOUT_CACHE) < 16:
-        _EMPTY_CUTOUT_CACHE[key] = out.copy(deep=True)
-    return out
+    return _replace_frame_columns(df, cols)
 
 
 def _resolve_detection_centers(
@@ -393,7 +365,7 @@ class Cutouts(Stage):
         self,
         work: Workspace,
         df: pd.DataFrame,
-        planes: tuple[ImagePlane, ImagePlane, ImagePlane],
+        planes: _PlaneTriplet,
         obs_idx: int,
         get_psfs: _PSFProvider,
         rows: Iterable[tuple[int, float, float, int]],
@@ -402,16 +374,24 @@ class Cutouts(Stage):
         is_detection: bool,
     ) -> pd.DataFrame:
         """Extract and defer interior cutouts for ``rows`` of ``df`` and attach columns."""
-        n, diff_plane, q, cv = len(df), planes[2], self._quantization_divisor, self._compact_variance
+        n, q, cv = len(df), self._quantization_divisor, self._compact_variance
         sids, szs, na_mask = np.zeros(n, np.int64), np.zeros(n, np.int16), np.ones(n, np.bool_)
         for k, xk, yk, w in rows:
-            origin = _cutout_box_origin(xk, yk, w, diff_plane)
-            if origin is None:
-                continue
             sid, row_ref = id_ref_fn(k)
-            payload = _encode_compact_cutout(
-                planes, xk, yk, w, sid, obs_idx, is_detection, q, cv, origin=origin, psfs=get_psfs()
+            payload = _extract_compact_cutout(
+                planes,
+                x_c=xk,
+                y_c=yk,
+                cutout_size=w,
+                stamp_id=sid,
+                obs_idx=obs_idx,
+                is_detection=is_detection,
+                psfs=get_psfs,
+                quantization_divisor=q,
+                compact_variance=cv,
             )
+            if payload is None:
+                continue
             sids[k], szs[k], na_mask[k] = sid, w, False
             work.defer_payload("stamps", row_ref, payload)
         return _attach_cutout_columns(df, sids, szs, na_mask)
@@ -431,7 +411,8 @@ class Cutouts(Stage):
             if raw_sz is None
             else [_resolve_cutout_size(v, min_cutout_size=lo, max_cutout_size=hi) for v in raw_sz]
         )
-        rows = [(k, float(x_c[k]), float(y_c[k]), ws[k]) for k in range(n)]
+        valid = np.flatnonzero(np.isfinite(x_c) & np.isfinite(y_c)).tolist()
+        rows = [(k, float(x_c[k]), float(y_c[k]), ws[k]) for k in valid]
 
         def _id_ref(k: int) -> tuple[int, DetectionRowRef]:
             pk = (int(peak_i[k]), int(peak_j[k])) if peak_i is not None and peak_j is not None else None
@@ -489,7 +470,9 @@ class Cutouts(Stage):
         dets = work["detections"]
         forced = work["forced"] if self._include_forced else None
         unshadowed, forced_oids = (
-            _unshadowed_forced_rows(dets, forced) if forced is not None else ([], np.empty(0, dtype=np.int64))
+            _unshadowed_forced_rows(dets, forced)
+            if forced is not None and len(forced) > 0
+            else ([], np.empty(0, dtype=np.int64))
         )
         sci_plane = tmpl_plane = diff_plane = None
         if len(dets) > 0 or unshadowed:
