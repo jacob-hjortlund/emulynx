@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import warnings
 from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -15,11 +14,9 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
-from _image_fixtures import make_gaussian_galaxy
+from _image_fixtures import assert_ccddata_fits_roundtrip, make_gaussian_galaxy
 from astropy import units as u
 from astropy.coordinates import SkyCoord
-from astropy.io import fits
-from astropy.nddata import CCDData, VarianceUncertainty
 from hats.io.validation import is_valid_catalog
 from lightcurvelynx.consts import GAUSS_EFF_AREA2FWHM_SQ
 from lightcurvelynx.noise_models.base_noise_models import PoissonFluxNoiseModel
@@ -98,14 +95,10 @@ class _FakeStaticLightStage(StaticLightStage):
 
     reads: tuple[str, ...] = ("components", "psf")
 
-    def __init__(self, *, peak: float = 5e4, sigma: float = 0.8) -> None:
-        self.peak = peak
-        self.sigma = sigma
-
     def run(self, work: Workspace) -> None:
         """Write a noise-free Gaussian host plane centered at the scene tangent origin."""
         grid = scene_grid_for(work)
-        work["static_light"] = make_gaussian_galaxy(grid, sigma=self.sigma, peak=self.peak, center=(0.0, 0.0))
+        work["static_light"] = make_gaussian_galaxy(grid, sigma=0.8, peak=5e4)
 
 
 def _make_e2e_lsst_survey(
@@ -307,44 +300,17 @@ def _verify_fits_roundtrip(
     w = cut.cutout_size
     sample_u = np.array([0.0, w - 1.0, w - 1.0, 0.0, 0.5 * (w - 1.0)])
     sample_v = np.array([0.0, w - 1.0, 0.0, w - 1.0, 0.5 * (w - 1.0)])
-    row_coord = SkyCoord(row_ra * u.deg, row_dec * u.deg)
-    planes = (
-        ("science", trip.science, cut.science, cut.science_var, cut.science_psf),
-        ("template", trip.template, cut.template, cut.template_var, cut.template_psf),
-        ("difference", trip.difference, cut.difference, cut.difference_var, cut.science_psf),
+    reloaded_planes = assert_ccddata_fits_roundtrip(
+        trip,
+        cut,
+        expected_rotpa=expected_rotpa,
+        tmp_dir=tmp_dir,
+        sample_u=sample_u,
+        sample_v=sample_v,
+        wcs_reload_tol_arcsec=1e-6,
     )
-    for label, ccd, exp_data, exp_var, exp_psf in planes:
-        assert ccd.unit == u.nJy and isinstance(ccd.uncertainty, VarianceUncertainty)
-        assert ccd.uncertainty.unit == u.nJy**2 and ccd.flags is None and ccd.mask is None
-        assert isinstance(ccd.header["ROTPA"], float)
-        assert ccd.header["ROTPA"] == pytest.approx(expected_rotpa)
-        assert np.array_equal(ccd.data, exp_data)
-        assert np.array_equal(ccd.uncertainty.array, exp_var)
-        assert np.array_equal(ccd.psf, exp_psf)
-        fits_path = tmp_dir / f"{label}.fits"
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            ccd.write(
-                fits_path,
-                format="fits",
-                hdu_uncertainty="UNCERT",
-                hdu_psf="PSFIMAGE",
-                hdu_mask=None,
-                hdu_flags=None,
-            )
-            with fits.open(fits_path) as hdul:
-                assert [h.name for h in hdul] == ["PRIMARY", "UNCERT", "PSFIMAGE"]
-            reloaded = CCDData.read(fits_path, hdu_uncertainty="UNCERT", hdu_psf="PSFIMAGE")
-        assert reloaded.unit == u.nJy and isinstance(reloaded.uncertainty, VarianceUncertainty)
-        assert reloaded.flags is None and reloaded.mask is None
-        assert np.array_equal(reloaded.data, ccd.data)
-        assert np.array_equal(reloaded.uncertainty.array, ccd.uncertainty.array)
-        assert np.array_equal(reloaded.psf, ccd.psf)
-        assert isinstance(reloaded.header["ROTPA"], float)
-        assert reloaded.header["ROTPA"] == ccd.header["ROTPA"]
-        orig_world = ccd.wcs.pixel_to_world(sample_u, sample_v)
-        reload_world = reloaded.wcs.pixel_to_world(sample_u, sample_v)
-        assert float(np.max(reload_world.separation(orig_world).arcsec)) < 1e-6
+    row_coord = SkyCoord(row_ra * u.deg, row_dec * u.deg)
+    for reloaded in reloaded_planes.values():
         rx, ry = reloaded.wcs.world_to_pixel(row_coord)
         assert math.hypot(float(rx) - (cut.crpix_x - 1.0), float(ry) - (cut.crpix_y - 1.0)) < 1e-5
 
