@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from .astrometry import draw_astrometric_error as draw_astrometric_error
     from .astrometry import draw_flux_scale_error as draw_flux_scale_error
     from .astrometry import rotate_tangent_to_frame as rotate_tangent_to_frame
+    from .cutouts import Cutouts as Cutouts
     from .galaxy_light import GalaxyLight as GalaxyLight
     from .grid import ImagePlane as ImagePlane
     from .grid import SceneGrid as SceneGrid
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CoaddTemplates": (".templates", "CoaddTemplates"),
+    "Cutouts": (".cutouts", "Cutouts"),
     "DEFAULT_ASTROMETRIC_ERROR_ARCSEC": (".astrometry", "DEFAULT_ASTROMETRIC_ERROR_ARCSEC"),
     "DEFAULT_DETECTOR_CELL_PX": (".astrometry", "DEFAULT_DETECTOR_CELL_PX"),
     "FLUX_SCALE_STREAM": (".astrometry", "FLUX_SCALE_STREAM"),
