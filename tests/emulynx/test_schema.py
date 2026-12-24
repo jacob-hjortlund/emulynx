@@ -1678,6 +1678,36 @@ def test_assemble_region_output_border_errors_and_boundary_tolerance(
             _assemble([], obstable, region=(0, 0), margin=bad_margin)  # type: ignore[arg-type]
 
 
+def _make_cs_det_df(obs_idx: int = 0, cutout_size: Any = ...) -> pd.DataFrame:
+    """Build a single-row detection frame with optional Int16 ``cutout_size``."""
+    data: dict[str, Any] = {
+        "scene_id": [0],
+        "obs_idx": [obs_idx],
+        "ra": [180.0],
+        "dec": [0.0],
+        "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
+    }
+    if cutout_size is not ...:
+        data["cutout_size"] = pd.array([cutout_size], dtype=pd.Int16Dtype())
+    return pd.DataFrame(data)
+
+
+def _make_cs_forced_df(obs_idx: int = 0, cutout_size: Any = ...) -> pd.DataFrame:
+    """Build a single-row forced frame with optional Int16 ``cutout_size``."""
+    data: dict[str, Any] = {
+        "scene_id": [0],
+        "obs_idx": [obs_idx],
+        "local_object_id": [0],
+        "obj_ra": [180.0],
+        "obj_dec": [0.0],
+        "forced_flux": [10.0],
+        "forced_fluxerr": [2.0],
+    }
+    if cutout_size is not ...:
+        data["cutout_size"] = pd.array([cutout_size], dtype=pd.Int16Dtype())
+    return pd.DataFrame(data)
+
+
 def test_truth_map_expands_for_per_row_cutout_size(
     simple_obstable: ObsTable,
     make_nested_frame: Callable[..., NestedFrame],
@@ -1714,32 +1744,8 @@ def test_truth_map_expands_for_per_row_cutout_size(
             ]
         )
         ct = build_component_table({"SNIa": nf}, survey_idx=0)
-        det_df: pd.DataFrame | None = None
-        if include_det:
-            det_data: dict[str, Any] = {
-                "scene_id": [0],
-                "obs_idx": [0],
-                "ra": [180.0],
-                "dec": [0.0],
-                "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
-            }
-            if det_cs is not ...:
-                det_data["cutout_size"] = pd.array([det_cs], dtype=pd.Int16Dtype())
-            det_df = pd.DataFrame(det_data)
-        forced_df: pd.DataFrame | None = None
-        if forced_cs is not ...:
-            forced_df = pd.DataFrame(
-                {
-                    "scene_id": [0],
-                    "obs_idx": [0],
-                    "local_object_id": [0],
-                    "obj_ra": [180.0],
-                    "obj_dec": [0.0],
-                    "forced_flux": [10.0],
-                    "forced_fluxerr": [2.0],
-                    "cutout_size": pd.array([forced_cs], dtype=pd.Int16Dtype()),
-                }
-            )
+        det_df = _make_cs_det_df(cutout_size=det_cs) if include_det else None
+        forced_df = _make_cs_forced_df(cutout_size=forced_cs) if forced_cs is not ... else None
         hist = SceneHistory()
         hist._append_visit(v0, det_df, forced_df, objs, scene_id=0)
         frame, _ = _assemble(
@@ -1787,7 +1793,6 @@ def test_truth_map_expands_for_per_row_cutout_size(
         float(ra_b),
         float(dec_b),
         forced_cs=102,
-        include_det=True,
         declared=(ColumnSpec("cutout_size", "forced", pd.Int16Dtype()),),
     )
     assert list(f8["truth"].iloc[0]["truth_id"]) == [0, 1]
@@ -1836,34 +1841,8 @@ def test_truth_map_per_row_cutout_size_multivisit_lexsort(
 
     def _visit_frames(obs_idx: int, width: int) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
         if source == "detection":
-            return (
-                pd.DataFrame(
-                    {
-                        "scene_id": [0],
-                        "obs_idx": [obs_idx],
-                        "ra": [180.0],
-                        "dec": [0.0],
-                        "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
-                        "cutout_size": pd.array([width], dtype=pd.Int16Dtype()),
-                    }
-                ),
-                None,
-            )
-        return (
-            None,
-            pd.DataFrame(
-                {
-                    "scene_id": [0],
-                    "obs_idx": [obs_idx],
-                    "local_object_id": [0],
-                    "obj_ra": [180.0],
-                    "obj_dec": [0.0],
-                    "forced_flux": [10.0],
-                    "forced_fluxerr": [2.0],
-                    "cutout_size": pd.array([width], dtype=pd.Int16Dtype()),
-                }
-            ),
-        )
+            return (_make_cs_det_df(obs_idx, width), None)
+        return (None, _make_cs_forced_df(obs_idx, width))
 
     # Append visit 1 before visit 0 so lexsort reorders row indices to [1, 0].
     v0 = VisitContext(0, 60000.0, "r", 0.2, 0.0, 0.3, None)
@@ -1906,16 +1885,7 @@ def test_truth_map_cutout_size_rotation_sensitivity(
     )
     ct = build_component_table({"SNIa": nf}, survey_idx=0)
     objs = _make_obj_df(scene_id=0, local_object_id=0, ra=180.0, dec=0.0, first_mjd=60000.0)
-    det_df = pd.DataFrame(
-        {
-            "scene_id": [0],
-            "obs_idx": [0],
-            "ra": [180.0],
-            "dec": [0.0],
-            "local_object_id": pd.array([0], dtype=pd.Int64Dtype()),
-            "cutout_size": pd.array([102], dtype=pd.Int16Dtype()),
-        }
-    )
+    det_df = _make_cs_det_df(cutout_size=102)
     hist = SceneHistory()
     hist._append_visit(
         VisitContext(0, 60000.0, "r", 0.2, rotation_deg, 0.3, None), det_df, None, objs, scene_id=0

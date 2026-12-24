@@ -613,7 +613,6 @@ def test_stage_requires_output_path_enforcement(simple_survey_info: SurveyInfo, 
             group_cols: object = None,
             class_labels: object = None,
         ) -> None:
-            _ = (survey_info, stamp_size, output_path, group_cols, class_labels)
             calls.append("custom")
 
     emu_override = PipelineEmulator([SceneStage(), _OverridingFileWritingStage()], stamp_size=51)

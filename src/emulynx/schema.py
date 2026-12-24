@@ -830,11 +830,7 @@ def _match_region_truth(assembled_objects: Sequence[_AssembledObject], obstable:
             for_cs_arr: NDArray[np.float64] | None = None
             if reachable > 0:
                 _populate_visit_meta_cache(list(obs_by_visit), visit_meta_cache, obstable)
-                if (
-                    ctx.has_det_cutout_size
-                    and ctx.det is not None
-                    and (det_ser := ctx.det.stage_cols.get("cutout_size")) is not None
-                ):
+                if ctx.det is not None and (det_ser := ctx.det.stage_cols.get("cutout_size")) is not None:
                     det_cs_arr = det_ser.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
                 if (
                     ctx.forced is not None
