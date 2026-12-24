@@ -337,6 +337,41 @@ def _record_to_cutout(rec: DecodedStampRecord) -> StampCutout:
     )
 
 
+def _record_to_ccddata(rec: DecodedStampRecord) -> StampCCDData:
+    """Build three independent FITS-serializable ``CCDData`` planes for one decoded stamp."""
+    from astropy import units as u
+    from astropy.io import fits
+    from astropy.nddata import CCDData, VarianceUncertainty
+    from astropy.wcs import WCS
+
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.cunit = ["deg", "deg"]
+    w.wcs.crpix = [rec.crpix_x, rec.crpix_y]
+    w.wcs.crval = [rec.ra, rec.dec]
+    w.wcs.cd = rec.cd.copy()
+    w.array_shape = (rec.cutout_size, rec.cutout_size)
+    hdr = fits.Header()
+    hdr["ROTPA"] = (float(rec.rotpa), "Pos angle in deg of focal plane +Y wrt North")
+
+    def _plane(data: NDArray[np.float32], var: NDArray[np.float32], psf: NDArray[np.float32]) -> CCDData:
+        return CCDData(
+            data,
+            unit=u.nJy,
+            uncertainty=VarianceUncertainty(var),
+            wcs=w.deepcopy(),
+            header=hdr.copy(),
+            psf=psf.copy(),
+            flags=None,
+        )
+
+    return StampCCDData(
+        science=_plane(rec.science, rec.science_var, rec.science_psf),
+        template=_plane(rec.template, rec.template_var, rec.template_psf),
+        difference=_plane(rec.difference, rec.difference_var, rec.science_psf),
+    )
+
+
 @overload
 def load_stamps(
     catalog: pd.DataFrame | NestedFrame,
@@ -394,7 +429,8 @@ def load_stamps(
         ``<output_path>/<survey_name>_aux``).
     format : {'numpy', 'ccddata'}, default 'numpy'
         Output representation: ``'numpy'`` returns :class:`StampCutout` records;
-        ``'ccddata'`` returns :class:`StampCCDData` triplets.
+        ``'ccddata'`` lazily imports ``astropy.nddata`` / ``wcs`` / ``io.fits`` and
+        returns FITS-serializable :class:`StampCCDData` triplets.
     stamp_ids : sequence of int or 1D integer array-like, optional
         Optional subset of ``stamp_id`` values to load. Returned keys always preserve
         the input ``catalog`` non-null order regardless of ``stamp_ids`` order.
@@ -422,18 +458,16 @@ def load_stamps(
     FileNotFoundError
         If at least one non-null stamp is requested and ``aux_dir`` or a required region
         Parquet file does not exist.
-    NotImplementedError
-        If ``format='ccddata'`` (not yet implemented).
     """
     resolved_aux_dir = _resolve_aux_dir(aux_dir, output_path, survey_name)
     if not isinstance(format, str) or format not in ("numpy", "ccddata"):
         raise ValueError(f"format must be 'numpy' or 'ccddata', got {format!r}.")
     req_sids = None if stamp_ids is None else coerce_int64_array(stamp_ids, name="stamp_ids", ndim=1)
-    if format == "ccddata":
-        raise NotImplementedError("format='ccddata' is not yet implemented")
     oids, sids = _extract_catalog_pairs(catalog)
     ordered_pairs = _select_ordered_pairs(oids, sids, req_sids)
     if not ordered_pairs:
         return {}
     records = _read_ordered_records(resolved_aux_dir, ordered_pairs)
+    if format == "ccddata":
+        return {sid: _record_to_ccddata(records[(oid, sid)]) for oid, sid in ordered_pairs}
     return {sid: _record_to_cutout(records[(oid, sid)]) for oid, sid in ordered_pairs}

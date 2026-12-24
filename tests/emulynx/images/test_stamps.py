@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +13,14 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
+from astropy import units as u
+from astropy.coordinates import SkyCoord
+from astropy.io import fits
+from astropy.nddata import CCDData, VarianceUncertainty
 from nested_pandas import NestedDtype, NestedFrame, NestedSeries
 
+import emulynx as em
+import emulynx.images as images
 from emulynx.images import StampCCDData, StampCutout, load_stamps
 from emulynx.images._stamp_format import (
     CompactStampPayload,
@@ -23,6 +31,15 @@ from emulynx.images._stamp_format import (
     write_region_stamps_and_psfs,
 )
 from emulynx.schema import encode_object_id
+from emulynx.workspace import empty_detections_frame
+
+from .conftest import (
+    EllipticalPSFModel,
+    make_noise_obstable,
+    make_survey_from_obstable,
+    set_visit,
+    write_product,
+)
 
 _IMAGES_EXTRA_PACKAGES = ("astrophot", "torch", "caustics", "caskade", "cloudpickle")
 
@@ -405,8 +422,7 @@ def test_load_stamps_missing_aux_dir_and_argument_validation(tmp_path: Path) -> 
             load_stamps(empty_nf, output_path=tmp_path, survey_name=bad_name)
     with pytest.raises(ValueError, match="format"):
         load_stamps(empty_nf, aux_dir=existing_empty, format="fits")  # type: ignore[call-overload]
-    with pytest.raises(NotImplementedError, match="ccddata"):
-        load_stamps(empty_nf, aux_dir=existing_empty, format="ccddata")
+    assert load_stamps(empty_nf, aux_dir=missing_dir, format="ccddata") == {}
     for bad_sids in (True, [True], np.array([True, False]), [1.5]):
         with pytest.raises(TypeError):
             load_stamps(nonempty_flat, aux_dir=existing_empty, stamp_ids=bad_sids)  # type: ignore[arg-type]
@@ -434,8 +450,140 @@ def test_load_stamps_missing_aux_dir_and_argument_validation(tmp_path: Path) -> 
     assert StampCCDData._fields == ("science", "template", "difference")
 
 
+def test_load_stamps_ccddata_fits_roundtrip_and_high_dec_wcs(
+    tmp_path: Path, make_workspace: Any, run_stage_in_workspace: Any
+) -> None:
+    """Verify high-dec rotated WCS accuracy, FITS HDU round-trip, and per-plane isolation."""
+    w, rotpa, oi, oj = 30, 37.0, 180, -140
+    obs = make_noise_obstable(n_visits=1, ra=180.0, dec=68.0, seeing=0.8, rotation=rotpa, pixel_scale=0.2)
+    info = make_survey_from_obstable(obs)
+    jj, ii = np.meshgrid(np.arange(64, dtype=np.float64), np.arange(64, dtype=np.float64), indexing="ij")
+
+    def _plane(offset: float, var: float, rot: float = rotpa) -> images.ImagePlane:
+        return images.ImagePlane(
+            offset + 5.0 * jj + 2.0 * ii,
+            np.full((64, 64), var),
+            180.0,
+            68.0,
+            rot,
+            0.2,
+            oi,
+            oj,
+            bg_variance=var,
+        )
+
+    sci, tmpl, diff = _plane(100.0, 16.0), _plane(40.0, 4.0), _plane(60.0, 20.0)
+    aniso_k = images.render_native_psf_stamp(
+        EllipticalPSFModel(obs, sigma_x_arcsec=0.22, sigma_y_arcsec=0.48), 0, 0.2
+    )
+    rot_tmpl_psf = images.rotate_psf_kernel(aniso_k, rotpa).astype(np.float32)
+    tmpl_prod = images.Template(
+        _plane(40.0, 4.0, rot=0.0),
+        images.TemplatePSF(aniso_k, 0.2, is_isotropic=False),
+        4.0,
+        (0.0, 0.0),
+        (0,),
+        (1.0,),
+    )
+    xc, yc = 32.3, 31.7
+    ra_c, dec_c = (float(v.item()) for v in diff.pixel_to_sky(xc, yc))
+    assert abs(dec_c) >= 60.0
+    det_df = empty_detections_frame()
+    base = {"scene_id": 0, "obs_idx": 0, "ra": ra_c, "dec": dec_c, "snr": 12.0, "local_object_id": 0}
+    det_row = pd.DataFrame(
+        {c: pd.Series([base.get(c, np.nan)], dtype=det_df[c].dtype) for c in det_df.columns}
+    )
+
+    work = make_workspace(survey_info=info)
+    set_visit(work, 0)
+    for idx, (name, val) in enumerate(
+        (
+            ("psf", em.GaussianPSFModel(obs)),
+            ("template", tmpl_prod),
+            ("science_image", sci),
+            ("warped_template", tmpl),
+            ("difference_image", diff),
+            ("detections", det_row),
+        )
+    ):
+        write_product(work, idx, name, val)
+    stage = images.Cutouts(min_cutout_size=w, max_cutout_size=w)
+    run_stage_in_workspace(work, stage, stage_idx=6)
+    sid = int(work._get_internal("detections")["stamp_id"].iloc[0])
+    work._resolve_visit_detection_payloads(0, work._get_internal("detections"), 0)
+    payload = work._finalize_scene_payloads()[0].payload
+    oid = encode_object_id(3, 19, 0)
+    aux_dir = tmp_path / "aux"
+    stage.finalize_region(
+        [em.ResolvedPayload("stamps", oid, sid, payload)], stage_dir=aux_dir, region=(3, 19)
+    )
+
+    cat = pd.DataFrame({"object_id": [oid], "stamp_id": pd.array([sid], dtype="Int64")})
+    cut = load_stamps(cat, aux_dir=aux_dir)[sid]
+    ccd_map = load_stamps(cat, aux_dir=aux_dir, format="ccddata")
+    assert list(ccd_map.keys()) == [sid]
+    trip = ccd_map[sid]
+    assert isinstance(trip, StampCCDData)
+    assert np.array_equal(trip.science.psf, trip.difference.psf)
+    assert np.array_equal(trip.template.psf, rot_tmpl_psf)
+    assert not np.array_equal(trip.science.psf, trip.template.psf)
+
+    i_min, j_min = math.floor(xc - 0.5 * w + 1.0), math.floor(yc - 0.5 * w + 1.0)
+    us = np.array([0.0, w - 1.0, 0.0, w - 1.0, 0.5 * (w - 1.0)])
+    vs = np.array([0.0, 0.0, w - 1.0, w - 1.0, 0.5 * (w - 1.0)])
+    ra_p, dec_p = diff.pixel_to_sky(us + i_min, vs + j_min)
+    ref_sky = SkyCoord(ra_p, dec_p, unit="deg")
+
+    planes = (
+        ("science", trip.science, cut.science, cut.science_var, cut.science_psf),
+        ("template", trip.template, cut.template, cut.template_var, cut.template_psf),
+        ("difference", trip.difference, cut.difference, cut.difference_var, cut.science_psf),
+    )
+    for label, ccd, exp_data, exp_var, exp_psf in planes:
+        assert ccd.unit == u.nJy and isinstance(ccd.uncertainty, VarianceUncertainty)
+        assert ccd.uncertainty.unit == u.nJy**2 and ccd.flags is None and ccd.mask is None
+        assert ccd.wcs.array_shape == (w, w) and float(np.linalg.det(ccd.wcs.wcs.cd)) > 0.0
+        assert isinstance(ccd.header["ROTPA"], float) and ccd.header["ROTPA"] == pytest.approx(rotpa)
+        assert np.array_equal(ccd.data, exp_data) and np.array_equal(ccd.uncertainty.array, exp_var)
+        assert np.array_equal(ccd.psf, exp_psf)
+        world = ccd.wcs.pixel_to_world(us, vs)
+        assert float(np.max(world.separation(ref_sky).arcsec)) < 1e-3
+
+        fits_path = tmp_path / f"{label}.fits"
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            ccd.write(
+                fits_path,
+                format="fits",
+                hdu_uncertainty="UNCERT",
+                hdu_psf="PSFIMAGE",
+                hdu_mask=None,
+                hdu_flags=None,
+            )
+            with fits.open(fits_path) as hdul:
+                assert [h.name for h in hdul] == ["PRIMARY", "UNCERT", "PSFIMAGE"]
+            reloaded = CCDData.read(fits_path, hdu_uncertainty="UNCERT", hdu_psf="PSFIMAGE")
+        assert reloaded.unit == u.nJy and isinstance(reloaded.uncertainty, VarianceUncertainty)
+        assert reloaded.uncertainty.unit == u.nJy**2 and reloaded.flags is None and reloaded.mask is None
+        assert np.array_equal(reloaded.data, ccd.data)
+        assert np.array_equal(reloaded.uncertainty.array, ccd.uncertainty.array)
+        assert np.array_equal(reloaded.psf, ccd.psf)
+        assert isinstance(reloaded.header["ROTPA"], float) and reloaded.header["ROTPA"] == ccd.header["ROTPA"]
+        assert float(np.max(reloaded.wcs.pixel_to_world(us, vs).separation(world).arcsec)) < 1e-8
+
+    # Mutating one plane's header, WCS, or PSF must not alias either sibling plane.
+    orig_crval0, orig_psf00 = float(trip.difference.wcs.wcs.crval[0]), float(trip.difference.psf[0, 0])
+    trip.science.header["ROTPA"] = -99.0
+    trip.science.wcs.wcs.crval[0] += 1.0
+    trip.science.psf[0, 0] += np.float32(5.0)
+    assert trip.template.header["ROTPA"] == pytest.approx(rotpa)
+    assert trip.difference.header["ROTPA"] == pytest.approx(rotpa)
+    assert float(trip.difference.wcs.wcs.crval[0]) == orig_crval0
+    assert float(trip.difference.psf[0, 0]) == orig_psf00
+
+
 def test_load_stamps_zero_images_extra_subprocess(tmp_path: Path) -> None:
-    """Verify load_stamps works in a fresh interpreter with all [images] packages blocked."""
+    """Verify load_stamps (numpy & ccddata FITS) works with all [images] packages blocked."""
     oid = encode_object_id(3, 42, 7)
     sid = (1 << 59) + 99
     psf = np.ones((3, 3), dtype=np.float32) / 9.0
@@ -445,6 +593,7 @@ def test_load_stamps_zero_images_extra_subprocess(tmp_path: Path) -> None:
     write_region_stamps_and_psfs(
         [(oid, payload)], stage_dir=tmp_path, region=(3, 42), flux_dtype="int16", var_dtype="float16"
     )
+    fits_path = tmp_path / "sci.fits"
     code = (
         "import sys\n"
         f"_BLOCKED = set({_IMAGES_EXTRA_PACKAGES!r})\n"
@@ -461,6 +610,7 @@ def test_load_stamps_zero_images_extra_subprocess(tmp_path: Path) -> None:
         "        pass\n"
         "    else:\n"
         "        raise AssertionError(f'Blocker did not block {pkg}')\n"
+        "import numpy as np\n"
         "import pandas as pd\n"
         "from pathlib import Path\n"
         "from emulynx.images import StampCCDData, StampCutout, load_stamps\n"
@@ -478,6 +628,17 @@ def test_load_stamps_zero_images_extra_subprocess(tmp_path: Path) -> None:
         "    raise AssertionError('Expected read-only science_psf')\n"
         "assert StampCCDData._fields == ('science', 'template', 'difference')\n"
         "assert 'astropy.nddata' not in sys.modules\n"
+        f"ccd_map = load_stamps(df, aux_dir=Path({str(tmp_path)!r}), format='ccddata')\n"
+        f"trip = ccd_map[{sid}]\n"
+        "assert isinstance(trip, StampCCDData)\n"
+        f"fp = Path({str(fits_path)!r})\n"
+        "trip.science.write(\n"
+        "    fp, format='fits', hdu_uncertainty='UNCERT', hdu_psf='PSFIMAGE', hdu_mask=None, hdu_flags=None\n"
+        ")\n"
+        "from astropy.nddata import CCDData\n"
+        "reloaded = CCDData.read(fp, hdu_uncertainty='UNCERT', hdu_psf='PSFIMAGE')\n"
+        "assert np.array_equal(reloaded.data, cut.science)\n"
+        "assert np.array_equal(reloaded.psf, cut.science_psf)\n"
         "assert not any(pkg in sys.modules for pkg in _BLOCKED)\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
