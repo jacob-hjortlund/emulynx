@@ -13,7 +13,6 @@ import pytest
 import emulynx.images._stamp_format as stamp_format
 from emulynx.images._stamp_format import (
     STAMPS_ROW_GROUP_SIZE,
-    CompactStampPayload,
     StampCutout,
     compute_stamp_id,
     decode_flux_plane,
@@ -23,6 +22,8 @@ from emulynx.images._stamp_format import (
     read_region_stamps,
     write_region_stamps_and_psfs,
 )
+
+from .conftest import make_stamp_payload
 
 
 def test_compute_stamp_id_determinism_domain_separation_and_canonical_sky() -> None:
@@ -170,69 +171,6 @@ def test_codecs_reject_non_finite_and_float32_overflow(bad_val: float) -> None:
         encode_var_plane(plane, bg_variance=1.0, compact_variance=True)
 
 
-def _make_sample_payload(
-    idx: int,
-    *,
-    cutout_size: int,
-    psf_a: np.ndarray,
-    psf_b: np.ndarray,
-    quantization_divisor: float | None = 16.0,
-    compact_variance: bool = True,
-) -> CompactStampPayload:
-    """Build a deterministic CompactStampPayload with mixed sizes, modes, and 2 PSFs."""
-    sci = np.random.default_rng(1417 + idx).normal(0.0, 10.0, (cutout_size, cutout_size))
-    sci[cutout_size // 2, cutout_size // 2] = 500.0 + idx
-    sci_var = np.full((cutout_size, cutout_size), 100.0 + idx, dtype=np.float64)
-    tmpl_var = np.full((cutout_size, cutout_size), 25.0 + idx * 0.5, dtype=np.float64)
-    enc_f = [
-        encode_flux_plane(arr, bg_variance=bg, quantization_divisor=quantization_divisor)
-        for arr, bg in ((sci, 100.0), (sci * 0.4, 25.0), (sci * 0.6, 125.0))
-    ]
-    enc_v = [
-        encode_var_plane(arr, bg_variance=bg, compact_variance=compact_variance)
-        for arr, bg in ((sci_var, 100.0), (tmpl_var, 25.0), (sci_var + tmpl_var, 125.0))
-    ]
-    is_det, obs_idx = bool(idx % 2 == 0), 50 - (idx // 6)
-    sci_psf, tmpl_psf = (psf_a, psf_b) if is_det else (psf_b, psf_a)
-    sid = compute_stamp_id(
-        is_detection=is_det,
-        obs_idx=obs_idx,
-        peak_px=(idx, idx + 1) if is_det else None,
-        sky_deg=(12.3 + idx * 1e-3, -45.6) if not is_det else None,
-    )
-    return CompactStampPayload(
-        stamp_id=sid,
-        obs_idx=obs_idx,
-        is_detection=is_det,
-        cutout_size=cutout_size,
-        science_flux=enc_f[0][0],
-        science_flux_scale=enc_f[0][1],
-        science_var=enc_v[0][0],
-        science_var_scale=enc_v[0][1],
-        template_flux=enc_f[1][0],
-        template_flux_scale=enc_f[1][1],
-        template_var=enc_v[1][0],
-        template_var_scale=enc_v[1][1],
-        diff_flux=enc_f[2][0],
-        diff_flux_scale=enc_f[2][1],
-        diff_var=enc_v[2][0],
-        diff_var_scale=enc_v[2][1],
-        science_psf_size=int(sci_psf.shape[0]),
-        science_psf_bytes=np.ascontiguousarray(sci_psf, dtype="<f4").tobytes(),
-        template_psf_size=int(tmpl_psf.shape[0]),
-        template_psf_bytes=np.ascontiguousarray(tmpl_psf, dtype="<f4").tobytes(),
-        ra=150.0 + idx * 1e-4,
-        dec=-2.5 + idx * 1e-4,
-        crpix_x=cutout_size / 2.0 + 0.5,
-        crpix_y=cutout_size / 2.0 + 0.25,
-        cd11=-5.5e-5,
-        cd12=1.0e-6,
-        cd21=1.2e-6,
-        cd22=5.5e-5,
-        rotpa=37.5 + idx * 0.1,
-    )
-
-
 def test_write_and_read_region_stamps_chunked_and_psf_dedup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -243,7 +181,17 @@ def test_write_and_read_region_stamps_chunked_and_psf_dedup(
     psf_a = np.linspace(0.01, 0.25, 9, dtype=np.float32).reshape(3, 3)
     psf_b = np.linspace(0.02, 0.50, 25, dtype=np.float32).reshape(5, 5)
     records = [
-        (oids[i % 3], _make_sample_payload(i, cutout_size=sizes[(i // 3) % 3], psf_a=psf_a, psf_b=psf_b))
+        (
+            oids[i % 3],
+            make_stamp_payload(
+                cutout_size=sizes[(i // 3) % 3],
+                psf_sci=psf_a if i % 2 == 0 else psf_b,
+                psf_tmpl=psf_b if i % 2 == 0 else psf_a,
+                seed=i,
+                obs_idx=50 - (i // 6),
+                is_detection=i % 2 == 0,
+            ),
+        )
         for i in range(300)
     ]
 
@@ -371,8 +319,13 @@ def test_region_stamps_float32_metadata_roundtrip(tmp_path: Path) -> None:
     records = [
         (
             i + 1,
-            _make_sample_payload(
-                i, cutout_size=15, psf_a=psf, psf_b=psf, quantization_divisor=None, compact_variance=False
+            make_stamp_payload(
+                cutout_size=15,
+                psf_sci=psf,
+                psf_tmpl=psf,
+                seed=i,
+                quantization_divisor=None,
+                compact_variance=False,
             ),
         )
         for i in range(2)
@@ -442,7 +395,7 @@ def test_decode_matched_stamps_handles_over_2gib_chunked_binary(
 def test_write_region_stamps_byte_cap_splitting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify binary batch byte cap splits row groups cleanly."""
     psf = np.ones((3, 3), dtype=np.float32)
-    records = [(i, _make_sample_payload(i, cutout_size=15, psf_a=psf, psf_b=psf)) for i in range(5)]
+    records = [(i, make_stamp_payload(cutout_size=15, psf_sci=psf, psf_tmpl=psf, seed=i)) for i in range(5)]
     plane_bytes = len(records[0][1].science_flux)
     monkeypatch.setattr(stamp_format, "_MAX_BINARY_BATCH_BYTES", plane_bytes * 2)
     write_region_stamps_and_psfs(
@@ -458,7 +411,7 @@ def test_write_region_stamps_psf_rollback_is_retry_safe(
 ) -> None:
     """Verify psfs.parquet is unlinked on failure only when stamps.parquet does not yet exist."""
     psf = np.ones((3, 3), dtype=np.float32)
-    records = [(1, _make_sample_payload(0, cutout_size=30, psf_a=psf, psf_b=psf))]
+    records = [(1, make_stamp_payload(cutout_size=30, psf_sci=psf, psf_tmpl=psf, seed=0))]
     if stamps_preexisting:
         write_region_stamps_and_psfs(
             records, stage_dir=tmp_path, region=(2, 7), flux_dtype="int16", var_dtype="float16"

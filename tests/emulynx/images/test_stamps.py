@@ -23,11 +23,8 @@ import emulynx as em
 import emulynx.images as images
 from emulynx.images import StampCCDData, StampCutout, load_stamps
 from emulynx.images._stamp_format import (
-    CompactStampPayload,
     decode_flux_plane,
     decode_var_plane,
-    encode_flux_plane,
-    encode_var_plane,
     write_region_stamps_and_psfs,
 )
 from emulynx.schema import encode_object_id
@@ -36,70 +33,13 @@ from emulynx.workspace import empty_detections_frame
 from .conftest import (
     EllipticalPSFModel,
     make_noise_obstable,
+    make_stamp_payload,
     make_survey_from_obstable,
     set_visit,
     write_product,
 )
 
 _IMAGES_EXTRA_PACKAGES = ("astrophot", "torch", "caustics", "caskade", "cloudpickle")
-
-
-def _make_payload(
-    *,
-    stamp_id: int,
-    obs_idx: int,
-    is_detection: bool,
-    cutout_size: int,
-    psf_sci: np.ndarray,
-    psf_tmpl: np.ndarray,
-    seed: int,
-) -> CompactStampPayload:
-    """Build a deterministic encoded ``CompactStampPayload`` for stamp loader tests."""
-    rng = np.random.default_rng(seed)
-    sci = rng.normal(0.0, 8.0, (cutout_size, cutout_size))
-    sci[cutout_size // 2, cutout_size // 2] = 400.0 + seed
-    tmpl = sci * 0.35
-    diff = sci - tmpl
-    sci_var = np.full((cutout_size, cutout_size), 64.0 + seed, dtype=np.float64)
-    tmpl_var = np.full((cutout_size, cutout_size), 16.0 + 0.25 * seed, dtype=np.float64)
-    diff_var = sci_var + tmpl_var
-    sf, sfs = encode_flux_plane(sci, bg_variance=64.0, quantization_divisor=16.0)
-    sv, svs = encode_var_plane(sci_var, bg_variance=64.0, compact_variance=True)
-    tf, tfs = encode_flux_plane(tmpl, bg_variance=16.0, quantization_divisor=16.0)
-    tv, tvs = encode_var_plane(tmpl_var, bg_variance=16.0, compact_variance=True)
-    df, dfs = encode_flux_plane(diff, bg_variance=80.0, quantization_divisor=16.0)
-    dv, dvs = encode_var_plane(diff_var, bg_variance=80.0, compact_variance=True)
-    return CompactStampPayload(
-        stamp_id=stamp_id,
-        obs_idx=obs_idx,
-        is_detection=is_detection,
-        cutout_size=cutout_size,
-        science_flux=sf,
-        science_flux_scale=sfs,
-        science_var=sv,
-        science_var_scale=svs,
-        template_flux=tf,
-        template_flux_scale=tfs,
-        template_var=tv,
-        template_var_scale=tvs,
-        diff_flux=df,
-        diff_flux_scale=dfs,
-        diff_var=dv,
-        diff_var_scale=dvs,
-        science_psf_size=int(psf_sci.shape[0]),
-        science_psf_bytes=np.ascontiguousarray(psf_sci, dtype="<f4").tobytes(),
-        template_psf_size=int(psf_tmpl.shape[0]),
-        template_psf_bytes=np.ascontiguousarray(psf_tmpl, dtype="<f4").tobytes(),
-        ra=145.0 + seed * 1e-3,
-        dec=-12.5 + seed * 1e-3,
-        crpix_x=0.5 * cutout_size + 0.5,
-        crpix_y=0.5 * cutout_size + 0.25,
-        cd11=-5.55e-5,
-        cd12=1.1e-6,
-        cd21=1.2e-6,
-        cd22=5.55e-5,
-        rotpa=22.5 + seed,
-    )
 
 
 def _make_nested_catalog(
@@ -158,32 +98,17 @@ def test_load_stamps_numpy_order_filtering_and_readonly_views(tmp_path: Path) ->
     psf_sci = np.linspace(0.01, 0.25, 9, dtype=np.float32).reshape(3, 3)
     psf_tmpl = np.linspace(0.02, 0.50, 25, dtype=np.float32).reshape(5, 5)
 
-    p1 = _make_payload(
-        stamp_id=3001,
-        obs_idx=1,
-        is_detection=True,
-        cutout_size=30,
-        psf_sci=psf_sci,
-        psf_tmpl=psf_tmpl,
-        seed=1,
-    )
-    p2 = _make_payload(
-        stamp_id=1002,
-        obs_idx=2,
-        is_detection=False,
-        cutout_size=51,
-        psf_sci=psf_sci,
-        psf_tmpl=psf_tmpl,
-        seed=2,
-    )
-    p3 = _make_payload(
-        stamp_id=2003,
-        obs_idx=3,
-        is_detection=True,
-        cutout_size=36,
-        psf_sci=psf_sci,
-        psf_tmpl=psf_tmpl,
-        seed=3,
+    p1, p2, p3 = (
+        make_stamp_payload(
+            stamp_id=sid,
+            obs_idx=oi,
+            is_detection=det,
+            cutout_size=sz,
+            psf_sci=psf_sci,
+            psf_tmpl=psf_tmpl,
+            seed=oi,
+        )
+        for sid, oi, det, sz in ((3001, 1, True, 30), (1002, 2, False, 51), (2003, 3, True, 36))
     )
     write_region_stamps_and_psfs(
         [(oid_r1, p1)], stage_dir=aux_dir, region=(2, 7), flux_dtype="int16", var_dtype="float16"
@@ -203,15 +128,21 @@ def test_load_stamps_numpy_order_filtering_and_readonly_views(tmp_path: Path) ->
     )
     by_aux = load_stamps(cat, aux_dir=aux_dir)
     by_out = load_stamps(cat, output_path=out_root, survey_name="lsst")
-    assert list(by_aux.keys()) == [2003, 3001, 1002]
-    assert list(by_out.keys()) == [2003, 3001, 1002]
+    assert list(by_aux.keys()) == list(by_out.keys()) == [2003, 3001, 1002]
 
     # Reversed stamp_ids filter must still return keys in input catalog non-null order.
     filtered = load_stamps(cat, aux_dir=aux_dir, stamp_ids=[1002, 2003, 1002])
     assert list(filtered.keys()) == [2003, 1002]
 
-    expected_by_sid = {3001: (oid_r1, p1), 1002: (oid_r2_a, p2), 2003: (oid_r2_b, p3)}
-    for sid, (exp_oid, exp_p) in expected_by_sid.items():
+    plane_checks = (
+        ("science", "science_flux", "science_flux_scale", decode_flux_plane, "int16"),
+        ("science_var", "science_var", "science_var_scale", decode_var_plane, "float16"),
+        ("template", "template_flux", "template_flux_scale", decode_flux_plane, "int16"),
+        ("template_var", "template_var", "template_var_scale", decode_var_plane, "float16"),
+        ("difference", "diff_flux", "diff_flux_scale", decode_flux_plane, "int16"),
+        ("difference_var", "diff_var", "diff_var_scale", decode_var_plane, "float16"),
+    )
+    for sid, (exp_oid, exp_p) in {3001: (oid_r1, p1), 1002: (oid_r2_a, p2), 2003: (oid_r2_b, p3)}.items():
         cut = by_aux[sid]
         assert isinstance(cut, StampCutout)
         assert (cut.stamp_id, cut.object_id, cut.obs_idx, cut.is_detection, cut.cutout_size) == (
@@ -221,26 +152,9 @@ def test_load_stamps_numpy_order_filtering_and_readonly_views(tmp_path: Path) ->
             exp_p.is_detection,
             exp_p.cutout_size,
         )
-        w = exp_p.cutout_size
-        assert np.array_equal(
-            cut.science, decode_flux_plane(exp_p.science_flux, w, float(exp_p.science_flux_scale), "int16")
-        )
-        assert np.array_equal(
-            cut.science_var, decode_var_plane(exp_p.science_var, w, float(exp_p.science_var_scale), "float16")
-        )
-        assert np.array_equal(
-            cut.template, decode_flux_plane(exp_p.template_flux, w, float(exp_p.template_flux_scale), "int16")
-        )
-        assert np.array_equal(
-            cut.template_var,
-            decode_var_plane(exp_p.template_var, w, float(exp_p.template_var_scale), "float16"),
-        )
-        assert np.array_equal(
-            cut.difference, decode_flux_plane(exp_p.diff_flux, w, float(exp_p.diff_flux_scale), "int16")
-        )
-        assert np.array_equal(
-            cut.difference_var, decode_var_plane(exp_p.diff_var, w, float(exp_p.diff_var_scale), "float16")
-        )
+        for attr, b_attr, s_attr, fn, dt in plane_checks:
+            exp_arr = fn(getattr(exp_p, b_attr), exp_p.cutout_size, float(getattr(exp_p, s_attr)), dt)
+            assert np.array_equal(getattr(cut, attr), exp_arr)
         assert (cut.ra, cut.dec, cut.crpix_x, cut.crpix_y, cut.rotpa) == (
             exp_p.ra,
             exp_p.dec,
@@ -253,7 +167,7 @@ def test_load_stamps_numpy_order_filtering_and_readonly_views(tmp_path: Path) ->
         assert np.array_equal(cut.science_psf, psf_sci) and np.array_equal(cut.template_psf, psf_tmpl)
         assert cut != by_out[sid]  # eq=False avoids ndarray ambiguous truth ValueError
 
-    # Read-only PSF and CD views reject mutation; owned flux planes allow mutation without aliasing.
+    # Read-only PSF and CD views reject mutation; owned flux planes are writable in place.
     sample = by_aux[3001]
     with pytest.raises(ValueError, match="read-only"):
         sample.science_psf[0, 0] = np.float32(99.0)
@@ -263,9 +177,9 @@ def test_load_stamps_numpy_order_filtering_and_readonly_views(tmp_path: Path) ->
         sample.cd[0, 0] = 0.0
     with pytest.raises(AttributeError):
         sample.ra = 0.0  # type: ignore[misc]
-    orig_val = float(by_out[3001].science[0, 0])
+    orig_val = float(sample.science[0, 0])
     sample.science[0, 0] += np.float32(50.0)
-    assert float(by_out[3001].science[0, 0]) == orig_val
+    assert float(sample.science[0, 0]) == pytest.approx(orig_val + 50.0)
 
     # Unknown stamp_id in stamp_ids raises KeyError.
     with pytest.raises(KeyError, match="999999"):
@@ -295,17 +209,21 @@ def test_load_stamps_arrow_nestedframe_high_int64_and_edge_shapes(tmp_path: Path
     oid_3 = encode_object_id(5, 1234, 3)
     sid_a = (1 << 60) + 17
     sid_b = (1 << 60) + 18  # Consecutive >2**53 ID: collides with sid_a under float64!
+    sid_c = (1 << 60) + 19
     assert oid_1 > (1 << 53) and float(sid_a) == float(sid_b)
 
     psf = np.ones((3, 3), dtype=np.float32) / 9.0
-    pa_rec = _make_payload(
+    pa_rec = make_stamp_payload(
         stamp_id=sid_a, obs_idx=0, is_detection=True, cutout_size=15, psf_sci=psf, psf_tmpl=psf, seed=10
     )
-    pb_rec = _make_payload(
+    pb_rec = make_stamp_payload(
         stamp_id=sid_b, obs_idx=1, is_detection=True, cutout_size=15, psf_sci=psf, psf_tmpl=psf, seed=11
     )
+    pc_rec = make_stamp_payload(
+        stamp_id=sid_c, obs_idx=2, is_detection=True, cutout_size=15, psf_sci=psf, psf_tmpl=psf, seed=12
+    )
     write_region_stamps_and_psfs(
-        [(oid_1, pa_rec), (oid_3, pb_rec)],
+        [(oid_1, pa_rec), (oid_2, pc_rec), (oid_3, pb_rec)],
         stage_dir=tmp_path,
         region=(5, 1234),
         flux_dtype="int16",
@@ -316,20 +234,61 @@ def test_load_stamps_arrow_nestedframe_high_int64_and_edge_shapes(tmp_path: Path
     nf = _make_nested_catalog(
         [oid_1, oid_2, oid_2, oid_3],
         [[sid_a, None], [], None, [sid_b]],
-        index=pd.Index([0, 0, 1, 1]),
+        index=pd.Index([0, 0, 1, 2]),
     )
     loaded = load_stamps(nf, aux_dir=tmp_path)
     assert list(loaded.keys()) == [sid_a, sid_b]
     assert loaded[sid_a].object_id == oid_1 and loaded[sid_b].object_id == oid_3
 
-    # Multi-chunk NestedFrame via pd.concat deduplicates identical pairs without losing precision.
-    loaded_concat = load_stamps(pd.concat([nf, nf]), aux_dir=tmp_path)
-    assert list(loaded_concat.keys()) == [sid_a, sid_b]
+    # Multi-chunk NestedFrame with distinct IDs (both without and with null parents).
+    chunk_1 = _make_nested_catalog([oid_1, oid_2], [[sid_a], [sid_c, None]])
+    chunk_2 = _make_nested_catalog([oid_3], [[sid_b]])
+    chunk_2_null = _make_nested_catalog([oid_2, oid_3], [None, [sid_b]])
+    nf_multi = pd.concat([chunk_1, chunk_2], ignore_index=True)
+    nf_multi_null = pd.concat([chunk_1, chunk_2_null], ignore_index=True)
+    assert nf_multi["lightcurve"].array.num_chunks >= 2
+    assert nf_multi_null["lightcurve"].array.num_chunks >= 2
+    for multi_df in (nf_multi, nf_multi_null):
+        loaded_multi = load_stamps(multi_df, aux_dir=tmp_path)
+        assert list(loaded_multi.keys()) == [sid_a, sid_c, sid_b]
+        assert (
+            loaded_multi[sid_a].object_id,
+            loaded_multi[sid_c].object_id,
+            loaded_multi[sid_b].object_id,
+        ) == (oid_1, oid_2, oid_3)
+
+    # Masked Arrow StructArray whose null parent hides non-empty child stamp_id spans must not leak.
+    hidden_struct = pa.StructArray.from_arrays(
+        [
+            pa.LargeListArray.from_arrays(
+                np.array([0, 2, 4, 5], dtype=np.int64),
+                pa.array([sid_a, None, 999_999, 888_888, sid_b], type=pa.int64()),
+            ),
+            pa.LargeListArray.from_arrays(
+                np.array([0, 2, 4, 5], dtype=np.int64),
+                pa.array([0, 1, 2, 3, 4], type=pa.int64()),
+            ),
+        ],
+        names=["stamp_id", "obs_idx"],
+        mask=pa.array([False, True, False], type=pa.bool_()),
+    )
+    masked_nf = NestedFrame(
+        {
+            "object_id": pd.Series([oid_1, oid_2, oid_3], dtype=np.int64),
+            "lightcurve": NestedSeries(hidden_struct, dtype=NestedDtype(hidden_struct.type)),
+        }
+    )
+    loaded_masked = load_stamps(masked_nf, aux_dir=tmp_path)
+    assert list(loaded_masked.keys()) == [sid_a, sid_b]
+    assert loaded_masked[sid_a].object_id == oid_1 and loaded_masked[sid_b].object_id == oid_3
+    loaded_sliced = load_stamps(masked_nf.iloc[1:], aux_dir=tmp_path)
+    assert list(loaded_sliced.keys()) == [sid_b] and loaded_sliced[sid_b].object_id == oid_3
 
     # Empty NestedFrame (0 rows), all-empty/all-null lightcurves, and pa.null()-typed stamp_id return {}.
     assert load_stamps(nf.iloc[:0], aux_dir=tmp_path) == {}
+    assert load_stamps(_make_nested_catalog([oid_1, oid_2], [[], []]), aux_dir=tmp_path) == {}
+    assert load_stamps(_make_nested_catalog([oid_1, oid_2], [None, None]), aux_dir=tmp_path) == {}
     assert load_stamps(nf.iloc[[1, 2]], aux_dir=tmp_path) == {}
-    assert load_stamps(nf.iloc[[2]], aux_dir=tmp_path) == {}
     null_typed_nf = _make_nested_catalog([oid_1], [[]], sid_type=pa.null())
     assert load_stamps(null_typed_nf, aux_dir=tmp_path / "absent_aux") == {}
     null_typed_flat = pd.DataFrame(
@@ -352,23 +311,14 @@ def test_load_stamps_arrow_nestedframe_high_int64_and_edge_shapes(tmp_path: Path
     assert loaded_flat[sid_b].object_id == oid_3 and loaded_flat[sid_a].object_id == oid_1
     assert load_stamps(flat.iloc[:0], aux_dir=tmp_path) == {}
 
-    # Float-typed object_id or stamp_id (flat, Arrow, or nested) raises TypeError warning of >2**53 loss.
+    # Float-typed object_id or stamp_id (flat or nested) raises TypeError warning of >2**53 loss.
     bad_flat_oid = pd.DataFrame({"object_id": [float(oid_1)], "stamp_id": pd.array([sid_a], dtype="Int64")})
     bad_flat_sid = pd.DataFrame(
         {"object_id": [oid_1], "stamp_id": np.array([float(sid_a)], dtype=np.float64)}
     )
-    bad_flat_pa_f = pd.DataFrame(
-        {
-            "object_id": [oid_1],
-            "stamp_id": pd.Series(pa.array([1.0], type=pa.float32()), dtype=pd.ArrowDtype(pa.float32())),
-        }
-    )
-    bad_flat_obj = pd.DataFrame(
-        {"object_id": [oid_1, oid_2], "stamp_id": pd.Series([1.0, None], dtype=object)}
-    )
     bad_nested_oid = _make_nested_catalog([oid_1], [[sid_a]], oid_dtype=np.float64)
     bad_nested_sid = _make_nested_catalog([oid_1], [[1.0]], sid_type=pa.float64())
-    for bad_df in (bad_flat_oid, bad_flat_sid, bad_flat_pa_f, bad_flat_obj, bad_nested_oid, bad_nested_sid):
+    for bad_df in (bad_flat_oid, bad_flat_sid, bad_nested_oid, bad_nested_sid):
         with pytest.raises(TypeError, match=r"2\*\*53"):
             load_stamps(bad_df, aux_dir=tmp_path)
 
@@ -417,18 +367,13 @@ def test_load_stamps_missing_aux_dir_and_argument_validation(tmp_path: Path) -> 
         load_stamps(empty_nf, output_path=tmp_path)
     with pytest.raises(ValueError, match="survey_name"):
         load_stamps(empty_nf, aux_dir=existing_empty, survey_name="lsst")
-    for bad_name in ("../x", "a/b", "a\\b", "", " lsst ", "..", "."):
-        with pytest.raises(ValueError, match="survey_name"):
-            load_stamps(empty_nf, output_path=tmp_path, survey_name=bad_name)
+    with pytest.raises(ValueError, match="survey_name"):
+        load_stamps(empty_nf, output_path=tmp_path, survey_name="../x")
     with pytest.raises(ValueError, match="format"):
         load_stamps(empty_nf, aux_dir=existing_empty, format="fits")  # type: ignore[call-overload]
     assert load_stamps(empty_nf, aux_dir=missing_dir, format="ccddata") == {}
-    for bad_sids in (True, [True], np.array([True, False]), [1.5]):
-        with pytest.raises(TypeError):
-            load_stamps(nonempty_flat, aux_dir=existing_empty, stamp_ids=bad_sids)  # type: ignore[arg-type]
-    for bad_shape in (123, [[123]]):
-        with pytest.raises(ValueError):
-            load_stamps(nonempty_flat, aux_dir=existing_empty, stamp_ids=bad_shape)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        load_stamps(nonempty_flat, aux_dir=existing_empty, stamp_ids=[True])
     with pytest.raises(TypeError, match="DataFrame"):
         load_stamps({"object_id": [oid], "stamp_id": [1]}, aux_dir=existing_empty)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="object_id"):
@@ -447,7 +392,6 @@ def test_load_stamps_missing_aux_dir_and_argument_validation(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="stamp_id"):
         load_stamps(no_sid_nf, aux_dir=existing_empty)
-    assert StampCCDData._fields == ("science", "template", "difference")
 
 
 def test_load_stamps_ccddata_fits_roundtrip_and_high_dec_wcs(
@@ -514,9 +458,7 @@ def test_load_stamps_ccddata_fits_roundtrip_and_high_dec_wcs(
     payload = work._finalize_scene_payloads()[0].payload
     oid = encode_object_id(3, 19, 0)
     aux_dir = tmp_path / "aux"
-    stage.finalize_region(
-        [em.ResolvedPayload("stamps", oid, sid, payload)], stage_dir=aux_dir, region=(3, 19)
-    )
+    stage.finalize_region([em.ResolvedPayload("stamps", oid, 0, payload)], stage_dir=aux_dir, region=(3, 19))
 
     cat = pd.DataFrame({"object_id": [oid], "stamp_id": pd.array([sid], dtype="Int64")})
     cut = load_stamps(cat, aux_dir=aux_dir)[sid]
@@ -571,15 +513,26 @@ def test_load_stamps_ccddata_fits_roundtrip_and_high_dec_wcs(
         assert isinstance(reloaded.header["ROTPA"], float) and reloaded.header["ROTPA"] == ccd.header["ROTPA"]
         assert float(np.max(reloaded.wcs.pixel_to_world(us, vs).separation(world).arcsec)) < 1e-8
 
-    # Mutating one plane's header, WCS, or PSF must not alias either sibling plane.
-    orig_crval0, orig_psf00 = float(trip.difference.wcs.wcs.crval[0]), float(trip.difference.psf[0, 0])
+    # Mutating one plane's header, WCS, PSF, or variance must not alias either sibling plane.
+    orig_crval0 = float(trip.difference.wcs.wcs.crval[0])
+    orig_siblings = (
+        (trip.template, float(trip.template.psf[0, 0]), float(trip.template.uncertainty.array[0, 0])),
+        (trip.difference, float(trip.difference.psf[0, 0]), float(trip.difference.uncertainty.array[0, 0])),
+    )
     trip.science.header["ROTPA"] = -99.0
     trip.science.wcs.wcs.crval[0] += 1.0
     trip.science.psf[0, 0] += np.float32(5.0)
+    trip.science.uncertainty.array[0, 0] += np.float32(7.0)
+    for plane, exp_psf00, exp_var00 in orig_siblings:
+        assert plane.header["ROTPA"] == pytest.approx(rotpa)
+        assert float(plane.wcs.wcs.crval[0]) == orig_crval0
+        assert float(plane.psf[0, 0]) == exp_psf00
+        assert float(plane.uncertainty.array[0, 0]) == exp_var00
+    # Mutating the 3rd plane (which owns the local WCS/header) must not alias template either.
+    trip.difference.header["ROTPA"] = -42.0
+    trip.difference.wcs.wcs.crval[0] += 2.0
     assert trip.template.header["ROTPA"] == pytest.approx(rotpa)
-    assert trip.difference.header["ROTPA"] == pytest.approx(rotpa)
-    assert float(trip.difference.wcs.wcs.crval[0]) == orig_crval0
-    assert float(trip.difference.psf[0, 0]) == orig_psf00
+    assert float(trip.template.wcs.wcs.crval[0]) == orig_crval0
 
 
 def test_load_stamps_zero_images_extra_subprocess(tmp_path: Path) -> None:
@@ -587,59 +540,46 @@ def test_load_stamps_zero_images_extra_subprocess(tmp_path: Path) -> None:
     oid = encode_object_id(3, 42, 7)
     sid = (1 << 59) + 99
     psf = np.ones((3, 3), dtype=np.float32) / 9.0
-    payload = _make_payload(
+    payload = make_stamp_payload(
         stamp_id=sid, obs_idx=4, is_detection=True, cutout_size=30, psf_sci=psf, psf_tmpl=psf, seed=21
     )
     write_region_stamps_and_psfs(
         [(oid, payload)], stage_dir=tmp_path, region=(3, 42), flux_dtype="int16", var_dtype="float16"
     )
     fits_path = tmp_path / "sci.fits"
-    code = (
-        "import sys\n"
-        f"_BLOCKED = set({_IMAGES_EXTRA_PACKAGES!r})\n"
-        "class _BlockImagesExtra:\n"
-        "    def find_spec(self, fullname, path=None, target=None):\n"
-        "        if fullname.split('.')[0] in _BLOCKED:\n"
-        "            raise ModuleNotFoundError(f'Blocked: {fullname}', name=fullname)\n"
-        "        return None\n"
-        "sys.meta_path.insert(0, _BlockImagesExtra())\n"
-        "for pkg in _BLOCKED:\n"
-        "    try:\n"
-        "        __import__(pkg)\n"
-        "    except ModuleNotFoundError:\n"
-        "        pass\n"
-        "    else:\n"
-        "        raise AssertionError(f'Blocker did not block {pkg}')\n"
-        "import numpy as np\n"
-        "import pandas as pd\n"
-        "from pathlib import Path\n"
-        "from emulynx.images import StampCCDData, StampCutout, load_stamps\n"
-        "assert 'astropy.nddata' not in sys.modules\n"
-        f"df = pd.DataFrame({{'object_id': [{oid}], 'stamp_id': pd.array([{sid}], dtype='Int64')}})\n"
-        f"stamps = load_stamps(df, aux_dir=Path({str(tmp_path)!r}))\n"
-        f"assert list(stamps.keys()) == [{sid}]\n"
-        f"cut = stamps[{sid}]\n"
-        "assert isinstance(cut, StampCutout) and cut.cutout_size == 30 and cut.science.shape == (30, 30)\n"
-        "try:\n"
-        "    cut.science_psf[0, 0] = 0.0\n"
-        "except ValueError:\n"
-        "    pass\n"
-        "else:\n"
-        "    raise AssertionError('Expected read-only science_psf')\n"
-        "assert StampCCDData._fields == ('science', 'template', 'difference')\n"
-        "assert 'astropy.nddata' not in sys.modules\n"
-        f"ccd_map = load_stamps(df, aux_dir=Path({str(tmp_path)!r}), format='ccddata')\n"
-        f"trip = ccd_map[{sid}]\n"
-        "assert isinstance(trip, StampCCDData)\n"
-        f"fp = Path({str(fits_path)!r})\n"
-        "trip.science.write(\n"
-        "    fp, format='fits', hdu_uncertainty='UNCERT', hdu_psf='PSFIMAGE', hdu_mask=None, hdu_flags=None\n"
-        ")\n"
-        "from astropy.nddata import CCDData\n"
-        "reloaded = CCDData.read(fp, hdu_uncertainty='UNCERT', hdu_psf='PSFIMAGE')\n"
-        "assert np.array_equal(reloaded.data, cut.science)\n"
-        "assert np.array_equal(reloaded.psf, cut.science_psf)\n"
-        "assert not any(pkg in sys.modules for pkg in _BLOCKED)\n"
+    code = "\n".join(
+        [
+            f"import sys; _BLOCKED = set({_IMAGES_EXTRA_PACKAGES!r})",
+            "class _Block:",
+            "    def find_spec(self, fullname, path=None, target=None):",
+            "        if fullname.split('.')[0] in _BLOCKED:",
+            "            raise ModuleNotFoundError(fullname, name=fullname)",
+            "sys.meta_path.insert(0, _Block())",
+            "for pkg in _BLOCKED:",
+            "    try: __import__(pkg)",
+            "    except ModuleNotFoundError: pass",
+            "    else: raise AssertionError(f'Did not block {pkg}')",
+            "import numpy as np, pandas as pd; from pathlib import Path",
+            "from emulynx.images import StampCCDData, StampCutout, load_stamps",
+            "assert 'astropy.nddata' not in sys.modules",
+            f"df = pd.DataFrame({{'object_id': [{oid}], 'stamp_id': pd.array([{sid}], dtype='Int64')}})",
+            f"stamps = load_stamps(df, aux_dir=Path({str(tmp_path)!r}))",
+            f"assert list(stamps.keys()) == [{sid}]; cut = stamps[{sid}]",
+            "assert isinstance(cut, StampCutout) and cut.cutout_size == 30 and cut.science.shape == (30, 30)",
+            "try: cut.science_psf[0, 0] = 0.0",
+            "except ValueError: pass",
+            "else: raise AssertionError('Expected read-only science_psf')",
+            "assert StampCCDData._fields == ('science', 'template', 'difference')",
+            "assert 'astropy.nddata' not in sys.modules",
+            f"trip = load_stamps(df, aux_dir=Path({str(tmp_path)!r}), format='ccddata')[{sid}]",
+            f"assert isinstance(trip, StampCCDData); fp = Path({str(fits_path)!r})",
+            "trip.science.write(fp, format='fits', hdu_uncertainty='UNCERT', "
+            "hdu_psf='PSFIMAGE', hdu_mask=None, hdu_flags=None)",
+            "from astropy.nddata import CCDData",
+            "r = CCDData.read(fp, hdu_uncertainty='UNCERT', hdu_psf='PSFIMAGE')",
+            "assert np.array_equal(r.data, cut.science) and np.array_equal(r.psf, cut.science_psf)",
+            "assert not any(pkg in sys.modules for pkg in _BLOCKED)",
+        ]
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr

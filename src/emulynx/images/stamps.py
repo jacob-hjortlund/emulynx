@@ -19,7 +19,7 @@ import pyarrow as pa
 from nested_pandas import NestedDtype, NestedFrame
 from numpy.typing import NDArray
 
-from .._validation import _isin_sorted_int64, coerce_int64_array, normalize_path_arg, series_to_int64
+from .._validation import _isin_sorted_int64, coerce_int64_array, normalize_path_arg
 from ..emulate import _managed_survey_dirs, _validate_survey_dir_name
 from ..schema import decode_object_id
 from ._stamp_format import DecodedStampRecord, read_region_stamps
@@ -157,17 +157,6 @@ def _reject_float_dtype(dtype: Any, *, name: str) -> None:
         )
 
 
-def _reject_object_floats(ser: pd.Series, *, name: str) -> None:
-    """Raise ``TypeError`` if an object-dtype Series contains floating-point elements."""
-    if pd.api.types.is_object_dtype(ser.dtype) and any(
-        isinstance(v, float | np.floating) for v in ser.tolist()
-    ):
-        raise TypeError(
-            f"{name} contains floating-point values; integer IDs > 2**53 lose precision "
-            "in float64 and must be stored as an integer dtype (e.g., int64 or nullable Int64)."
-        )
-
-
 def _extract_nested_pairs(
     parent_oids: NDArray[np.int64], lc_col: pd.Series
 ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
@@ -184,24 +173,54 @@ def _extract_nested_pairs(
         raise TypeError(f"catalog.lightcurve.stamp_id must have an integer dtype, got {sid_type}.")
     if parent_oids.size == 0:
         return _EMPTY_I64, _EMPTY_I64
-    lc_pos = lc_col.reset_index(drop=True)
-    na = lc_pos.isna().to_numpy(dtype=np.bool_, copy=False)
-    if bool(na.any()):
-        if bool(na.all()):
-            return _EMPTY_I64, _EMPTY_I64
-        lc_pos = lc_pos.iloc[~na]
-    flat = lc_pos.nest.to_flat(columns=["stamp_id"])
-    if len(flat) == 0:
+    list_arr: pa.ChunkedArray = lc_col.array.list_array  # type: ignore[union-attr]
+    pidx_parts: list[NDArray[np.intp]] = []
+    sid_parts: list[NDArray[Any]] = []
+    row_off = 0
+    for chunk in list_arr.iterchunks():
+        n_rows = len(chunk)
+        if n_rows == 0 or chunk.null_count == n_rows:
+            row_off += n_rows
+            continue
+        offsets = chunk.offsets.to_numpy(zero_copy_only=False)
+        start, stop = int(offsets[0]), int(offsets[-1])
+        if start == stop:
+            row_off += n_rows
+            continue
+        lengths = np.diff(offsets)
+        struct_slice = chunk.values.slice(start, stop - start)
+        sid_arr = struct_slice.field("stamp_id")
+        n_elem = len(sid_arr)
+        if sid_arr.null_count == n_elem or struct_slice.null_count == n_elem:
+            row_off += n_rows
+            continue
+        valid: NDArray[np.bool_] | None = None
+        if sid_arr.null_count > 0:
+            valid = sid_arr.is_valid().to_numpy(zero_copy_only=False)
+        if struct_slice.null_count > 0:
+            struct_valid = struct_slice.is_valid().to_numpy(zero_copy_only=False)
+            valid = struct_valid if valid is None else (valid & struct_valid)
+        if chunk.null_count > 0:
+            parent_null = chunk.is_null().to_numpy(zero_copy_only=False)
+            if bool((lengths[parent_null] > 0).any()):
+                parent_valid = np.repeat(~parent_null, lengths)
+                valid = parent_valid if valid is None else (valid & parent_valid)
+        if valid is not None and not bool(valid.any()):
+            row_off += n_rows
+            continue
+        pidx = np.repeat(np.arange(row_off, row_off + n_rows, dtype=np.intp), lengths)
+        if valid is not None:
+            pidx = pidx[valid]
+            sid_arr = sid_arr.filter(pa.array(valid))
+        pidx_parts.append(pidx)
+        sid_parts.append(sid_arr.to_numpy(zero_copy_only=False))
+        row_off += n_rows
+    if not sid_parts:
         return _EMPTY_I64, _EMPTY_I64
-    sid_ser = flat["stamp_id"]
-    rep_oids = parent_oids[flat.index.to_numpy(dtype=np.intp, copy=False)]
-    valid_mask = sid_ser.notna().to_numpy(dtype=np.bool_, copy=False)
-    if not bool(valid_mask.any()):
-        return _EMPTY_I64, _EMPTY_I64
-    if not bool(valid_mask.all()):
-        rep_oids = rep_oids[valid_mask]
-        sid_ser = sid_ser.iloc[np.flatnonzero(valid_mask)]
-    return rep_oids, series_to_int64(sid_ser, name="catalog.lightcurve.stamp_id")
+    pidx_all = pidx_parts[0] if len(pidx_parts) == 1 else np.concatenate(pidx_parts)
+    sids_raw = sid_parts[0] if len(sid_parts) == 1 else np.concatenate(sid_parts)
+    sids = coerce_int64_array(sids_raw, name="catalog.lightcurve.stamp_id", ndim=1)
+    return parent_oids[pidx_all], sids
 
 
 def _extract_flat_pairs(
@@ -212,19 +231,12 @@ def _extract_flat_pairs(
     _reject_float_dtype(dt, name="catalog.stamp_id")
     if isinstance(dt, pd.ArrowDtype) and pa.types.is_null(dt.pyarrow_dtype):
         return _EMPTY_I64, _EMPTY_I64
-    if not (pd.api.types.is_integer_dtype(dt) or pd.api.types.is_object_dtype(dt)):
-        raise TypeError(f"catalog.stamp_id must have an integer dtype, got {dt}.")
-    if parent_oids.size == 0:
-        return _EMPTY_I64, _EMPTY_I64
     valid_mask = sid_col.notna().to_numpy(dtype=np.bool_, copy=False)
-    if not bool(valid_mask.any()):
-        return _EMPTY_I64, _EMPTY_I64
     if bool(valid_mask.all()):
         valid_oids, valid_sids = parent_oids, sid_col
     else:
         valid_oids, valid_sids = parent_oids[valid_mask], sid_col.iloc[np.flatnonzero(valid_mask)]
-    _reject_object_floats(valid_sids, name="catalog.stamp_id")
-    return valid_oids, series_to_int64(valid_sids, name="catalog.stamp_id")
+    return valid_oids, coerce_int64_array(valid_sids, name="catalog.stamp_id", ndim=1)
 
 
 def _extract_catalog_pairs(catalog: Any) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
@@ -235,8 +247,7 @@ def _extract_catalog_pairs(catalog: Any) -> tuple[NDArray[np.int64], NDArray[np.
         raise ValueError("catalog is missing required column 'object_id'.")
     oid_col = catalog["object_id"]
     _reject_float_dtype(oid_col.dtype, name="catalog.object_id")
-    _reject_object_floats(oid_col, name="catalog.object_id")
-    parent_oids = series_to_int64(oid_col, name="catalog.object_id")
+    parent_oids = coerce_int64_array(oid_col, name="catalog.object_id", ndim=1)
     if "lightcurve" in catalog.columns and isinstance(catalog["lightcurve"].dtype, NestedDtype):
         return _extract_nested_pairs(parent_oids, catalog["lightcurve"])
     if "stamp_id" in catalog.columns:
@@ -354,21 +365,27 @@ def _record_to_ccddata(rec: DecodedStampRecord) -> StampCCDData:
     hdr = fits.Header()
     hdr["ROTPA"] = (float(rec.rotpa), "Pos angle in deg of focal plane +Y wrt North")
 
-    def _plane(data: NDArray[np.float32], var: NDArray[np.float32], psf: NDArray[np.float32]) -> CCDData:
+    def _plane(
+        data: NDArray[np.float32],
+        var: NDArray[np.float32],
+        psf: NDArray[np.float32],
+        *,
+        copy_meta: bool,
+    ) -> CCDData:
         return CCDData(
             data,
             unit=u.nJy,
-            uncertainty=VarianceUncertainty(var),
-            wcs=w.deepcopy(),
-            header=hdr.copy(),
+            uncertainty=VarianceUncertainty(var, copy=False),
+            wcs=w.deepcopy() if copy_meta else w,
+            header=hdr.copy() if copy_meta else hdr,
             psf=psf.copy(),
             flags=None,
         )
 
     return StampCCDData(
-        science=_plane(rec.science, rec.science_var, rec.science_psf),
-        template=_plane(rec.template, rec.template_var, rec.template_psf),
-        difference=_plane(rec.difference, rec.difference_var, rec.science_psf),
+        science=_plane(rec.science, rec.science_var, rec.science_psf, copy_meta=True),
+        template=_plane(rec.template, rec.template_var, rec.template_psf, copy_meta=True),
+        difference=_plane(rec.difference, rec.difference_var, rec.science_psf, copy_meta=False),
     )
 
 

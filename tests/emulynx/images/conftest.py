@@ -47,6 +47,12 @@ from lightcurvelynx.survey_info import SurveyInfo
 
 from emulynx import GaussianPSFModel, VisitContext
 from emulynx.images import SceneGrid
+from emulynx.images._stamp_format import (
+    CompactStampPayload,
+    compute_stamp_id,
+    encode_flux_plane,
+    encode_var_plane,
+)
 from emulynx.images.psf import render_native_psf_stamp
 from emulynx.workspace import Workspace
 
@@ -234,6 +240,74 @@ def _assert_zero_shift_fft(
         di = (np.arange(grid.nx, dtype=np.float64) - i0 + grid.nx // 2) % grid.nx - grid.nx // 2
         assert abs(float(np.sum(conv * dj[:, None]))) < 1e-12
         assert abs(float(np.sum(conv * di[None, :]))) < 1e-12
+
+
+def make_stamp_payload(
+    *,
+    cutout_size: int,
+    psf_sci: np.ndarray,
+    psf_tmpl: np.ndarray,
+    seed: int = 0,
+    stamp_id: int | None = None,
+    obs_idx: int = 0,
+    is_detection: bool = True,
+    quantization_divisor: float | None = 16.0,
+    compact_variance: bool = True,
+) -> CompactStampPayload:
+    """Build a deterministic encoded ``CompactStampPayload`` for stamp storage and loader tests."""
+    sci = np.random.default_rng(1417 + seed).normal(0.0, 10.0, (cutout_size, cutout_size))
+    sci[cutout_size // 2, cutout_size // 2] = 500.0 + seed
+    sci_var = np.full((cutout_size, cutout_size), 100.0 + seed, dtype=np.float64)
+    tmpl_var = np.full((cutout_size, cutout_size), 25.0 + 0.5 * seed, dtype=np.float64)
+    enc_f = [
+        encode_flux_plane(arr, bg_variance=bg, quantization_divisor=quantization_divisor)
+        for arr, bg in ((sci, 100.0), (sci * 0.4, 25.0), (sci * 0.6, 125.0))
+    ]
+    enc_v = [
+        encode_var_plane(arr, bg_variance=bg, compact_variance=compact_variance)
+        for arr, bg in ((sci_var, 100.0), (tmpl_var, 25.0), (sci_var + tmpl_var, 125.0))
+    ]
+    sid = (
+        stamp_id
+        if stamp_id is not None
+        else compute_stamp_id(
+            is_detection=is_detection,
+            obs_idx=obs_idx,
+            peak_px=(seed, seed + 1) if is_detection else None,
+            sky_deg=(12.3 + seed * 1e-3, -45.6) if not is_detection else None,
+        )
+    )
+    return CompactStampPayload(
+        stamp_id=sid,
+        obs_idx=obs_idx,
+        is_detection=is_detection,
+        cutout_size=cutout_size,
+        science_flux=enc_f[0][0],
+        science_flux_scale=enc_f[0][1],
+        science_var=enc_v[0][0],
+        science_var_scale=enc_v[0][1],
+        template_flux=enc_f[1][0],
+        template_flux_scale=enc_f[1][1],
+        template_var=enc_v[1][0],
+        template_var_scale=enc_v[1][1],
+        diff_flux=enc_f[2][0],
+        diff_flux_scale=enc_f[2][1],
+        diff_var=enc_v[2][0],
+        diff_var_scale=enc_v[2][1],
+        science_psf_size=int(psf_sci.shape[0]),
+        science_psf_bytes=np.ascontiguousarray(psf_sci, dtype="<f4").tobytes(),
+        template_psf_size=int(psf_tmpl.shape[0]),
+        template_psf_bytes=np.ascontiguousarray(psf_tmpl, dtype="<f4").tobytes(),
+        ra=150.0 + seed * 1e-4,
+        dec=-2.5 + seed * 1e-4,
+        crpix_x=0.5 * cutout_size + 0.5,
+        crpix_y=0.5 * cutout_size + 0.25,
+        cd11=-5.5e-5,
+        cd12=1.0e-6,
+        cd21=1.2e-6,
+        cd22=5.5e-5,
+        rotpa=37.5 + seed * 0.1,
+    )
 
 
 @pytest.fixture
