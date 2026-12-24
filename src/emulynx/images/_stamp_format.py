@@ -1,8 +1,8 @@
-"""Deterministic ``stamp_id`` hashing and compact flux/variance cutout codecs.
+"""Deterministic ``stamp_id`` hashing, cutout codecs, and chunked Parquet storage.
 
 This module intentionally depends only on the Python standard library, NumPy,
-and ``emulynx.hats_io.canonicalize_sky_coords`` so stamp readers never import
-optional ``[images]`` dependencies.
+PyArrow, and ``emulynx.hats_io`` so stamp readers never import optional
+``[images]`` dependencies.
 """
 
 from __future__ import annotations
@@ -10,19 +10,31 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 from numpy.typing import NDArray
 
-from ..hats_io import canonicalize_sky_coords
+from ..hats_io import _write_parquet_batches_atomic, canonicalize_sky_coords
 
 __all__ = [
+    "STAMPS_ROW_GROUP_SIZE",
+    "CompactStampPayload",
+    "DecodedStampRecord",
     "compute_stamp_id",
     "decode_flux_plane",
     "decode_var_plane",
     "encode_flux_plane",
     "encode_var_plane",
+    "read_region_stamps",
+    "write_region_stamps_and_psfs",
 ]
+
+STAMPS_ROW_GROUP_SIZE: int = 256
 
 _STAMP_ID_DOMAIN: bytes = b"emulynx.stamp_id"
 _TAG_FORCED_SKY: int = 0
@@ -32,6 +44,169 @@ _GLOBAL_XY_SCALE: float = 1e6
 _INT16_MAX_ABS: float = 32767.0
 _FLOAT16_MAX_SAFE: float = 65000.0
 _INT63_MASK: int = 0x7FFF_FFFF_FFFF_FFFF
+
+_PSFS_SCHEMA: pa.Schema = pa.schema(
+    [
+        pa.field("psf_id", pa.int32()),
+        pa.field("psf_size", pa.int16()),
+        pa.field("psf_data", pa.list_(pa.float32())),
+    ]
+)
+
+_STAMPS_FIELDS: tuple[pa.Field, ...] = (
+    pa.field("object_id", pa.int64()),
+    pa.field("stamp_id", pa.int64()),
+    pa.field("obs_idx", pa.int64()),
+    pa.field("is_detection", pa.bool_()),
+    pa.field("cutout_size", pa.int16()),
+    pa.field("science_flux", pa.binary()),
+    pa.field("science_flux_scale", pa.float32()),
+    pa.field("science_var", pa.binary()),
+    pa.field("science_var_scale", pa.float32()),
+    pa.field("template_flux", pa.binary()),
+    pa.field("template_flux_scale", pa.float32()),
+    pa.field("template_var", pa.binary()),
+    pa.field("template_var_scale", pa.float32()),
+    pa.field("diff_flux", pa.binary()),
+    pa.field("diff_flux_scale", pa.float32()),
+    pa.field("diff_var", pa.binary()),
+    pa.field("diff_var_scale", pa.float32()),
+    pa.field("science_psf_id", pa.int32()),
+    pa.field("template_psf_id", pa.int32()),
+    pa.field("ra", pa.float64()),
+    pa.field("dec", pa.float64()),
+    pa.field("crpix_x", pa.float64()),
+    pa.field("crpix_y", pa.float64()),
+    pa.field("cd1_1", pa.float64()),
+    pa.field("cd1_2", pa.float64()),
+    pa.field("cd2_1", pa.float64()),
+    pa.field("cd2_2", pa.float64()),
+    pa.field("rotpa", pa.float64()),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CompactStampPayload:
+    """Compact encoded stamp payload queued per region before Parquet flushing.
+
+    PSF arrays are stored as little-endian ``float32`` bytes so deferred
+    payloads remain lightweight and hashable for deduplication.
+
+    Attributes
+    ----------
+    stamp_id : int
+        Deterministic non-negative 63-bit stamp identifier.
+    obs_idx : int
+        Visit index into the survey observation table.
+    is_detection : bool
+        ``True`` for detection cutouts, ``False`` for forced-photometry cutouts.
+    cutout_size : int
+        Side length ``W`` of the square cutout planes [px].
+    science_flux, template_flux, diff_flux : bytes
+        Row-major little-endian encoded flux buffers.
+    science_flux_scale, template_flux_scale, diff_flux_scale : numpy.float32
+        Multiplicative scale factors for the flux planes.
+    science_var, template_var, diff_var : bytes
+        Row-major little-endian encoded variance buffers.
+    science_var_scale, template_var_scale, diff_var_scale : numpy.float32
+        Multiplicative scale factors for the variance planes.
+    science_psf_size, template_psf_size : int
+        Side lengths of the square science and template PSF kernels [px].
+    science_psf_bytes, template_psf_bytes : bytes
+        Row-major little-endian ``float32`` PSF kernel buffers.
+    ra, dec : float
+        Cutout tangent-point sky coordinates [deg].
+    crpix_x, crpix_y : float
+        1-based FITS cutout WCS reference pixel coordinates [px].
+    cd11, cd12, cd21, cd22 : float
+        Cutout WCS CD matrix entries [deg / px].
+    rotpa : float
+        Visit position angle [deg].
+    """
+
+    stamp_id: int
+    obs_idx: int
+    is_detection: bool
+    cutout_size: int
+    science_flux: bytes
+    science_flux_scale: np.float32
+    science_var: bytes
+    science_var_scale: np.float32
+    template_flux: bytes
+    template_flux_scale: np.float32
+    template_var: bytes
+    template_var_scale: np.float32
+    diff_flux: bytes
+    diff_flux_scale: np.float32
+    diff_var: bytes
+    diff_var_scale: np.float32
+    science_psf_size: int
+    science_psf_bytes: bytes
+    template_psf_size: int
+    template_psf_bytes: bytes
+    ra: float
+    dec: float
+    crpix_x: float
+    crpix_y: float
+    cd11: float
+    cd12: float
+    cd21: float
+    cd22: float
+    rotpa: float
+
+
+@dataclass(frozen=True, slots=True)
+class DecodedStampRecord:
+    """Decoded cutout stamp with owned flux/variance planes and shared PSFs.
+
+    Attributes
+    ----------
+    stamp_id : int
+        Deterministic non-negative 63-bit stamp identifier.
+    object_id : int
+        Parent catalog object identifier.
+    obs_idx : int
+        Visit index into the survey observation table.
+    is_detection : bool
+        ``True`` for detection cutouts, ``False`` for forced-photometry cutouts.
+    cutout_size : int
+        Side length ``W`` of the square cutout planes [px].
+    science, template, difference : numpy.ndarray of float32
+        Owned ``(W, W)`` decoded flux cutouts in native flux units.
+    science_var, template_var, difference_var : numpy.ndarray of float32
+        Owned ``(W, W)`` decoded variance cutouts in squared flux units.
+    science_psf, template_psf : numpy.ndarray of float32
+        Read-only 2D PSF kernel arrays shared across records with the same PSF ID.
+    ra, dec : float
+        Cutout tangent-point sky coordinates [deg].
+    crpix_x, crpix_y : float
+        1-based FITS cutout WCS reference pixel coordinates [px].
+    cd : numpy.ndarray of float64
+        Read-only ``(2, 2)`` cutout WCS CD matrix ``[[cd1_1, cd1_2], [cd2_1, cd2_2]]``
+        [deg / px].
+    rotpa : float
+        Visit position angle [deg].
+    """
+
+    stamp_id: int
+    object_id: int
+    obs_idx: int
+    is_detection: bool
+    cutout_size: int
+    science: NDArray[np.float32]
+    science_var: NDArray[np.float32]
+    template: NDArray[np.float32]
+    template_var: NDArray[np.float32]
+    difference: NDArray[np.float32]
+    difference_var: NDArray[np.float32]
+    science_psf: NDArray[np.float32]
+    template_psf: NDArray[np.float32]
+    ra: float
+    dec: float
+    crpix_x: float
+    crpix_y: float
+    cd: NDArray[np.float64]
+    rotpa: float
 
 
 def _ceil_float32_scale(raw_scale: float, max_val: float, limit: float) -> np.float32:
@@ -275,3 +450,341 @@ def decode_var_plane(
     if var_dtype == "float32":
         return np.frombuffer(raw_bytes, dtype="<f4").reshape(size, size).astype(np.float32, copy=True)
     raise ValueError(f"Unsupported var_dtype: {var_dtype!r}. Expected 'float16' or 'float32'.")
+
+
+def _region_stamp_paths(stage_dir: Path, order: int, pixel: int) -> tuple[Path, Path]:
+    """Return ``(psfs_path, stamps_path)`` for one HEALPix region inside ``stage_dir``."""
+    prefix = f"region_{order}_{pixel}"
+    return stage_dir / f"{prefix}_psfs.parquet", stage_dir / f"{prefix}_stamps.parquet"
+
+
+def _build_psf_batch_and_ids(
+    sorted_records: Sequence[tuple[int, CompactStampPayload]],
+) -> tuple[pa.RecordBatch, dict[tuple[int, bytes], int]]:
+    """Deduplicate ``(psf_size, psf_bytes)`` entries into a single PSF RecordBatch and ID map."""
+    psf_id_map: dict[tuple[int, bytes], int] = {}
+    sizes: list[int] = []
+    chunks: list[bytes] = []
+    offsets: list[int] = [0]
+
+    for _, payload in sorted_records:
+        for size, raw in (
+            (payload.science_psf_size, payload.science_psf_bytes),
+            (payload.template_psf_size, payload.template_psf_bytes),
+        ):
+            key = (size, raw)
+            if key not in psf_id_map:
+                psf_id_map[key] = len(sizes)
+                sizes.append(size)
+                chunks.append(raw)
+                offsets.append(offsets[-1] + size * size)
+
+    flat_values = np.frombuffer(b"".join(chunks), dtype="<f4")
+    psf_data = pa.ListArray.from_arrays(
+        pa.array(offsets, type=pa.int32()),
+        pa.array(flat_values, type=pa.float32()),
+        type=pa.list_(pa.float32()),
+    )
+    batch = pa.RecordBatch.from_arrays(
+        [
+            pa.array(range(len(sizes)), type=pa.int32()),
+            pa.array(sizes, type=pa.int16()),
+            psf_data,
+        ],
+        schema=_PSFS_SCHEMA,
+    )
+    return batch, psf_id_map
+
+
+def _iter_stamp_batches(
+    sorted_records: Sequence[tuple[int, CompactStampPayload]],
+    psf_id_map: dict[tuple[int, bytes], int],
+    schema: pa.Schema,
+) -> Iterator[pa.RecordBatch]:
+    """Yield bounded ``STAMPS_ROW_GROUP_SIZE``-row RecordBatches for sorted region records."""
+    n = len(sorted_records)
+    for start in range(0, n, STAMPS_ROW_GROUP_SIZE):
+        chunk = sorted_records[start : start + STAMPS_ROW_GROUP_SIZE]
+        k = len(chunk)
+        arrays = [
+            pa.array([oid for oid, _ in chunk], type=pa.int64()),
+            pa.array([p.stamp_id for _, p in chunk], type=pa.int64()),
+            pa.array([p.obs_idx for _, p in chunk], type=pa.int64()),
+            pa.array([p.is_detection for _, p in chunk], type=pa.bool_()),
+            pa.array([p.cutout_size for _, p in chunk], type=pa.int16()),
+            pa.array([p.science_flux for _, p in chunk], type=pa.binary()),
+            pa.array(
+                np.fromiter((p.science_flux_scale for _, p in chunk), dtype=np.float32, count=k),
+                type=pa.float32(),
+            ),
+            pa.array([p.science_var for _, p in chunk], type=pa.binary()),
+            pa.array(
+                np.fromiter((p.science_var_scale for _, p in chunk), dtype=np.float32, count=k),
+                type=pa.float32(),
+            ),
+            pa.array([p.template_flux for _, p in chunk], type=pa.binary()),
+            pa.array(
+                np.fromiter((p.template_flux_scale for _, p in chunk), dtype=np.float32, count=k),
+                type=pa.float32(),
+            ),
+            pa.array([p.template_var for _, p in chunk], type=pa.binary()),
+            pa.array(
+                np.fromiter((p.template_var_scale for _, p in chunk), dtype=np.float32, count=k),
+                type=pa.float32(),
+            ),
+            pa.array([p.diff_flux for _, p in chunk], type=pa.binary()),
+            pa.array(
+                np.fromiter((p.diff_flux_scale for _, p in chunk), dtype=np.float32, count=k),
+                type=pa.float32(),
+            ),
+            pa.array([p.diff_var for _, p in chunk], type=pa.binary()),
+            pa.array(
+                np.fromiter((p.diff_var_scale for _, p in chunk), dtype=np.float32, count=k),
+                type=pa.float32(),
+            ),
+            pa.array(
+                [psf_id_map[(p.science_psf_size, p.science_psf_bytes)] for _, p in chunk],
+                type=pa.int32(),
+            ),
+            pa.array(
+                [psf_id_map[(p.template_psf_size, p.template_psf_bytes)] for _, p in chunk],
+                type=pa.int32(),
+            ),
+            pa.array([p.ra for _, p in chunk], type=pa.float64()),
+            pa.array([p.dec for _, p in chunk], type=pa.float64()),
+            pa.array([p.crpix_x for _, p in chunk], type=pa.float64()),
+            pa.array([p.crpix_y for _, p in chunk], type=pa.float64()),
+            pa.array([p.cd11 for _, p in chunk], type=pa.float64()),
+            pa.array([p.cd12 for _, p in chunk], type=pa.float64()),
+            pa.array([p.cd21 for _, p in chunk], type=pa.float64()),
+            pa.array([p.cd22 for _, p in chunk], type=pa.float64()),
+            pa.array([p.rotpa for _, p in chunk], type=pa.float64()),
+        ]
+        yield pa.RecordBatch.from_arrays(arrays, schema=schema)
+
+
+def write_region_stamps_and_psfs(
+    records: Sequence[tuple[int, CompactStampPayload]],
+    *,
+    stage_dir: Path,
+    region: tuple[int, int],
+    flux_dtype: str,
+    var_dtype: str,
+) -> None:
+    """Write deduplicated PSFs and chunked Zstd stamps for one HEALPix region.
+
+    Records are sorted by ``(object_id, obs_idx, is_detection, stamp_id)`` and
+    streamed in ``STAMPS_ROW_GROUP_SIZE``-row batches via atomic temp-file
+    replacement inside ``stage_dir``. If writing ``stamps.parquet`` fails, the
+    newly created ``psfs.parquet`` is removed before re-raising. An empty
+    ``records`` sequence returns immediately without creating any files.
+
+    Parameters
+    ----------
+    records : sequence of (int, CompactStampPayload)
+        Pairs of ``(object_id, payload)`` belonging to ``region``.
+    stage_dir : pathlib.Path
+        Output stage directory holding region stamp and PSF Parquet files.
+    region : tuple of (int, int)
+        Target ``(healpix_order, healpix_pixel)`` identifier.
+    flux_dtype : str
+        Flux storage dtype label written to Parquet schema metadata
+        (``"int16"`` or ``"float32"``).
+    var_dtype : str
+        Variance storage dtype label written to Parquet schema metadata
+        (``"float16"`` or ``"float32"``).
+    """
+    if not records:
+        return
+
+    order, pixel = region
+    psfs_path, stamps_path = _region_stamp_paths(stage_dir, order, pixel)
+    sorted_records = sorted(
+        records,
+        key=lambda item: (item[0], item[1].obs_idx, item[1].is_detection, item[1].stamp_id),
+    )
+    psf_batch, psf_id_map = _build_psf_batch_and_ids(sorted_records)
+    stamps_schema = pa.schema(
+        _STAMPS_FIELDS,
+        metadata={
+            b"emulynx.flux_dtype": flux_dtype.encode("ascii"),
+            b"emulynx.var_dtype": var_dtype.encode("ascii"),
+            b"emulynx.endianness": b"little",
+        },
+    )
+
+    _write_parquet_batches_atomic(
+        _PSFS_SCHEMA,
+        (psf_batch,),
+        psfs_path,
+        tmp_dir=stage_dir,
+        compression="zstd",
+        compression_level=3,
+    )
+    try:
+        _write_parquet_batches_atomic(
+            stamps_schema,
+            _iter_stamp_batches(sorted_records, psf_id_map, stamps_schema),
+            stamps_path,
+            tmp_dir=stage_dir,
+            compression="zstd",
+            compression_level=3,
+        )
+    except BaseException:
+        psfs_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_stamp_metadata(schema: pa.Schema) -> tuple[str, str]:
+    """Extract and validate flux/variance dtype labels from stamps schema metadata."""
+    meta = schema.metadata or {}
+    try:
+        flux_dtype = meta[b"emulynx.flux_dtype"].decode("ascii")
+        var_dtype = meta[b"emulynx.var_dtype"].decode("ascii")
+        endianness = meta[b"emulynx.endianness"].decode("ascii")
+    except KeyError as exc:
+        raise ValueError(f"Missing required stamp Parquet metadata key: {exc.args[0]!r}.") from exc
+    if endianness != "little":
+        raise ValueError(f"Unsupported stamp endianness: {endianness!r}. Expected 'little'.")
+    return flux_dtype, var_dtype
+
+
+def _load_psf_map(psfs_path: Path) -> dict[int, NDArray[np.float32]]:
+    """Read deduplicated PSFs from ``psfs_path`` into read-only owned float32 arrays."""
+    psf_table = pq.read_table(psfs_path)
+    psf_ids = psf_table.column("psf_id").to_pylist()
+    psf_sizes = psf_table.column("psf_size").to_pylist()
+    psf_data = psf_table.column("psf_data").combine_chunks()
+    offsets = psf_data.offsets.to_numpy(zero_copy_only=False)
+    flat_values = psf_data.values.to_numpy(zero_copy_only=False).astype(np.float32, copy=True)
+
+    psf_map: dict[int, NDArray[np.float32]] = {}
+    for idx, (pid, size) in enumerate(zip(psf_ids, psf_sizes, strict=True)):
+        arr = flat_values[int(offsets[idx]) : int(offsets[idx + 1])].reshape(int(size), int(size))
+        arr.flags.writeable = False
+        psf_map[int(pid)] = arr
+    return psf_map
+
+
+def _decode_matched_stamps(
+    table: pa.Table,
+    psf_map: dict[int, NDArray[np.float32]],
+    flux_dtype: str,
+    var_dtype: str,
+) -> dict[tuple[int, int], DecodedStampRecord]:
+    """Decode every row in ``table`` into a ``DecodedStampRecord`` keyed by ``(object_id, stamp_id)``."""
+    cols = {name: table.column(name).to_pylist() for name in table.column_names}
+    result: dict[tuple[int, int], DecodedStampRecord] = {}
+    for i in range(table.num_rows):
+        oid = int(cols["object_id"][i])
+        sid = int(cols["stamp_id"][i])
+        size = int(cols["cutout_size"][i])
+        cd = np.array(
+            [[cols["cd1_1"][i], cols["cd1_2"][i]], [cols["cd2_1"][i], cols["cd2_2"][i]]],
+            dtype=np.float64,
+        )
+        cd.flags.writeable = False
+        result[(oid, sid)] = DecodedStampRecord(
+            stamp_id=sid,
+            object_id=oid,
+            obs_idx=int(cols["obs_idx"][i]),
+            is_detection=bool(cols["is_detection"][i]),
+            cutout_size=size,
+            science=decode_flux_plane(
+                cols["science_flux"][i], size, float(cols["science_flux_scale"][i]), flux_dtype
+            ),
+            science_var=decode_var_plane(
+                cols["science_var"][i], size, float(cols["science_var_scale"][i]), var_dtype
+            ),
+            template=decode_flux_plane(
+                cols["template_flux"][i], size, float(cols["template_flux_scale"][i]), flux_dtype
+            ),
+            template_var=decode_var_plane(
+                cols["template_var"][i], size, float(cols["template_var_scale"][i]), var_dtype
+            ),
+            difference=decode_flux_plane(
+                cols["diff_flux"][i], size, float(cols["diff_flux_scale"][i]), flux_dtype
+            ),
+            difference_var=decode_var_plane(
+                cols["diff_var"][i], size, float(cols["diff_var_scale"][i]), var_dtype
+            ),
+            science_psf=psf_map[int(cols["science_psf_id"][i])],
+            template_psf=psf_map[int(cols["template_psf_id"][i])],
+            ra=float(cols["ra"][i]),
+            dec=float(cols["dec"][i]),
+            crpix_x=float(cols["crpix_x"][i]),
+            crpix_y=float(cols["crpix_y"][i]),
+            cd=cd,
+            rotpa=float(cols["rotpa"][i]),
+        )
+    return result
+
+
+def read_region_stamps(
+    stage_dir: Path,
+    order: int,
+    pixel: int,
+    *,
+    object_ids: Sequence[int],
+    requested_pairs: set[tuple[int, int]],
+) -> dict[tuple[int, int], DecodedStampRecord]:
+    """Read and decode requested cutout stamps for one HEALPix region.
+
+    Filters ``region_{order}_{pixel}_stamps.parquet`` by ``object_ids``, matches
+    ``(object_id, stamp_id)`` keys before extracting or decoding binary planes,
+    and attaches shared read-only PSF arrays loaded from
+    ``region_{order}_{pixel}_psfs.parquet``.
+
+    Parameters
+    ----------
+    stage_dir : pathlib.Path
+        Directory holding the region stamp and PSF Parquet files.
+    order : int
+        HEALPix order of the target region.
+    pixel : int
+        HEALPix pixel index of the target region.
+    object_ids : sequence of int
+        Parent catalog object IDs used for Parquet row-group pushdown.
+    requested_pairs : set of (int, int)
+        Exact ``(object_id, stamp_id)`` keys to decode and return.
+
+    Returns
+    -------
+    dict of (int, int) to DecodedStampRecord
+        Decoded stamp records keyed by ``(object_id, stamp_id)``. Returns an
+        empty dict if ``object_ids`` or ``requested_pairs`` is empty or no rows
+        match.
+
+    Raises
+    ------
+    ValueError
+        If required schema metadata is missing or declares an unsupported dtype
+        or endianness.
+    """
+    if not object_ids or not requested_pairs:
+        return {}
+
+    psfs_path, stamps_path = _region_stamp_paths(stage_dir, order, pixel)
+    table = pq.read_table(
+        stamps_path,
+        filters=[("object_id", "in", sorted(set(object_ids)))],
+    )
+    if table.num_rows == 0:
+        return {}
+
+    oids = table.column("object_id").to_pylist()
+    sids = table.column("stamp_id").to_pylist()
+    matched_indices = [
+        idx
+        for idx, (oid, sid) in enumerate(zip(oids, sids, strict=True))
+        if (int(oid), int(sid)) in requested_pairs
+    ]
+    if not matched_indices:
+        return {}
+
+    if len(matched_indices) < table.num_rows:
+        table = table.take(pa.array(matched_indices, type=pa.int64()))
+
+    flux_dtype, var_dtype = _read_stamp_metadata(table.schema)
+    psf_map = _load_psf_map(psfs_path)
+    return _decode_matched_stamps(table, psf_map, flux_dtype, var_dtype)
