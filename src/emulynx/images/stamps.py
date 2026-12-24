@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-import pyarrow.compute as pc
 from nested_pandas import NestedDtype, NestedFrame
 from numpy.typing import NDArray
 
@@ -149,12 +148,7 @@ def _resolve_aux_dir(
 def _reject_float_dtype(dtype: Any, *, name: str) -> None:
     """Raise ``TypeError`` warning of >2**53 precision loss when ``dtype`` is floating-point."""
     is_float = (
-        pa.types.is_floating(dtype)
-        if isinstance(dtype, pa.DataType)
-        else (
-            pd.api.types.is_float_dtype(dtype)
-            or (isinstance(dtype, pd.ArrowDtype) and pa.types.is_floating(dtype.pyarrow_dtype))
-        )
+        pa.types.is_floating(dtype) if isinstance(dtype, pa.DataType) else pd.api.types.is_float_dtype(dtype)
     )
     if is_float:
         raise TypeError(
@@ -163,40 +157,26 @@ def _reject_float_dtype(dtype: Any, *, name: str) -> None:
         )
 
 
-def _validate_int64_series(ser: pd.Series, *, name: str) -> NDArray[np.int64]:
-    """Validate a non-null integral Series as ``int64``, rejecting float dtypes and float objects."""
-    _reject_float_dtype(ser.dtype, name=name)
-    if ser.dtype == object and any(isinstance(v, float | np.floating) for v in ser.tolist()):
+def _reject_object_floats(ser: pd.Series, *, name: str) -> None:
+    """Raise ``TypeError`` if an object-dtype Series contains floating-point elements."""
+    if pd.api.types.is_object_dtype(ser.dtype) and any(
+        isinstance(v, float | np.floating) for v in ser.tolist()
+    ):
         raise TypeError(
             f"{name} contains floating-point values; integer IDs > 2**53 lose precision "
             "in float64 and must be stored as an integer dtype (e.g., int64 or nullable Int64)."
         )
-    return series_to_int64(ser, name=name)
-
-
-def _is_nested_lightcurve_series(ser: pd.Series) -> bool:
-    """Return True if ``ser`` stores Arrow list-of-struct nested lightcurve tables."""
-    dt = ser.dtype
-    if isinstance(dt, NestedDtype):
-        return True
-    if isinstance(dt, pd.ArrowDtype):
-        pa_t = dt.pyarrow_dtype
-        return (pa.types.is_list(pa_t) or pa.types.is_large_list(pa_t)) and pa.types.is_struct(
-            pa_t.value_type
-        )
-    return False
 
 
 def _extract_nested_pairs(
     parent_oids: NDArray[np.int64], lc_col: pd.Series
 ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
-    """Flatten nested Arrow ``lightcurve.stamp_id`` losslessly and pair with parent ``object_id``."""
-    pa_lc = pa.array(lc_col.array)
-    struct_type = pa_lc.type.value_type
+    """Flatten only nested ``lightcurve.stamp_id`` and pair positionally with ``object_id``."""
+    struct_type = lc_col.dtype.pyarrow_dtype
     field_idx = struct_type.get_field_index("stamp_id")
     if field_idx < 0:
         raise ValueError("catalog['lightcurve'] is missing required subcolumn 'stamp_id'.")
-    sid_type = struct_type.field(field_idx).type
+    sid_type = struct_type.field(field_idx).type.value_type
     _reject_float_dtype(sid_type, name="catalog.lightcurve.stamp_id")
     if pa.types.is_null(sid_type):
         return _EMPTY_I64, _EMPTY_I64
@@ -204,43 +184,47 @@ def _extract_nested_pairs(
         raise TypeError(f"catalog.lightcurve.stamp_id must have an integer dtype, got {sid_type}.")
     if parent_oids.size == 0:
         return _EMPTY_I64, _EMPTY_I64
-    lengths_pa = pc.fill_null(pc.list_value_length(pa_lc), 0)
-    lengths = lengths_pa.to_numpy(zero_copy_only=False).astype(np.intp, copy=False)
-    if int(lengths.sum()) == 0:
+    lc_pos = lc_col.reset_index(drop=True)
+    na = lc_pos.isna().to_numpy(dtype=np.bool_, copy=False)
+    if bool(na.any()):
+        if bool(na.all()):
+            return _EMPTY_I64, _EMPTY_I64
+        lc_pos = lc_pos.iloc[~na]
+    flat = lc_pos.nest.to_flat(columns=["stamp_id"])
+    if len(flat) == 0:
         return _EMPTY_I64, _EMPTY_I64
-    flat_sid = pc.struct_field(pc.list_flatten(pa_lc), field_idx)
-    rep_oids = np.repeat(parent_oids, lengths)
-    valid_pa = pc.is_valid(flat_sid)
-    valid_mask = valid_pa.to_numpy(zero_copy_only=False).astype(np.bool_, copy=False)
+    sid_ser = flat["stamp_id"]
+    rep_oids = parent_oids[flat.index.to_numpy(dtype=np.intp, copy=False)]
+    valid_mask = sid_ser.notna().to_numpy(dtype=np.bool_, copy=False)
     if not bool(valid_mask.any()):
         return _EMPTY_I64, _EMPTY_I64
     if not bool(valid_mask.all()):
         rep_oids = rep_oids[valid_mask]
-        flat_sid = pc.filter(flat_sid, valid_pa)
-    sids = series_to_int64(
-        pd.Series(pd.arrays.ArrowExtensionArray(flat_sid)), name="catalog.lightcurve.stamp_id"
-    )
-    return rep_oids, sids
+        sid_ser = sid_ser.iloc[np.flatnonzero(valid_mask)]
+    return rep_oids, series_to_int64(sid_ser, name="catalog.lightcurve.stamp_id")
 
 
 def _extract_flat_pairs(
     parent_oids: NDArray[np.int64], sid_col: pd.Series
 ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
     """Extract non-null ``(object_id, stamp_id)`` int64 pairs from a flat catalog DataFrame."""
-    _reject_float_dtype(sid_col.dtype, name="catalog.stamp_id")
-    if pd.api.types.is_bool_dtype(sid_col.dtype):
-        raise TypeError("catalog.stamp_id must have an integer dtype, not bool.")
-    if not (pd.api.types.is_integer_dtype(sid_col.dtype) or sid_col.dtype == object):
-        raise TypeError(f"catalog.stamp_id must have an integer dtype, got {sid_col.dtype}.")
+    dt = sid_col.dtype
+    _reject_float_dtype(dt, name="catalog.stamp_id")
+    if isinstance(dt, pd.ArrowDtype) and pa.types.is_null(dt.pyarrow_dtype):
+        return _EMPTY_I64, _EMPTY_I64
+    if not (pd.api.types.is_integer_dtype(dt) or pd.api.types.is_object_dtype(dt)):
+        raise TypeError(f"catalog.stamp_id must have an integer dtype, got {dt}.")
     if parent_oids.size == 0:
         return _EMPTY_I64, _EMPTY_I64
     valid_mask = sid_col.notna().to_numpy(dtype=np.bool_, copy=False)
     if not bool(valid_mask.any()):
         return _EMPTY_I64, _EMPTY_I64
     if bool(valid_mask.all()):
-        return parent_oids, _validate_int64_series(sid_col, name="catalog.stamp_id")
-    valid_sids = sid_col.iloc[np.flatnonzero(valid_mask)]
-    return parent_oids[valid_mask], _validate_int64_series(valid_sids, name="catalog.stamp_id")
+        valid_oids, valid_sids = parent_oids, sid_col
+    else:
+        valid_oids, valid_sids = parent_oids[valid_mask], sid_col.iloc[np.flatnonzero(valid_mask)]
+    _reject_object_floats(valid_sids, name="catalog.stamp_id")
+    return valid_oids, series_to_int64(valid_sids, name="catalog.stamp_id")
 
 
 def _extract_catalog_pairs(catalog: Any) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
@@ -249,8 +233,11 @@ def _extract_catalog_pairs(catalog: Any) -> tuple[NDArray[np.int64], NDArray[np.
         raise TypeError(f"catalog must be a pandas DataFrame or NestedFrame, got {type(catalog).__name__}.")
     if "object_id" not in catalog.columns:
         raise ValueError("catalog is missing required column 'object_id'.")
-    parent_oids = _validate_int64_series(catalog["object_id"], name="catalog.object_id")
-    if "lightcurve" in catalog.columns and _is_nested_lightcurve_series(catalog["lightcurve"]):
+    oid_col = catalog["object_id"]
+    _reject_float_dtype(oid_col.dtype, name="catalog.object_id")
+    _reject_object_floats(oid_col, name="catalog.object_id")
+    parent_oids = series_to_int64(oid_col, name="catalog.object_id")
+    if "lightcurve" in catalog.columns and isinstance(catalog["lightcurve"].dtype, NestedDtype):
         return _extract_nested_pairs(parent_oids, catalog["lightcurve"])
     if "stamp_id" in catalog.columns:
         return _extract_flat_pairs(parent_oids, catalog["stamp_id"])
@@ -269,8 +256,8 @@ def _select_ordered_pairs(
         if not bool(keep.all()):
             oids, sids = oids[keep], sids[keep]
         present = set(sids.tolist())
-        missing = [int(s) for s in dict.fromkeys(req_sids.tolist()) if s not in present]
-        if missing:
+        if len(present) < sorted_req.size:
+            missing = [int(s) for s in dict.fromkeys(req_sids.tolist()) if s not in present]
             suffix = "..." if len(missing) > 5 else ""
             raise KeyError(f"Requested stamp_id(s) not found in catalog: {missing[:5]}{suffix}.")
     seen_oid_by_sid: dict[int, int] = {}

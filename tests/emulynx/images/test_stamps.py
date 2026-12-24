@@ -98,6 +98,8 @@ def _make_nested_catalog(
     offsets: list[int] = [0]
     flat_sids: list[Any] = []
     flat_obs: list[int] = []
+    flat_flux: list[float] = []
+    flat_band: list[str] = []
     null_mask: list[bool] = []
     for row in stamp_id_lists:
         if row is None:
@@ -107,17 +109,18 @@ def _make_nested_catalog(
             null_mask.append(False)
             flat_sids.extend(row)
             flat_obs.extend(range(len(row)))
+            flat_flux.extend(100.0 + float(i) for i in range(len(row)))
+            flat_band.extend(["r"] * len(row))
             offsets.append(offsets[-1] + len(row))
+    off_arr = np.asarray(offsets, dtype=np.int64)
     struct_arr = pa.StructArray.from_arrays(
         [
-            pa.LargeListArray.from_arrays(
-                np.asarray(offsets, dtype=np.int64), pa.array(flat_sids, type=resolved_sid_type)
-            ),
-            pa.LargeListArray.from_arrays(
-                np.asarray(offsets, dtype=np.int64), pa.array(flat_obs, type=pa.int64())
-            ),
+            pa.LargeListArray.from_arrays(off_arr, pa.array(flat_sids, type=resolved_sid_type)),
+            pa.LargeListArray.from_arrays(off_arr, pa.array(flat_obs, type=pa.int64())),
+            pa.LargeListArray.from_arrays(off_arr, pa.array(flat_flux, type=pa.float64())),
+            pa.LargeListArray.from_arrays(off_arr, pa.array(flat_band, type=pa.string())),
         ],
-        names=["stamp_id", "obs_idx"],
+        names=["stamp_id", "obs_idx", "flux", "filter"],
         mask=pa.array(null_mask, type=pa.bool_()) if any(null_mask) else None,
     )
     idx = pd.RangeIndex(len(object_ids)) if index is None else index
@@ -292,10 +295,10 @@ def test_load_stamps_arrow_nestedframe_high_int64_and_edge_shapes(tmp_path: Path
         var_dtype="float16",
     )
 
-    # NestedFrame: >2**53 IDs, empty LC, pd.NA stamp_id, null LC row, duplicate index [0, 0, 1, 1].
+    # Multi-column NestedFrame: >2**53 IDs, empty LC, pd.NA stamp_id, middle null LC row, dup index.
     nf = _make_nested_catalog(
-        [oid_1, oid_2, oid_3, oid_2],
-        [[sid_a, None], [], [sid_b], None],
+        [oid_1, oid_2, oid_2, oid_3],
+        [[sid_a, None], [], None, [sid_b]],
         index=pd.Index([0, 0, 1, 1]),
     )
     loaded = load_stamps(nf, aux_dir=tmp_path)
@@ -306,9 +309,19 @@ def test_load_stamps_arrow_nestedframe_high_int64_and_edge_shapes(tmp_path: Path
     loaded_concat = load_stamps(pd.concat([nf, nf]), aux_dir=tmp_path)
     assert list(loaded_concat.keys()) == [sid_a, sid_b]
 
-    # Empty NestedFrame (0 rows) and NestedFrame with all-empty lightcurves return {} cleanly.
+    # Empty NestedFrame (0 rows), all-empty/all-null lightcurves, and pa.null()-typed stamp_id return {}.
     assert load_stamps(nf.iloc[:0], aux_dir=tmp_path) == {}
-    assert load_stamps(nf.iloc[[1, 3]], aux_dir=tmp_path) == {}
+    assert load_stamps(nf.iloc[[1, 2]], aux_dir=tmp_path) == {}
+    assert load_stamps(nf.iloc[[2]], aux_dir=tmp_path) == {}
+    null_typed_nf = _make_nested_catalog([oid_1], [[]], sid_type=pa.null())
+    assert load_stamps(null_typed_nf, aux_dir=tmp_path / "absent_aux") == {}
+    null_typed_flat = pd.DataFrame(
+        {
+            "object_id": pd.Series([oid_1, oid_2], dtype=np.int64),
+            "stamp_id": pd.Series(pa.array([None, None], type=pa.null()), dtype=pd.ArrowDtype(pa.null())),
+        }
+    )
+    assert load_stamps(null_typed_flat, aux_dir=tmp_path / "absent_aux") == {}
 
     # Flat pd.DataFrame with nullable Int64 >2**53 IDs, pd.NA, and duplicate index works identically.
     flat = pd.DataFrame(
@@ -322,19 +335,34 @@ def test_load_stamps_arrow_nestedframe_high_int64_and_edge_shapes(tmp_path: Path
     assert loaded_flat[sid_b].object_id == oid_3 and loaded_flat[sid_a].object_id == oid_1
     assert load_stamps(flat.iloc[:0], aux_dir=tmp_path) == {}
 
-    # Float-typed object_id or stamp_id (flat or nested) explicitly raises TypeError warning of >2**53 loss.
+    # Float-typed object_id or stamp_id (flat, Arrow, or nested) raises TypeError warning of >2**53 loss.
     bad_flat_oid = pd.DataFrame({"object_id": [float(oid_1)], "stamp_id": pd.array([sid_a], dtype="Int64")})
     bad_flat_sid = pd.DataFrame(
         {"object_id": [oid_1], "stamp_id": np.array([float(sid_a)], dtype=np.float64)}
+    )
+    bad_flat_pa_f = pd.DataFrame(
+        {
+            "object_id": [oid_1],
+            "stamp_id": pd.Series(pa.array([1.0], type=pa.float32()), dtype=pd.ArrowDtype(pa.float32())),
+        }
     )
     bad_flat_obj = pd.DataFrame(
         {"object_id": [oid_1, oid_2], "stamp_id": pd.Series([1.0, None], dtype=object)}
     )
     bad_nested_oid = _make_nested_catalog([oid_1], [[sid_a]], oid_dtype=np.float64)
     bad_nested_sid = _make_nested_catalog([oid_1], [[1.0]], sid_type=pa.float64())
-    for bad_df in (bad_flat_oid, bad_flat_sid, bad_flat_obj, bad_nested_oid, bad_nested_sid):
+    for bad_df in (bad_flat_oid, bad_flat_sid, bad_flat_pa_f, bad_flat_obj, bad_nested_oid, bad_nested_sid):
         with pytest.raises(TypeError, match=r"2\*\*53"):
             load_stamps(bad_df, aux_dir=tmp_path)
+
+    # Boolean stamp_id columns (NumPy, nullable, Arrow, nested) are rejected with TypeError.
+    for bool_dt in (np.bool_, pd.BooleanDtype(), pd.ArrowDtype(pa.bool_())):
+        bad_bool = pd.DataFrame({"object_id": [oid_1], "stamp_id": pd.Series([True], dtype=bool_dt)})
+        with pytest.raises(TypeError, match="integer"):
+            load_stamps(bad_bool, aux_dir=tmp_path)
+    bad_nested_bool = _make_nested_catalog([oid_1], [[True]], sid_type=pa.bool_())
+    with pytest.raises(TypeError, match="integer"):
+        load_stamps(bad_nested_bool, aux_dir=tmp_path)
 
 
 def test_load_stamps_missing_aux_dir_and_argument_validation(tmp_path: Path) -> None:
