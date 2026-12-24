@@ -89,8 +89,6 @@ def _encode_plane_pair(
 
 def _cutout_box_origin(x_c: float, y_c: float, w: int, diff_plane: ImagePlane) -> tuple[int, int] | None:
     """Return ``(i_min, j_min)`` if the centered box lies inside ``valid_slices``, else ``None``."""
-    if not (math.isfinite(x_c) and math.isfinite(y_c)):
-        return None
     half_w = 0.5 * w
     i0, j0 = math.floor(x_c - half_w + 1.0), math.floor(y_c - half_w + 1.0)
     r_sl, c_sl = diff_plane.valid_slices
@@ -108,7 +106,7 @@ def _extract_compact_cutout(
     stamp_id: int,
     obs_idx: int,
     is_detection: bool,
-    psfs: _VisitPSFs | _PSFProvider,
+    psfs: _PSFProvider,
     quantization_divisor: float | None,
     compact_variance: bool,
 ) -> CompactStampPayload | None:
@@ -126,7 +124,7 @@ def _extract_compact_cutout(
     df, dfs, dv, dvs = _encode_plane_pair(diff_plane, j_sl, i_sl, "difference_image", q, cv)
     ra_arr, dec_arr = diff_plane.pixel_to_sky(x_cf, y_cf)
     cd = diff_plane.local_tan_cd(x_cf, y_cf)
-    sci_psf_sz, sci_psf_b, tmpl_psf_sz, tmpl_psf_b = psfs() if callable(psfs) else psfs
+    sci_psf_sz, sci_psf_b, tmpl_psf_sz, tmpl_psf_b = psfs()
     return CompactStampPayload(
         stamp_id=stamp_id,
         obs_idx=obs_idx,

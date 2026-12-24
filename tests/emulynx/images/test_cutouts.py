@@ -62,7 +62,7 @@ def _extract(
     """Invoke ``_extract_compact_cutout`` with compact test defaults."""
     psz, pb = kw.pop("psf_sz", 1), kw.pop("psf_b", _PSF1)
     d: dict[str, Any] = dict(x_c=50.0, y_c=50.0, cutout_size=30, stamp_id=1, obs_idx=0, is_detection=True)
-    d.update(psfs=(psz, pb, psz, pb), quantization_divisor=16.0, compact_variance=True)
+    d.update(psfs=lambda: (psz, pb, psz, pb), quantization_divisor=16.0, compact_variance=True)
     d.update(kw)
     return _extract_compact_cutout((sci, tmpl, diff), **d)
 

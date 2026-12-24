@@ -8,19 +8,60 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+from emulynx import GaussianPSFModel
 from emulynx.images import ImagePlane, SceneGrid
 from emulynx.stages import Stage
 from emulynx.workspace import Workspace
 
 __all__ = [
     "FakeStaticLightPlane",
+    "SpyEstimatedPSFModel",
     "make_gaussian_galaxy",
     "make_test_plane",
     "pa_diff_deg",
     "read_product",
+    "register_spy_producer",
     "write_product",
     "zero_science_noise",
 ]
+
+
+class SpyEstimatedPSFModel(GaussianPSFModel):
+    """Gaussian PSF wrapper recording accesses to ``.estimated``."""
+
+    def __init__(self, obs: Any, calls: list[str]) -> None:
+        super().__init__(obs)
+        self._calls = calls
+
+    @property
+    def estimated(self) -> GaussianPSFModel:
+        """Record ``'psf.estimated'`` access before returning ``self``."""
+        self._calls.append("psf.estimated")
+        return self
+
+
+def register_spy_producer(
+    work: Workspace, name: str, *, stage_index: int, calls: list[str], value: Any = None
+) -> None:
+    """Register a visit-scoped ``on_demand`` spy producer recording reads of ``name``."""
+
+    class _SpyStage(Stage):
+        scope, on_demand, writes = "visit", True, (name,)
+
+        def run(self, w: Workspace) -> None:
+            calls.append(name)
+            w[name] = value
+
+    w_set = frozenset({name})
+    work._register_on_demand(
+        name,
+        stage_index=stage_index,
+        stage=_SpyStage(),
+        reads=frozenset(),
+        writes=w_set,
+        nested_specs={},
+        scope="visit",
+    )
 
 
 class FakeStaticLightPlane:

@@ -10,9 +10,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
-from _image_fixtures import read_product, write_product
+from _image_fixtures import SpyEstimatedPSFModel, read_product, register_spy_producer, write_product
 from _psf_fixtures import EllipticalPSFModel, NoisyEstimatedPSFModel
-from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from scipy import ndimage
 
@@ -460,17 +459,6 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
     """Empty candidates, None diff, tiny valid region, and sub-threshold planes emit clean empties."""
     info, st = make_lsst_survey(filters=("r",), seeing=[0.8]), PixelDetection()
 
-    class _SpyPSF(GaussianPSFModel):
-        def __init__(self, obs: ObsTable, calls: list[str]) -> None:
-            super().__init__(obs)
-            self._calls = calls
-
-        @property
-        def estimated(self) -> GaussianPSFModel:
-            self._calls.append("psf.estimated")
-            return self
-
-    dw = frozenset({"difference_image"})
     for cands, exp in (
         (empty_candidates_frame(), []),
         (make_lsst_candidates([180.0], [0.0]), ["difference_image"]),
@@ -478,24 +466,8 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
         work = make_workspace(survey_info=info, stamp_size=51)
         calls: list[str] = []
         work._set_visit(VisitContext(0, 60000.0, "r", 0.2, 0.0, None, None))
-        write_product(work, 0, "psf", _SpyPSF(info.obstable, calls))
-
-        class _DiffSpy(Stage):
-            scope, on_demand, writes, log = "visit", True, ("difference_image",), calls
-
-            def run(self, w: Workspace) -> None:
-                self.log.append("difference_image")
-                w["difference_image"] = None
-
-        work._register_on_demand(
-            "difference_image",
-            stage_index=1,
-            stage=_DiffSpy(),
-            reads=frozenset(),
-            writes=dw,
-            nested_specs={},
-            scope="visit",
-        )
+        write_product(work, 0, "psf", SpyEstimatedPSFModel(info.obstable, calls))
+        register_spy_producer(work, "difference_image", stage_index=1, calls=calls, value=None)
         write_product(work, 2, "candidates", cands)
         run_stage_in_workspace(work, st, stage_idx=3)
         _assert_empty_dets(read_product(work, "detections", stage_idx=4))
