@@ -15,6 +15,9 @@ from _image_fixtures import (
     SpyEstimatedPSFModel as SpyEstimatedPSFModel,
 )
 from _image_fixtures import (
+    assert_ccddata_fits_roundtrip as assert_ccddata_fits_roundtrip,
+)
+from _image_fixtures import (
     make_gaussian_galaxy as make_gaussian_galaxy,
 )
 from _image_fixtures import (
@@ -49,7 +52,10 @@ from emulynx import GaussianPSFModel, VisitContext
 from emulynx.images import SceneGrid
 from emulynx.images._stamp_format import (
     CompactStampPayload,
+    StampCutout,
     compute_stamp_id,
+    decode_flux_plane,
+    decode_var_plane,
     encode_flux_plane,
     encode_var_plane,
 )
@@ -308,6 +314,53 @@ def make_stamp_payload(
         cd22=5.5e-5,
         rotpa=37.5 + seed * 0.1,
     )
+
+
+def assert_stamp_matches_payload(
+    rec: StampCutout,
+    exp: CompactStampPayload,
+    *,
+    expected_oid: int,
+    flux_dtype: str = "int16",
+    var_dtype: str = "float16",
+) -> None:
+    """Assert decoded ``StampCutout`` fields, planes, read-only CD/PSFs match ``exp``."""
+    w = exp.cutout_size
+    assert isinstance(rec, StampCutout)
+    assert (rec.stamp_id, rec.object_id, rec.obs_idx, rec.cutout_size) == (
+        exp.stamp_id,
+        expected_oid,
+        exp.obs_idx,
+        w,
+    )
+    assert rec.is_detection is exp.is_detection
+    checks = (
+        ("science", "science_flux", "science_flux_scale", decode_flux_plane, flux_dtype),
+        ("science_var", "science_var", "science_var_scale", decode_var_plane, var_dtype),
+        ("template", "template_flux", "template_flux_scale", decode_flux_plane, flux_dtype),
+        ("template_var", "template_var", "template_var_scale", decode_var_plane, var_dtype),
+        ("difference", "diff_flux", "diff_flux_scale", decode_flux_plane, flux_dtype),
+        ("difference_var", "diff_var", "diff_var_scale", decode_var_plane, var_dtype),
+    )
+    for attr, b_attr, s_attr, fn, dt in checks:
+        assert np.array_equal(
+            getattr(rec, attr), fn(getattr(exp, b_attr), w, float(getattr(exp, s_attr)), dt)
+        )
+    assert (rec.ra, rec.dec, rec.crpix_x, rec.crpix_y, rec.rotpa) == (
+        exp.ra,
+        exp.dec,
+        exp.crpix_x,
+        exp.crpix_y,
+        exp.rotpa,
+    )
+    assert rec.cd.shape == (2, 2) and rec.cd.dtype == np.float64 and not rec.cd.flags.writeable
+    assert np.array_equal(rec.cd, np.array([[exp.cd11, exp.cd12], [exp.cd21, exp.cd22]]))
+    for pb, ps, arr in (
+        (exp.science_psf_bytes, exp.science_psf_size, rec.science_psf),
+        (exp.template_psf_bytes, exp.template_psf_size, rec.template_psf),
+    ):
+        assert arr.dtype == np.float32 and not arr.flags.writeable
+        assert np.array_equal(arr, np.frombuffer(pb, dtype="<f4").reshape(ps, ps))
 
 
 @pytest.fixture

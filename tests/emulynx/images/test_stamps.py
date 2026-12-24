@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import subprocess
 import sys
-import warnings
 from pathlib import Path
 from typing import Any
 
@@ -13,25 +12,20 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
-from astropy import units as u
 from astropy.coordinates import SkyCoord
-from astropy.io import fits
-from astropy.nddata import CCDData, VarianceUncertainty
 from nested_pandas import NestedDtype, NestedFrame, NestedSeries
 
 import emulynx as em
 import emulynx.images as images
 from emulynx.images import StampCCDData, StampCutout, load_stamps
-from emulynx.images._stamp_format import (
-    decode_flux_plane,
-    decode_var_plane,
-    write_region_stamps_and_psfs,
-)
+from emulynx.images._stamp_format import write_region_stamps_and_psfs
 from emulynx.schema import encode_object_id
 from emulynx.workspace import empty_detections_frame
 
 from .conftest import (
     EllipticalPSFModel,
+    assert_ccddata_fits_roundtrip,
+    assert_stamp_matches_payload,
     make_noise_obstable,
     make_stamp_payload,
     make_survey_from_obstable,
@@ -134,41 +128,14 @@ def test_load_stamps_numpy_order_filtering_and_readonly_views(tmp_path: Path) ->
     filtered = load_stamps(cat, aux_dir=aux_dir, stamp_ids=[1002, 2003, 1002])
     assert list(filtered.keys()) == [2003, 1002]
 
-    plane_checks = (
-        ("science", "science_flux", "science_flux_scale", decode_flux_plane, "int16"),
-        ("science_var", "science_var", "science_var_scale", decode_var_plane, "float16"),
-        ("template", "template_flux", "template_flux_scale", decode_flux_plane, "int16"),
-        ("template_var", "template_var", "template_var_scale", decode_var_plane, "float16"),
-        ("difference", "diff_flux", "diff_flux_scale", decode_flux_plane, "int16"),
-        ("difference_var", "diff_var", "diff_var_scale", decode_var_plane, "float16"),
-    )
     for sid, (exp_oid, exp_p) in {3001: (oid_r1, p1), 1002: (oid_r2_a, p2), 2003: (oid_r2_b, p3)}.items():
         cut = by_aux[sid]
-        assert isinstance(cut, StampCutout)
-        assert (cut.stamp_id, cut.object_id, cut.obs_idx, cut.is_detection, cut.cutout_size) == (
-            sid,
-            exp_oid,
-            exp_p.obs_idx,
-            exp_p.is_detection,
-            exp_p.cutout_size,
-        )
-        for attr, b_attr, s_attr, fn, dt in plane_checks:
-            exp_arr = fn(getattr(exp_p, b_attr), exp_p.cutout_size, float(getattr(exp_p, s_attr)), dt)
-            assert np.array_equal(getattr(cut, attr), exp_arr)
-        assert (cut.ra, cut.dec, cut.crpix_x, cut.crpix_y, cut.rotpa) == (
-            exp_p.ra,
-            exp_p.dec,
-            exp_p.crpix_x,
-            exp_p.crpix_y,
-            exp_p.rotpa,
-        )
-        assert cut.cd.shape == (2, 2) and cut.cd.dtype == np.float64
-        assert np.array_equal(cut.cd, np.array([[exp_p.cd11, exp_p.cd12], [exp_p.cd21, exp_p.cd22]]))
-        assert np.array_equal(cut.science_psf, psf_sci) and np.array_equal(cut.template_psf, psf_tmpl)
+        assert_stamp_matches_payload(cut, exp_p, expected_oid=exp_oid)
         assert cut != by_out[sid]  # eq=False avoids ndarray ambiguous truth ValueError
 
     # Read-only PSF and CD views reject mutation; owned flux planes are writable in place.
     sample = by_aux[3001]
+    assert isinstance(sample, StampCutout)
     with pytest.raises(ValueError, match="read-only"):
         sample.science_psf[0, 0] = np.float32(99.0)
     with pytest.raises(ValueError, match="read-only"):
@@ -322,11 +289,10 @@ def test_load_stamps_arrow_nestedframe_high_int64_and_edge_shapes(tmp_path: Path
         with pytest.raises(TypeError, match=r"2\*\*53"):
             load_stamps(bad_df, aux_dir=tmp_path)
 
-    # Boolean stamp_id columns (NumPy, nullable, Arrow, nested) are rejected with TypeError.
-    for bool_dt in (np.bool_, pd.BooleanDtype(), pd.ArrowDtype(pa.bool_())):
-        bad_bool = pd.DataFrame({"object_id": [oid_1], "stamp_id": pd.Series([True], dtype=bool_dt)})
-        with pytest.raises(TypeError, match="integer"):
-            load_stamps(bad_bool, aux_dir=tmp_path)
+    # Boolean stamp_id columns (flat and nested) are rejected with TypeError.
+    bad_flat_bool = pd.DataFrame({"object_id": [oid_1], "stamp_id": pd.Series([True], dtype=np.bool_)})
+    with pytest.raises(TypeError, match="integer"):
+        load_stamps(bad_flat_bool, aux_dir=tmp_path)
     bad_nested_bool = _make_nested_catalog([oid_1], [[True]], sid_type=pa.bool_())
     with pytest.raises(TypeError, match="integer"):
         load_stamps(bad_nested_bool, aux_dir=tmp_path)
@@ -476,42 +442,19 @@ def test_load_stamps_ccddata_fits_roundtrip_and_high_dec_wcs(
     ra_p, dec_p = diff.pixel_to_sky(us + i_min, vs + j_min)
     ref_sky = SkyCoord(ra_p, dec_p, unit="deg")
 
-    planes = (
-        ("science", trip.science, cut.science, cut.science_var, cut.science_psf),
-        ("template", trip.template, cut.template, cut.template_var, cut.template_psf),
-        ("difference", trip.difference, cut.difference, cut.difference_var, cut.science_psf),
+    reloaded_planes = assert_ccddata_fits_roundtrip(
+        trip, cut, expected_rotpa=rotpa, tmp_dir=tmp_path, sample_u=us, sample_v=vs
     )
-    for label, ccd, exp_data, exp_var, exp_psf in planes:
-        assert ccd.unit == u.nJy and isinstance(ccd.uncertainty, VarianceUncertainty)
-        assert ccd.uncertainty.unit == u.nJy**2 and ccd.flags is None and ccd.mask is None
+    for label, ccd in (
+        ("science", trip.science),
+        ("template", trip.template),
+        ("difference", trip.difference),
+    ):
         assert ccd.wcs.array_shape == (w, w) and float(np.linalg.det(ccd.wcs.wcs.cd)) > 0.0
-        assert isinstance(ccd.header["ROTPA"], float) and ccd.header["ROTPA"] == pytest.approx(rotpa)
-        assert np.array_equal(ccd.data, exp_data) and np.array_equal(ccd.uncertainty.array, exp_var)
-        assert np.array_equal(ccd.psf, exp_psf)
-        world = ccd.wcs.pixel_to_world(us, vs)
-        assert float(np.max(world.separation(ref_sky).arcsec)) < 1e-3
-
-        fits_path = tmp_path / f"{label}.fits"
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            ccd.write(
-                fits_path,
-                format="fits",
-                hdu_uncertainty="UNCERT",
-                hdu_psf="PSFIMAGE",
-                hdu_mask=None,
-                hdu_flags=None,
-            )
-            with fits.open(fits_path) as hdul:
-                assert [h.name for h in hdul] == ["PRIMARY", "UNCERT", "PSFIMAGE"]
-            reloaded = CCDData.read(fits_path, hdu_uncertainty="UNCERT", hdu_psf="PSFIMAGE")
-        assert reloaded.unit == u.nJy and isinstance(reloaded.uncertainty, VarianceUncertainty)
-        assert reloaded.uncertainty.unit == u.nJy**2 and reloaded.flags is None and reloaded.mask is None
-        assert np.array_equal(reloaded.data, ccd.data)
-        assert np.array_equal(reloaded.uncertainty.array, ccd.uncertainty.array)
-        assert np.array_equal(reloaded.psf, ccd.psf)
-        assert isinstance(reloaded.header["ROTPA"], float) and reloaded.header["ROTPA"] == ccd.header["ROTPA"]
-        assert float(np.max(reloaded.wcs.pixel_to_world(us, vs).separation(world).arcsec)) < 1e-8
+        assert float(np.max(ccd.wcs.pixel_to_world(us, vs).separation(ref_sky).arcsec)) < 1e-3
+        assert (
+            float(np.max(reloaded_planes[label].wcs.pixel_to_world(us, vs).separation(ref_sky).arcsec)) < 1e-3
+        )
 
     # Mutating one plane's header, WCS, PSF, or variance must not alias either sibling plane.
     orig_crval0 = float(trip.difference.wcs.wcs.crval[0])

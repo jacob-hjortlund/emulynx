@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
 
@@ -22,7 +21,7 @@ from numpy.typing import NDArray
 from .._validation import _isin_sorted_int64, coerce_int64_array, normalize_path_arg
 from ..emulate import _managed_survey_dirs, _validate_survey_dir_name
 from ..schema import decode_object_id
-from ._stamp_format import DecodedStampRecord, read_region_stamps
+from ._stamp_format import StampCutout, read_region_stamps
 
 if TYPE_CHECKING:
     from astropy.nddata import CCDData
@@ -30,79 +29,6 @@ if TYPE_CHECKING:
 __all__ = ["StampCCDData", "StampCutout", "load_stamps"]
 
 _EMPTY_I64: NDArray[np.int64] = np.empty(0, dtype=np.int64)
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class StampCutout:
-    """Decoded NumPy alert cutout with owned flux/variance planes and read-only PSFs/WCS.
-
-    Uses identity equality (``eq=False``) so ndarray attributes never trigger NumPy
-    ambiguous-truth errors. Flux planes are in ``nJy`` and variance planes in ``nJy**2``;
-    sky coordinates and ``rotpa`` are in degrees, ``crpix_*`` are 1-based FITS pixels,
-    and ``cd`` is in ``deg / px``.
-
-    Attributes
-    ----------
-    stamp_id : int
-        Deterministic 63-bit stamp identifier.
-    object_id : int
-        Encoded non-negative ``int64`` catalog object identifier.
-    obs_idx : int
-        0-based visit index into ``ObsTable``.
-    is_detection : bool
-        ``True`` for detection cutouts and ``False`` for opt-in forced-only cutouts.
-    cutout_size : int
-        Square cutout width ``W`` [pixels].
-    science : numpy.ndarray of float32
-        Owned ``(W, W)`` science flux cutout [nJy].
-    science_var : numpy.ndarray of float32
-        Owned ``(W, W)`` science variance cutout [nJy^2].
-    template : numpy.ndarray of float32
-        Owned ``(W, W)`` un-matched warped template flux cutout [nJy].
-    template_var : numpy.ndarray of float32
-        Owned ``(W, W)`` warped template variance cutout [nJy^2].
-    difference : numpy.ndarray of float32
-        Owned ``(W, W)`` difference flux cutout [nJy].
-    difference_var : numpy.ndarray of float32
-        Owned ``(W, W)`` difference variance cutout [nJy^2].
-    science_psf : numpy.ndarray of float32
-        Read-only ``(P_s, P_s)`` rendered science PSF stamp (also the difference PSF).
-    template_psf : numpy.ndarray of float32
-        Read-only ``(P_t, P_t)`` rendered template PSF stamp.
-    ra : float
-        Cutout center right ascension ``CRVAL1`` [deg].
-    dec : float
-        Cutout center declination ``CRVAL2`` [deg].
-    crpix_x : float
-        1-based FITS ``CRPIX1`` reference pixel coordinate along x [pixels].
-    crpix_y : float
-        1-based FITS ``CRPIX2`` reference pixel coordinate along y [pixels].
-    cd : numpy.ndarray of float64
-        Read-only ``(2, 2)`` local TAN WCS Jacobian ``[[CD1_1, CD1_2], [CD2_1, CD2_2]]``
-        [deg / px].
-    rotpa : float
-        Focal-plane +Y position angle East of North [deg].
-    """
-
-    stamp_id: int
-    object_id: int
-    obs_idx: int
-    is_detection: bool
-    cutout_size: int
-    science: NDArray[np.float32]
-    science_var: NDArray[np.float32]
-    template: NDArray[np.float32]
-    template_var: NDArray[np.float32]
-    difference: NDArray[np.float32]
-    difference_var: NDArray[np.float32]
-    science_psf: NDArray[np.float32]
-    template_psf: NDArray[np.float32]
-    ra: float
-    dec: float
-    crpix_x: float
-    crpix_y: float
-    cd: NDArray[np.float64]
-    rotpa: float
 
 
 class StampCCDData(NamedTuple):
@@ -179,20 +105,19 @@ def _extract_nested_pairs(
     row_off = 0
     for chunk in list_arr.iterchunks():
         n_rows = len(chunk)
+        row_start = row_off
+        row_off += n_rows
         if n_rows == 0 or chunk.null_count == n_rows:
-            row_off += n_rows
             continue
         offsets = chunk.offsets.to_numpy(zero_copy_only=False)
         start, stop = int(offsets[0]), int(offsets[-1])
         if start == stop:
-            row_off += n_rows
             continue
         lengths = np.diff(offsets)
         struct_slice = chunk.values.slice(start, stop - start)
         sid_arr = struct_slice.field("stamp_id")
         n_elem = len(sid_arr)
         if sid_arr.null_count == n_elem or struct_slice.null_count == n_elem:
-            row_off += n_rows
             continue
         valid: NDArray[np.bool_] | None = None
         if sid_arr.null_count > 0:
@@ -206,15 +131,13 @@ def _extract_nested_pairs(
                 parent_valid = np.repeat(~parent_null, lengths)
                 valid = parent_valid if valid is None else (valid & parent_valid)
         if valid is not None and not bool(valid.any()):
-            row_off += n_rows
             continue
-        pidx = np.repeat(np.arange(row_off, row_off + n_rows, dtype=np.intp), lengths)
+        pidx = np.repeat(np.arange(row_start, row_off, dtype=np.intp), lengths)
         if valid is not None:
             pidx = pidx[valid]
             sid_arr = sid_arr.filter(pa.array(valid))
         pidx_parts.append(pidx)
         sid_parts.append(sid_arr.to_numpy(zero_copy_only=False))
-        row_off += n_rows
     if not sid_parts:
         return _EMPTY_I64, _EMPTY_I64
     pidx_all = pidx_parts[0] if len(pidx_parts) == 1 else np.concatenate(pidx_parts)
@@ -287,7 +210,7 @@ def _select_ordered_pairs(
 
 def _read_ordered_records(
     resolved_aux_dir: Path, ordered_pairs: Sequence[tuple[int, int]]
-) -> dict[tuple[int, int], DecodedStampRecord]:
+) -> dict[tuple[int, int], StampCutout]:
     """Route ``ordered_pairs`` to HEALPix region Parquet files and verify every pair exists."""
     if not resolved_aux_dir.is_dir():
         raise FileNotFoundError(f"Stamp auxiliary directory not found: '{resolved_aux_dir}'.")
@@ -302,7 +225,7 @@ def _read_ordered_records(
             oid_to_region[oid] = reg
             region_oids.setdefault(reg, []).append(oid)
         region_pairs.setdefault(reg, set()).add((oid, sid))
-    records: dict[tuple[int, int], DecodedStampRecord] = {}
+    records: dict[tuple[int, int], StampCutout] = {}
     for (order, pixel), pairs in region_pairs.items():
         records.update(
             read_region_stamps(
@@ -323,32 +246,7 @@ def _read_ordered_records(
     return records
 
 
-def _record_to_cutout(rec: DecodedStampRecord) -> StampCutout:
-    """Wrap a decoded region stamp record into a public ``StampCutout`` dataclass."""
-    return StampCutout(
-        stamp_id=rec.stamp_id,
-        object_id=rec.object_id,
-        obs_idx=rec.obs_idx,
-        is_detection=rec.is_detection,
-        cutout_size=rec.cutout_size,
-        science=rec.science,
-        science_var=rec.science_var,
-        template=rec.template,
-        template_var=rec.template_var,
-        difference=rec.difference,
-        difference_var=rec.difference_var,
-        science_psf=rec.science_psf,
-        template_psf=rec.template_psf,
-        ra=rec.ra,
-        dec=rec.dec,
-        crpix_x=rec.crpix_x,
-        crpix_y=rec.crpix_y,
-        cd=rec.cd,
-        rotpa=rec.rotpa,
-    )
-
-
-def _record_to_ccddata(rec: DecodedStampRecord) -> StampCCDData:
+def _record_to_ccddata(rec: StampCutout) -> StampCCDData:
     """Build three independent FITS-serializable ``CCDData`` planes for one decoded stamp."""
     from astropy import units as u
     from astropy.io import fits
@@ -463,8 +361,11 @@ def load_stamps(
     ------
     TypeError
         If ``catalog`` is not a DataFrame, ``stamp_ids`` is non-integral (e.g., bool or
-        float), or ``object_id`` / ``stamp_id`` has a floating-point dtype (which corrupts
-        ``> 2**53`` IDs).
+        float), or ``object_id`` / ``stamp_id`` has a non-integral dtype (e.g., bool,
+        string, or floating-point, which corrupts ``> 2**53`` IDs).
+    OverflowError
+        If any ``object_id``, ``stamp_id``, or ``stamp_ids`` integer falls outside signed
+        64-bit integer range.
     ValueError
         If directory arguments, ``survey_name``, ``format``, required columns, or
         ``object_id`` encodings are invalid, or if two distinct ``object_id`` values share
@@ -487,4 +388,4 @@ def load_stamps(
     records = _read_ordered_records(resolved_aux_dir, ordered_pairs)
     if format == "ccddata":
         return {sid: _record_to_ccddata(records[(oid, sid)]) for oid, sid in ordered_pairs}
-    return {sid: _record_to_cutout(records[(oid, sid)]) for oid, sid in ordered_pairs}
+    return {sid: records[(oid, sid)] for oid, sid in ordered_pairs}

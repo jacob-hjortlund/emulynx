@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -16,6 +17,7 @@ from emulynx.workspace import Workspace
 __all__ = [
     "FakeStaticLightPlane",
     "SpyEstimatedPSFModel",
+    "assert_ccddata_fits_roundtrip",
     "make_gaussian_galaxy",
     "make_test_plane",
     "pa_diff_deg",
@@ -121,6 +123,64 @@ def zero_science_noise(monkeypatch: pytest.MonkeyPatch) -> None:
         "_draw_visit_unit_noise_grid",
         lambda *_a, rel_i_2d, **_kw: np.zeros(rel_i_2d.shape, dtype=np.float64),
     )
+
+
+def assert_ccddata_fits_roundtrip(
+    trip: Any,
+    cut: Any,
+    *,
+    expected_rotpa: float,
+    tmp_dir: Path,
+    sample_u: NDArray[np.float64],
+    sample_v: NDArray[np.float64],
+    wcs_reload_tol_arcsec: float = 1e-8,
+) -> dict[str, Any]:
+    """Assert CCDData metadata/planes, zero-warning FITS round-trip, and return reloaded planes."""
+    import warnings
+
+    from astropy import units as u
+    from astropy.io import fits
+    from astropy.nddata import CCDData, VarianceUncertainty
+
+    planes = (
+        ("science", trip.science, cut.science, cut.science_var, cut.science_psf),
+        ("template", trip.template, cut.template, cut.template_var, cut.template_psf),
+        ("difference", trip.difference, cut.difference, cut.difference_var, cut.science_psf),
+    )
+    reloaded_map: dict[str, Any] = {}
+    for label, ccd, exp_data, exp_var, exp_psf in planes:
+        assert ccd.unit == u.nJy and isinstance(ccd.uncertainty, VarianceUncertainty)
+        assert ccd.uncertainty.unit == u.nJy**2 and ccd.flags is None and ccd.mask is None
+        assert isinstance(ccd.header["ROTPA"], float)
+        assert ccd.header["ROTPA"] == pytest.approx(expected_rotpa)
+        assert np.array_equal(ccd.data, exp_data) and np.array_equal(ccd.uncertainty.array, exp_var)
+        assert np.array_equal(ccd.psf, exp_psf)
+        world = ccd.wcs.pixel_to_world(sample_u, sample_v)
+        fits_path = tmp_dir / f"{label}.fits"
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            ccd.write(
+                fits_path,
+                format="fits",
+                hdu_uncertainty="UNCERT",
+                hdu_psf="PSFIMAGE",
+                hdu_mask=None,
+                hdu_flags=None,
+            )
+            with fits.open(fits_path) as hdul:
+                assert [h.name for h in hdul] == ["PRIMARY", "UNCERT", "PSFIMAGE"]
+            reloaded = CCDData.read(fits_path, hdu_uncertainty="UNCERT", hdu_psf="PSFIMAGE")
+        assert reloaded.unit == u.nJy and isinstance(reloaded.uncertainty, VarianceUncertainty)
+        assert reloaded.uncertainty.unit == u.nJy**2 and reloaded.flags is None and reloaded.mask is None
+        assert np.array_equal(reloaded.data, ccd.data)
+        assert np.array_equal(reloaded.uncertainty.array, ccd.uncertainty.array)
+        assert np.array_equal(reloaded.psf, ccd.psf)
+        assert isinstance(reloaded.header["ROTPA"], float)
+        assert reloaded.header["ROTPA"] == ccd.header["ROTPA"]
+        sep = float(np.max(reloaded.wcs.pixel_to_world(sample_u, sample_v).separation(world).arcsec))
+        assert sep < wcs_reload_tol_arcsec
+        reloaded_map[label] = reloaded
+    return reloaded_map
 
 
 def make_gaussian_galaxy(

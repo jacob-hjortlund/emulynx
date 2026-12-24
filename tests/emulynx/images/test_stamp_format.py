@@ -23,7 +23,7 @@ from emulynx.images._stamp_format import (
     write_region_stamps_and_psfs,
 )
 
-from .conftest import make_stamp_payload
+from .conftest import assert_stamp_matches_payload, make_stamp_payload
 
 
 def test_compute_stamp_id_determinism_domain_separation_and_canonical_sky() -> None:
@@ -267,38 +267,12 @@ def test_write_and_read_region_stamps_chunked_and_psf_dedup(
     decoded = read_region_stamps(tmp_path, 2, 7, requested_pairs=req)
     assert set(decoded.keys()) == req
 
-    checks = (
-        ("science", "science_flux", "science_flux_scale", decode_flux_plane, "int16"),
-        ("science_var", "science_var", "science_var_scale", decode_var_plane, "float16"),
-        ("template", "template_flux", "template_flux_scale", decode_flux_plane, "int16"),
-        ("template_var", "template_var", "template_var_scale", decode_var_plane, "float16"),
-        ("difference", "diff_flux", "diff_flux_scale", decode_flux_plane, "int16"),
-        ("difference_var", "diff_var", "diff_var_scale", decode_var_plane, "float16"),
-    )
     seen_psfs: dict[bytes, np.ndarray] = {}
     for key, rec in decoded.items():
         exp = expected[key]
-        w = exp.cutout_size
-        assert isinstance(rec, StampCutout) and (rec.object_id, rec.stamp_id) == key
-        assert rec.obs_idx == exp.obs_idx and rec.is_detection is exp.is_detection and rec.cutout_size == w
-        for ra, eb, es, fn, dt in checks:
-            assert np.array_equal(getattr(rec, ra), fn(getattr(exp, eb), w, float(getattr(exp, es)), dt))
-        assert (rec.ra, rec.dec, rec.crpix_x, rec.crpix_y, rec.rotpa) == (
-            exp.ra,
-            exp.dec,
-            exp.crpix_x,
-            exp.crpix_y,
-            exp.rotpa,
-        )
-        assert rec.cd.dtype == np.float64 and not rec.cd.flags.writeable
-        assert np.array_equal(rec.cd, np.array([[exp.cd11, exp.cd12], [exp.cd21, exp.cd22]]))
-        for pb, ps, pa_arr in (
-            (exp.science_psf_bytes, exp.science_psf_size, rec.science_psf),
-            (exp.template_psf_bytes, exp.template_psf_size, rec.template_psf),
-        ):
-            assert pa_arr.dtype == np.float32 and not pa_arr.flags.writeable
-            assert np.array_equal(pa_arr, np.frombuffer(pb, dtype="<f4").reshape(ps, -1))
-            assert pa_arr is seen_psfs.setdefault(pb, pa_arr)
+        assert_stamp_matches_payload(rec, exp, expected_oid=key[0])
+        assert rec.science_psf is seen_psfs.setdefault(exp.science_psf_bytes, rec.science_psf)
+        assert rec.template_psf is seen_psfs.setdefault(exp.template_psf_bytes, rec.template_psf)
 
     multi_pairs = {(oid, p.stamp_id) for oid, p in selected + oid_b_records[:2]}
     assert set(read_region_stamps(tmp_path, 2, 7, requested_pairs=multi_pairs)) == multi_pairs
