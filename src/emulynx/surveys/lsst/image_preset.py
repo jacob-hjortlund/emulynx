@@ -40,6 +40,10 @@ __all__ = [
 class _UnsetType:
     """Sentinel distinguishing omitted ``stamp_quantization_divisor`` from explicit ``None``."""
 
+    def __repr__(self) -> str:
+        """Return a readable sentinel representation for Sphinx and ``inspect.signature``."""
+        return "<unset>"
+
 
 _UNSET: Final[_UnsetType] = _UnsetType()
 
@@ -81,19 +85,18 @@ def _resolve_cutouts_stage(
     stamp_compact_variance: bool | None,
 ) -> Cutouts | None:
     """Validate ``stamps`` and override kwargs, returning a configured ``Cutouts`` stage or ``None``."""
-    overrides: list[str] = []
-    if min_cutout_size is not None:
-        overrides.append("min_cutout_size")
-    if max_cutout_size is not None:
-        overrides.append("max_cutout_size")
-    if include_forced_stamps is not None:
-        overrides.append("include_forced_stamps")
-    if forced_cutout_size is not None:
-        overrides.append("forced_cutout_size")
-    if not isinstance(stamp_quantization_divisor, _UnsetType):
-        overrides.append("stamp_quantization_divisor")
-    if stamp_compact_variance is not None:
-        overrides.append("stamp_compact_variance")
+    overrides = [
+        name
+        for name, is_set in (
+            ("min_cutout_size", min_cutout_size is not None),
+            ("max_cutout_size", max_cutout_size is not None),
+            ("include_forced_stamps", include_forced_stamps is not None),
+            ("forced_cutout_size", forced_cutout_size is not None),
+            ("stamp_quantization_divisor", not isinstance(stamp_quantization_divisor, _UnsetType)),
+            ("stamp_compact_variance", stamp_compact_variance is not None),
+        )
+        if is_set
+    ]
 
     if isinstance(stamps, Cutouts):
         if overrides:
