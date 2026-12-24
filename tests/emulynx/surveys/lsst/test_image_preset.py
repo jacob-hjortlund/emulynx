@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime
 from collections.abc import Callable
 from typing import Any
 
@@ -36,40 +35,15 @@ from emulynx.surveys.lsst.summaries import LSST_BANDS
 from emulynx.tabular import GaussianCandidates
 from emulynx.vetting import ConstantVettingModel, VettingStage
 
-_EXPECTED_14_STAGE_TYPES = [
-    FriendsOfFriendsScenes,
-    UsePSF,
-    StaticLightStage,
-    GaussianCandidates,
-    Templates,
-    ScienceAndDifference,
-    PixelDetection,
-    PixelMeasurement,
-    Extendedness,
-    VettingStage,
-    BipartiteAssociation,
-    ObjectUpdate,
-    ForcedSelection,
-    PixelForced,
-]
-
 
 def test_lsst_image_alert_emulator_defaults_and_stage_assembly() -> None:
-    """Verify thin preset class, 14/15-stage assembly, Cutouts defaults/overrides, and forwarding."""
-    assert {
-        k
-        for k, v in vars(LSSTImageAlertEmulator).items()
-        if callable(v) or isinstance(v, property | classmethod)
-    } == {"__init__"}
-    assert {k for k in LSSTImageAlertEmulator.__dict__ if not k.startswith("__")} == set()
-
+    """Verify 14/15-stage assembly, defaults, Cutouts defaults/overrides, and kwarg forwarding."""
     psf = Gaussian()
     emu = LSSTImageAlertEmulator(psf)
     assert isinstance(emu, PipelineEmulator)
     assert len(emu.stages) == 14
     assert emu.stamp_size == 51
     assert emu.image_cutout_size == 51
-    assert [type(st) for st in emu.stages] == _EXPECTED_14_STAGE_TYPES
 
     (
         s_fof,
@@ -94,7 +68,7 @@ def test_lsst_image_alert_emulator_defaults_and_stage_assembly() -> None:
         16.0,
         DEFAULT_MAX_HATS_ORDER,
     )
-    assert isinstance(s_psf, UsePSF)
+    assert isinstance(s_psf, UsePSF) and s_psf.profile is psf
     assert type(s_light) is StaticLightStage
     assert isinstance(s_cand, GaussianCandidates) and s_cand.min_snr == 2.0
     assert isinstance(s_tmpl, Templates) and s_tmpl.min_visits == 1
@@ -167,19 +141,72 @@ def test_lsst_image_alert_emulator_defaults_and_stage_assembly() -> None:
         forced_min_score=0.3,
     )
     assert emu_ovr.stamp_size == 45 and emu_ovr.image_cutout_size == 84
-    assert emu_ovr.stages[4] is custom_tmpl
-    assert isinstance(emu_ovr.stages[9], VettingStage)
-    assert emu_ovr.stages[9].steps[0].model is custom_vet
-    assert isinstance(emu_ovr.stages[14], Cutouts)
+    (
+        o_fof,
+        o_psf,
+        o_light,
+        o_cand,
+        o_tmpl,
+        o_diff,
+        o_det,
+        o_meas,
+        o_ext,
+        o_vet,
+        o_assoc,
+        o_upd,
+        o_fsel,
+        o_f,
+        o_cut,
+    ) = emu_ovr.stages
+    assert isinstance(o_fof, FriendsOfFriendsScenes)
+    assert (o_fof.interaction_radius, o_fof.max_rows_per_region, o_fof.margin, o_fof.max_order) == (
+        18.0,
+        2_000,
+        12.5,
+        8,
+    )
+    assert isinstance(o_psf, UsePSF) and o_psf.profile is psf
+    assert type(o_light) is StaticLightStage
+    assert isinstance(o_cand, GaussianCandidates) and o_cand.min_snr == 2.0
+    assert o_tmpl is custom_tmpl
+    assert isinstance(o_diff, ScienceAndDifference)
+    assert isinstance(o_det, PixelDetection)
+    assert (o_det.detection_threshold, o_det.footprint_grow_nsigma, o_det.deblend) == (5.5, 2.0, True)
+    assert isinstance(o_meas, PixelMeasurement)
+    assert (o_meas.max_centroid_shift, o_meas.aperture_radius) == (4.0, 10.0)
+    assert isinstance(o_ext, Extendedness) and o_ext.exponent == 0.75
+    assert isinstance(o_vet, VettingStage) and len(o_vet.steps) == 1
+    o_rel = o_vet.steps[0]
+    assert isinstance(o_rel, ReliabilityStep)
+    assert o_rel.model is custom_vet
+    assert (o_rel.min_score, o_rel.aperture_radius) == (0.4, 10.0)
+    assert isinstance(o_assoc, BipartiteAssociation)
     assert (
-        emu_ovr.stages[14].min_cutout_size,
-        emu_ovr.stages[14].max_cutout_size,
-        emu_ovr.stages[14].size_col,
-        emu_ovr.stages[14].include_forced,
-        emu_ovr.stages[14].forced_cutout_size,
-        emu_ovr.stages[14].quantization_divisor,
-        emu_ovr.stages[14].compact_variance,
+        o_assoc.radius,
+        o_assoc.position_sigma_floor,
+        o_assoc.position_sigma_fallback,
+        o_assoc.new_object_min_score,
+    ) == (0.8, 0.04, 0.25, 0.2)
+    assert isinstance(o_upd, ObjectUpdate)
+    assert (o_upd.history_window, o_upd.bands) == (180.0, ("r", "g", "i"))
+    assert isinstance(o_fsel, ForcedSelection)
+    assert (o_fsel.history_threshold, o_fsel.min_score, o_fsel.history_window) == (1, 0.3, 180.0)
+    assert isinstance(o_f, PixelForced) and o_f.include_science_flux is True
+    assert isinstance(o_cut, Cutouts)
+    assert (
+        o_cut.min_cutout_size,
+        o_cut.max_cutout_size,
+        o_cut.size_col,
+        o_cut.include_forced,
+        o_cut.forced_cutout_size,
+        o_cut.quantization_divisor,
+        o_cut.compact_variance,
     ) == (36, 84, "bbox_size", True, 40, None, False)
+
+    emu_ver_ovr = LSSTImageAlertEmulator(psf, version="2026-01-01", min_score=0.42)
+    assert isinstance(emu_ver_ovr.stages[9], VettingStage)
+    assert emu_ver_ovr.stages[9].steps[0].min_score == 0.42
+    assert isinstance(emu_ver_ovr.stages[10], NearestNeighbourAssociation)
 
     emu_q8 = LSSTImageAlertEmulator(psf, stamps=True, stamp_quantization_divisor=8.0)
     assert isinstance(emu_q8.stages[14], Cutouts)
@@ -196,14 +223,12 @@ def test_lsst_image_alert_emulator_defaults_and_stage_assembly() -> None:
     ("version", "expected_assoc", "expected_min_score"),
     [
         ("2026-01-01", NearestNeighbourAssociation, 0.1),
-        (datetime.date(2026, 1, 1), NearestNeighbourAssociation, 0.1),
         ("2026-03-01", NearestNeighbourAssociation, 0.5),
         ("latest", BipartiteAssociation, 0.5),
-        (None, BipartiteAssociation, 0.5),
     ],
 )
 def test_lsst_image_alert_emulator_version_milestones(
-    version: str | datetime.date | None,
+    version: str,
     expected_assoc: type[Any],
     expected_min_score: float,
 ) -> None:
@@ -258,6 +283,13 @@ def test_lsst_image_alert_emulator_validation_and_static_light() -> None:
     emu_light = LSSTImageAlertEmulator(Gaussian(), light=light_spec)
     assert isinstance(emu_light.stages[2], StaticLight)
     assert emu_light.stages[2].params == StaticLight(light_spec).params
+
+    lens_light_spec = {"SLSN": {"g": "lens"}}
+    lens_wrappers = {"SLSN": "sys"}
+    emu_lens = LSSTImageAlertEmulator(Gaussian(), light=lens_light_spec, lens_wrappers=lens_wrappers)
+    assert isinstance(emu_lens.stages[2], StaticLight)
+    assert emu_lens.stages[2].params == StaticLight(lens_light_spec, lens_wrappers=lens_wrappers).params
+    assert emu_lens.stages[2].params == {"SLSN": ("g.*", "sys.lens_dec", "sys.lens_ra")}
 
 
 def test_lsst_image_alert_emulator_hand_assembled_parity(

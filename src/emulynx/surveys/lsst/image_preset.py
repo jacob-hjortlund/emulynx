@@ -174,6 +174,9 @@ class LSSTImageAlertEmulator(PipelineEmulator):
         Whether to append the default LSST variable-size
         :class:`~emulynx.images.Cutouts` stage (``True``), omit cutouts (``False``),
         or append the supplied :class:`~emulynx.images.Cutouts` instance directly.
+        Enabling cutouts (``stamps=True`` or a :class:`~emulynx.images.Cutouts`
+        instance) sets ``Cutouts.requires_output_path = True``, so ``output_path``
+        must be supplied to ``emulate()`` / ``emulate_products()``.
     min_cutout_size : int, optional
         Override minimum square cutout width in pixels [px] when ``stamps=True``
         (LSST default: ``30``). Rejected when ``stamps`` is ``False`` or a
@@ -192,13 +195,13 @@ class LSSTImageAlertEmulator(PipelineEmulator):
         ``stamps`` is ``False`` or a :class:`~emulynx.images.Cutouts` instance.
     stamp_quantization_divisor : float or None, optional
         Override ``int16`` flux quantization divisor [dimensionless] when
-        ``stamps=True`` (LSST default: ``16.0``; pass ``None`` for lossless
-        ``float32`` flux). Rejected when ``stamps`` is ``False`` or a
+        ``stamps=True`` (emulator storage default: ``16.0``; pass ``None`` for
+        unquantized ``float32`` flux). Rejected when ``stamps`` is ``False`` or a
         :class:`~emulynx.images.Cutouts` instance.
     stamp_compact_variance : bool, optional
         Override whether variance cutout planes use scaled ``float16`` when
-        ``stamps=True`` (LSST default: ``True``; ``False`` stores lossless
-        ``float32``). Rejected when ``stamps`` is ``False`` or a
+        ``stamps=True`` (emulator storage default: ``True``; ``False`` stores
+        unquantized ``float32``). Rejected when ``stamps`` is ``False`` or a
         :class:`~emulynx.images.Cutouts` instance.
     deblend : bool, default False
         If ``False``, emit only the highest-``|S|`` peak per merged grown
@@ -247,21 +250,26 @@ class LSSTImageAlertEmulator(PipelineEmulator):
         :class:`ReliabilityStep`. When ``None``, uses the ``version`` default
         (``0.1`` for ``version < "2026-02-25"``; ``0.5`` otherwise).
     stamp_size : int, default 51
-        Base square image cutout width in pixels [px] (``>= 1``). When
-        ``stamps=True``, :attr:`image_cutout_size` expands to
-        ``max(stamp_size, max_cutout_size)``.
+        Base square image cutout width in pixels [px] (``>= 1``). When a
+        :class:`~emulynx.images.Cutouts` stage is appended (``stamps=True`` or a
+        custom :class:`~emulynx.images.Cutouts` instance),
+        :attr:`image_cutout_size` expands to
+        ``max(stamp_size, cutouts.required_image_cutout_size(stamp_size=stamp_size))``
+        (which includes ``forced_cutout_size`` when forced cutouts are enabled).
     association_radius : float, default 1.0
         Maximum great-circle separation in arcseconds [arcsec] (``> 0``) for
         detection-to-object matching.
     position_sigma_floor : float, optional
         Minimum combined per-axis astrometric uncertainty floor in arcseconds
         [arcsec] (``> 0``) used in :class:`BipartiteAssociation` NLL scoring.
-        Passing a non-``None`` value with ``version < "2026-06-25"`` raises
-        ``ValueError``.
+        Defaults to ``0.05`` when ``None`` for bipartite versions; passing a
+        non-``None`` value with ``version < "2026-06-25"`` raises ``ValueError``.
     position_sigma_fallback : float, optional
         Fallback per-row astrometric uncertainty in arcseconds [arcsec] (``> 0``)
-        used by :class:`BipartiteAssociation`. Passing a non-``None`` value with
-        ``version < "2026-06-25"`` raises ``ValueError``.
+        substituted by :class:`BipartiteAssociation` when an individual detection or
+        object lacks a finite positive error inside an error-bearing connected
+        component. Defaults to ``0.2`` when ``None`` for bipartite versions; passing
+        a non-``None`` value with ``version < "2026-06-25"`` raises ``ValueError``.
     new_object_min_score : float, default 0.1
         Inclusive minimum finite reliability score [dimensionless] required for an
         unmatched detection to spawn a new catalog object.
@@ -347,17 +355,26 @@ class LSSTImageAlertEmulator(PipelineEmulator):
 
     **Documented Differences from LSST APDB**
 
-    - Positional uncertainties (``ra_err``, ``dec_err`` [arcsec], ``ra_dec_cov``
-      [arcsec^2]) represent on-sky tangent-plane values (``dRA * cos(Dec)``,
-      ``dDec``), differing from Rubin APDB degree units by ``3600`` (and ``3600^2``
-      for ``ra_dec_cov``).
+    - Both ``emulynx`` (``ra_err``, ``dec_err`` [arcsec], ``ra_dec_cov``
+      [arcsec^2]) and Rubin APDB (``raErr``, ``decErr`` [deg], ``ra_dec_Cov``
+      [deg^2]) represent on-sky tangent-plane values (``dRA * cos(Dec)``,
+      ``dDec``), differing only in units (``apdb_deg = emulynx_arcsec / 3600.0``
+      and ``apdb_deg2 = emulynx_arcsec2 / 3600.0**2`` with no extra ``cos(Dec)``
+      factor).
     - ``object_id`` is ``emulynx``'s deterministic HEALPix-encoded identifier
       rather than an APDB sequence ID, and no ``diaSourceId`` column is emitted.
     - Cutouts are stored compactly in ``<survey>_aux/`` region Parquet files and
       loaded via :func:`~emulynx.images.load_stamps` rather than inline pixel
-      columns; pixel/mask flag planes and aperture corrections are omitted.
-    - ``{band}_scienceFluxMean/MeanErr`` and ``{band}_fpFluxMean/MeanErr`` object
-      summaries are not emulated.
+      columns; pixel/mask flag planes are omitted.
+    - Aperture corrections are omitted from photometry measurements.
+    - Adaptive second moments (``ixx``, ``iyy``, ``ixy``) are rotated into
+      celestial ``(East, North)`` coordinates (preserving ``arcsec^2`` units and
+      object-vs.-PSF parity at nonzero visit rotation), whereas Rubin's
+      ``DiaSource.yaml`` currently scales detector HSM moments by scalar
+      ``pixScale**2``.
+    - ``DiaObject.ra_dec_Cov`` (only per-detection ``ra_dec_cov`` is emitted),
+      ``{band}_scienceFluxMean/MeanErr``, and ``{band}_fpFluxMean/MeanErr``
+      object summaries are not emulated.
     """
 
     def __init__(
