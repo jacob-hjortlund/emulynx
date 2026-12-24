@@ -24,15 +24,6 @@ from emulynx.surveys.lsst._centroid import (
 )
 
 
-def _gaussian_kernel(half_width: int, sigma_px: float) -> NDArray[np.float64]:
-    """Return a unit-sum odd circular Gaussian kernel of size ``(2 * half_width + 1)``."""
-    u = np.arange(-half_width, half_width + 1, dtype=np.float64)
-    g = np.exp(-0.5 * (u / sigma_px) ** 2)
-    kernel = np.outer(g, g)
-    kernel /= float(np.sum(kernel))
-    return np.asarray(kernel, dtype=np.float64)
-
-
 def _gaussian_image(
     ny: int,
     nx: int,
@@ -77,8 +68,9 @@ def _ref_astrom_errors(
     sigma2 = sigma * sigma
     if abs(a_s) < float(np.finfo(np.float32).tiny) or abs(d) < float(np.finfo(np.float32).tiny):
         return 1e3
-    s_var = sky_var / (8.0 * math.pi * sigma2) * (1.0 - math.exp(-1.0 / sigma2))
-    e1, eq, et = math.exp(-1.0 / sigma2), math.exp(-1.0 / (4.0 * sigma2)), math.exp(-1.0 / (3.0 * sigma2))
+    e1 = math.exp(-1.0 / sigma2)
+    eq, et = math.exp(-1.0 / (4.0 * sigma2)), math.exp(-1.0 / (3.0 * sigma2))
+    s_var = sky_var / (8.0 * math.pi * sigma2) * (1.0 - e1)
     d_var = sky_var / (2.0 * math.pi * sigma2) * (3.0 - 4.0 * eq + e1)
     s_var += source_var / (12.0 * math.pi * sigma2) * (et - e1)
     d_var += source_var / (3.0 * math.pi * sigma2) * (2.0 - 3.0 * et + e1)
@@ -145,11 +137,12 @@ def test_sdss_centroid_subpixel_positive_and_negative_accuracy(
     sigma_y: float,
     is_negative: bool,
     make_lsst_plane: Callable[..., ImagePlane],
+    make_gaussian_kernel: Callable[[int, float], NDArray[np.float64]],
 ) -> None:
     """Verify +/- subpixel accuracy on circular/elliptical sources and valid_bounds invariance."""
     cx, cy = 30.35, 29.72
     psf_sigma = 1.5
-    kernel = _gaussian_kernel(7, psf_sigma)
+    kernel = make_gaussian_kernel(7, psf_sigma)
     data = _gaussian_image(64, 64, cx=cx, cy=cy, flux=flux, sigma_x=sigma_x, sigma_y=sigma_y)
     var = np.full_like(data, 4.0) + np.abs(data)
     plane = make_lsst_plane(data, var)
@@ -178,6 +171,7 @@ def test_sdss_centroid_subpixel_positive_and_negative_accuracy(
 
 def test_sdss_centroid_reference_parity_positive_negative_and_guards(
     make_lsst_plane: Callable[..., ImagePlane],
+    make_gaussian_kernel: Callable[[int, float], NDArray[np.float64]],
 ) -> None:
     """Pin SdssCentroid.cc:70-126 & 193-206 coupled tilt parity, +/- dVar sign, and 1e3/NaN guards."""
     # Off-center rotated elliptical 3x3 patch (I_xy != 0) exercises coupled 2-pass quartic refinement.
@@ -220,7 +214,7 @@ def test_sdss_centroid_reference_parity_positive_negative_and_guards(
 
     # Verify LSST test_SdssCentroid.py::testNegative oracle (flux=-10000, noise=10, sigma=2.0 -> ~0.024).
     lsst_sigma = 2.0
-    lsst_kernel = _gaussian_kernel(10, lsst_sigma)
+    lsst_kernel = make_gaussian_kernel(10, lsst_sigma)
     lsst_neg = _gaussian_image(60, 60, cx=30.1, cy=29.8, flux=-10_000.0, sigma_x=lsst_sigma)
     lsst_plane = make_lsst_plane(lsst_neg, np.full_like(lsst_neg, 100.0))
     lx, ly, lxe, lye = sdss_centroid_pixel(
@@ -260,13 +254,27 @@ def test_sdss_centroid_asymmetric_kernel_correlation(
     np.testing.assert_allclose(im3, 10.0 * k_corr, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(var3, 7.0 * (k_corr * k_corr) * n_eff, rtol=1e-12, atol=1e-12)
 
-    # Non-trivial binning (bin_x=2, bin_y=1) scales variance by bin_x * bin_y * n_eff.
-    out_bin = _smooth_and_bin_patch(
-        np.full((30, 30), 3.0), np.full((30, 30), 5.0), 15, 15, kernel, kernel2, sigma, 2, 1
-    )
+    # Non-trivial binning (bin_x=2, bin_y=1) on a non-constant plane matches direct bin-and-correlate.
+    by, bx = np.mgrid[:30, :30].astype(np.float64)
+    bin_data = 1.5 + 0.7 * bx - 2.3 * by + 0.05 * bx * by
+    bin_var = 2.0 + 0.4 * bx + 1.1 * by
+    out_bin = _smooth_and_bin_patch(bin_data, bin_var, 15, 15, kernel, kernel2, sigma, 2, 1)
     assert out_bin is not None
-    np.testing.assert_allclose(out_bin[0], 3.0 * float(np.sum(kernel)), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(out_bin[1], 5.0 * float(np.sum(kernel2)) * n_eff, rtol=1e-12, atol=1e-12)
+    ref_d = np.empty((3, 3), dtype=np.float64)
+    ref_v = np.empty((3, 3), dtype=np.float64)
+    for r in range(3):
+        for c in range(3):
+            acc_d, acc_v = 0.0, 0.0
+            for kj in range(5):
+                for ki in range(5):
+                    iy = 11 + (r + 1 + kj)
+                    ix = 7 + 2 * (c + 1 + ki)
+                    acc_d += float(kernel[kj, ki]) * 0.5 * float(bin_data[iy, ix] + bin_data[iy, ix + 1])
+                    acc_v += float(kernel2[kj, ki]) * 0.25 * float(bin_var[iy, ix] + bin_var[iy, ix + 1])
+            ref_d[r, c] = acc_d
+            ref_v[r, c] = acc_v * 2.0 * n_eff
+    np.testing.assert_allclose(out_bin[0], ref_d, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_bin[1], ref_v, rtol=1e-12, atol=1e-12)
 
     # Asymmetric 19x19 two-component PSF: self-correlation recovers exact source center (< 1e-6 px),
     # whereas flipped convolution would introduce a ~0.39 px centroid bias.
@@ -308,11 +316,12 @@ def test_sdss_centroid_asymmetric_kernel_correlation(
 def test_sdss_centroid_independent_binx_biny_doubling(
     monkeypatch: pytest.MonkeyPatch,
     make_lsst_plane: Callable[..., ImagePlane],
+    make_gaussian_kernel: Callable[[int, float], NDArray[np.float64]],
 ) -> None:
     """Verify anisotropic extended source doubles ``bin_y`` while keeping ``bin_x == 1`` and scales errors."""
     cx, cy = 70.32, 69.74
     psf_sigma = 1.2
-    kernel = _gaussian_kernel(5, psf_sigma)
+    kernel = make_gaussian_kernel(5, psf_sigma)
     data = _gaussian_image(140, 140, cx=cx, cy=cy, flux=50_000.0, sigma_x=1.5, sigma_y=6.0)
     var = np.full_like(data, 4.0) + 0.1 * np.abs(data)
     plane = make_lsst_plane(data, var)
@@ -351,10 +360,11 @@ def test_sdss_centroid_independent_binx_biny_doubling(
 def test_sdss_centroid_near_edge_quartic_fallback_and_fatal_modes(
     monkeypatch: pytest.MonkeyPatch,
     make_lsst_plane: Callable[..., ImagePlane],
+    make_gaussian_kernel: Callable[[int, float], NDArray[np.float64]],
 ) -> None:
     """Verify NEAR_EDGE fallback, fatal EDGE/NO_SECOND_DERIVATIVE/NOT_AT_MAXIMUM, and quartic fallback."""
     psf_sigma = 1.5
-    kernel_15 = _gaussian_kernel(7, psf_sigma)  # 15x15 kernel requires 19x19 window at bin=1
+    kernel_15 = make_gaussian_kernel(7, psf_sigma)  # 15x15 kernel requires 19x19 window at bin=1
 
     # 1. NEAR_EDGE fallback: source at distance 5 px from valid_slices border.
     j0, i0 = 8, 6
@@ -463,10 +473,11 @@ def test_sdss_centroid_near_edge_quartic_fallback_and_fatal_modes(
 
 def test_sdss_centroid_checker_shift_and_footprint_bounds(
     make_lsst_plane: Callable[..., ImagePlane],
+    make_gaussian_kernel: Callable[[int, float], NDArray[np.float64]],
 ) -> None:
     """Verify CentroidChecker ``max_shift``, ``max_shift=0.0``, and non-zero-origin ``fp_bounds_global``."""
     psf_sigma = 1.8
-    kernel = _gaussian_kernel(7, psf_sigma)
+    kernel = make_gaussian_kernel(7, psf_sigma)
     # Place true source 1.15 px away from supplied peak (30, 30) so refinement shifts cleanly > 1.0 px.
     cx, cy = 31.15, 30.25
     origin_i, origin_j = -125, 47

@@ -304,9 +304,8 @@ def sdss_centroid_pixel(
     (``SdssCentroid.cc``) and ``CentroidChecker`` (``CentroidUtilities.cc``),
     operating strictly inside ``plane.valid_slices``. Starting from unbinned
     pixels (``bin_x = bin_y = 1``), the algorithm correlates with ``psf_kernel``
-    (matching ``afw::math::convolve`` and falling back to a centered 5x5
-    ``sigma=0.5`` Gaussian on ``NEAR_EDGE``), performs signed quadratic
-    curvature checks and coupled 2D quartic stripe refinement (falling back to
+    (falling back to a centered 5x5 ``sigma=0.5`` Gaussian on ``NEAR_EDGE``),
+    performs signed quadratic curvature checks and coupled 2D quartic stripe refinement (falling back to
     quadratic on stripe failure), computes per-axis uncertainties via
     ``astrom_errors``, and independently doubles ``bin_x`` / ``bin_y`` while
     widths or shifts exceed the ``wfac`` criterion up to ``binmax``.
@@ -321,7 +320,7 @@ def sdss_centroid_pixel(
         peak pixel indices [px].
     psf_kernel : numpy.ndarray of float64
         Odd-sized centered 2D unit-sum local PSF kernel cross-correlated with
-        the image (matching ``afw::math::convolve``).
+        the image.
     psf_sigma_px : float
         Strictly positive finite PSF determinant radius [px] used for variance
         rescaling (``4 * pi * sigma**2``) and error estimation.
@@ -372,12 +371,8 @@ def sdss_centroid_pixel(
         raise ValueError("sdss_centroid_pixel requires plane.variance to be set.")
 
     vj, vi = plane.valid_slices
-    j0, j1 = vj.start, vj.stop
-    i0, i1 = vi.start, vi.stop
-    vh, vw = j1 - j0, i1 - i0
+    j0, i0 = vj.start, vi.start
     px, py = peak_i - i0, peak_j - j0
-    if not (0 <= px < vw and 0 <= py < vh):
-        return (float(peak_i), float(peak_j), np.nan, np.nan)
 
     refined = _refine_binned_centroid(
         plane.data[vj, vi],

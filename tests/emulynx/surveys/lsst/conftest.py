@@ -177,6 +177,21 @@ def _make_lsst_plane(
     )
 
 
+def _make_gaussian_kernel(half_width: int, sigma_px: float) -> NDArray[np.float64]:
+    """Return a unit-sum odd circular Gaussian kernel of size ``(2 * half_width + 1)``."""
+    u = np.arange(-half_width, half_width + 1, dtype=np.float64)
+    g = np.exp(-0.5 * (u / sigma_px) ** 2)
+    kernel = np.outer(g, g)
+    kernel /= float(np.sum(kernel))
+    return np.asarray(kernel, dtype=np.float64)
+
+
+@pytest.fixture
+def make_gaussian_kernel() -> Callable[[int, float], NDArray[np.float64]]:
+    """Return a factory constructing odd unit-sum circular Gaussian kernels."""
+    return _make_gaussian_kernel
+
+
 @pytest.fixture
 def make_lsst_plane() -> Callable[..., ImagePlane]:
     """Return a factory constructing lightweight ``ImagePlane`` instances for LSST tests."""
