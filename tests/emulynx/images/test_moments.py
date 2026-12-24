@@ -238,18 +238,16 @@ def test_adaptive_moments_fallback_on_failure_false_returns_nans() -> None:
     delta = np.zeros((15, 15), dtype=np.float64)
     delta[7, 7] = 1.0
     shifted = _gaussian_stamp(35, 35, 2.0, cx=6.0, cy=-5.0)
-    failing_cases: list[tuple[np.ndarray, int, float]] = [
-        (shifted, 100, 4.0),
-        (np.zeros((15, 15), dtype=np.float64), 100, 4.0),
-        (delta, 100, 4.0),
-        (np.eye(15, dtype=np.float64), 100, 4.0),
-        (_make_undersampled_stamp(), 100, 4.0),
-        (_gaussian_stamp(31, 31, 2.0, cx=1.5, cy=-1.0), 1, 4.0),
+    failing_cases: list[tuple[np.ndarray, int]] = [
+        (shifted, 100),
+        (np.zeros((15, 15), dtype=np.float64), 100),
+        (delta, 100),
+        (np.eye(15, dtype=np.float64), 100),
+        (_make_undersampled_stamp(), 100),
+        (_gaussian_stamp(31, 31, 2.0, cx=1.5, cy=-1.0), 1),
     ]
-    for stamp, max_iter, max_shift in failing_cases:
-        res_nan = measure_adaptive_moments(
-            stamp, max_iter=max_iter, max_shift=max_shift, fallback_on_failure=False
-        )
+    for stamp, max_iter in failing_cases:
+        res_nan = measure_adaptive_moments(stamp, max_iter=max_iter, max_shift=4.0, fallback_on_failure=False)
         assert len(res_nan) == 5 and all(math.isnan(v) for v in res_nan)
 
     res_clamped = measure_adaptive_moments(shifted, max_shift=4.0, fallback_on_failure=True)

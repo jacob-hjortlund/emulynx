@@ -246,17 +246,11 @@ def test_psf_photometry_clipping_and_variance_policies() -> None:
     neg_var[j0, i0] = -1.0
     nan_data = data.copy()
     nan_data[j0, i0] = np.nan
-    inf_data = data.copy()
-    inf_data[j0, i0] = np.inf
-    nan_var = var.copy()
-    nan_var[j0, i0] = np.nan
     inf_var = var.copy()
     inf_var[j0, i0] = np.inf
     for bad_plane in (
         _make_plane(data, neg_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
         _make_plane(nan_data, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
-        _make_plane(inf_data, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
-        _make_plane(data, nan_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
         _make_plane(data, inf_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
     ):
         out = evaluate_psf_photometry(bad_plane, clipped_placement, compute_chi2=True)

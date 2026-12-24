@@ -219,11 +219,11 @@ def naive_circular_aperture_flux(
     outside ``plane.valid_slices`` using strict half-pixel edges
     (``x_c - r < i_lo - 0.5``, ``x_c + r > i_hi - 0.5``, ``y_c - r < j_lo - 0.5``,
     or ``y_c + r > j_hi - 0.5``), so exact tangency at ``i_lo - 0.5``,
-    ``i_hi - 0.5``, ``j_lo - 0.5``, or ``j_hi - 0.5`` succeeds (matching Design
-    Spec §4.2, differing from LSST ``Box2I::EXPAND`` only on that measure-zero
-    equality boundary). Also returns ``(nan, nan)`` when ``radius <= 0``, the
-    aperture selects zero pixels, any selected pixel has negative variance, or
-    coordinates, radius, data, or variance are non-finite.
+    ``i_hi - 0.5``, ``j_lo - 0.5``, or ``j_hi - 0.5`` succeeds (differing from
+    LSST ``Box2I::EXPAND`` only on that measure-zero equality boundary). Also
+    returns ``(nan, nan)`` when ``radius <= 0``, the aperture selects zero
+    pixels, any selected pixel has negative variance, or coordinates, radius,
+    data, or variance are non-finite.
 
     Parameters
     ----------
