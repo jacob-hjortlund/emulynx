@@ -40,6 +40,9 @@ if TYPE_CHECKING:
     from .psf import render_native_psf_stamp as render_native_psf_stamp
     from .psf import rotate_psf_kernel as rotate_psf_kernel
     from .science_and_difference import ScienceAndDifference as ScienceAndDifference
+    from .stamps import StampCCDData as StampCCDData
+    from .stamps import StampCutout as StampCutout
+    from .stamps import load_stamps as load_stamps
     from .static_light import StaticLight as StaticLight
     from .templates import CoaddTemplates as CoaddTemplates
     from .templates import PerfectTemplates as PerfectTemplates
@@ -66,6 +69,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SCIENCE_NOISE_STREAM": (".noise", "SCIENCE_NOISE_STREAM"),
     "SceneGrid": (".grid", "SceneGrid"),
     "ScienceAndDifference": (".science_and_difference", "ScienceAndDifference"),
+    "StampCCDData": (".stamps", "StampCCDData"),
+    "StampCutout": (".stamps", "StampCutout"),
     "StaticLight": (".static_light", "StaticLight"),
     "StaticLightPlane": ("._render", "StaticLightPlane"),
     "TEMPLATE_NOISE_STREAM": (".noise", "TEMPLATE_NOISE_STREAM"),
@@ -79,6 +84,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "draw_astrometric_error": (".astrometry", "draw_astrometric_error"),
     "draw_flux_scale_error": (".astrometry", "draw_flux_scale_error"),
     "draw_visit_pixel_noise": (".noise", "draw_visit_pixel_noise"),
+    "load_stamps": (".stamps", "load_stamps"),
     "psf_native_half_width": (".psf", "psf_native_half_width"),
     "psf_to_fourier": (".psf", "psf_to_fourier"),
     "render_native_psf_stamp": (".psf", "render_native_psf_stamp"),
