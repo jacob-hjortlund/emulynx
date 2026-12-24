@@ -42,6 +42,56 @@ from lightcurvelynx.survey_info import SurveyInfo
 from emulynx import GaussianPSFModel, VisitContext
 from emulynx.images import SceneGrid
 from emulynx.images.psf import render_native_psf_stamp
+from emulynx.stages import Stage
+from emulynx.workspace import Workspace
+
+
+class SpyEstimatedPSFModel(GaussianPSFModel):
+    """Gaussian PSF wrapper recording accesses to ``.estimated``."""
+
+    def __init__(self, obs: Any, calls: list[str]) -> None:
+        super().__init__(obs)
+        self._calls = calls
+
+    @property
+    def estimated(self) -> GaussianPSFModel:
+        """Record ``'psf.estimated'`` access before returning ``self``."""
+        self._calls.append("psf.estimated")
+        return self
+
+
+def set_visit(work: Workspace, obs_idx: int) -> None:
+    """Activate ``VisitContext`` for ``obs_idx`` on ``work``."""
+    obs = work.survey_info.obstable
+    raw_ps = obs["pixel_scale"]
+    ps = float(raw_ps) if isinstance(raw_ps, int | float | np.floating) else float(raw_ps.iloc[obs_idx])
+    rot = float(obs["rotation"].iloc[obs_idx]) if "rotation" in obs else 0.0
+    mjd, flt = float(obs["time"].iloc[obs_idx]), str(obs["filter"].iloc[obs_idx])
+    work._set_visit(VisitContext(obs_idx, mjd, flt, ps, rot, None, None))
+
+
+def register_spy_producer(
+    work: Workspace, name: str, *, stage_index: int, calls: list[str], value: Any = None
+) -> None:
+    """Register a visit-scoped ``on_demand`` spy producer recording reads of ``name``."""
+
+    class _SpyStage(Stage):
+        scope, on_demand, writes = "visit", True, (name,)
+
+        def run(self, w: Workspace) -> None:
+            calls.append(name)
+            w[name] = value
+
+    w_set = frozenset({name})
+    work._register_on_demand(
+        name,
+        stage_index=stage_index,
+        stage=_SpyStage(),
+        reads=frozenset(),
+        writes=w_set,
+        nested_specs={},
+        scope="visit",
+    )
 
 
 def make_visit_context(obs_idx: int, mjd: float, band: str, *, pixel_scale: float = 0.2) -> VisitContext:

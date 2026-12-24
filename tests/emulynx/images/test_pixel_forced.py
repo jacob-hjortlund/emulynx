@@ -22,15 +22,18 @@ from emulynx.images.grid import build_scene_grid
 from emulynx.images.psf import psf_native_half_width, render_native_psf_stamp
 from emulynx.sampler import tangent_to_sky
 from emulynx.stages import Stage, StaticLightStage
-from emulynx.workspace import ColumnSpec, VisitContext, Workspace, empty_forced_targets_frame
+from emulynx.workspace import ColumnSpec, Workspace, empty_forced_targets_frame
 
 from .conftest import (
     EllipticalPSFModel,
     NoisyEstimatedPSFModel,
+    SpyEstimatedPSFModel,
     make_gaussian_galaxy,
     make_noise_obstable,
     make_survey_from_obstable,
     read_product,
+    register_spy_producer,
+    set_visit,
     write_product,
     zero_science_noise,
 )
@@ -45,24 +48,6 @@ _CORE_FORCED_COLS = (
     "forced_fluxerr",
 )
 _SCI_FORCED_COLS = ("forced_science_flux", "forced_science_fluxerr")
-
-
-def _set_visit(work: Workspace, obs_idx: int) -> None:
-    """Activate ``VisitContext`` for ``obs_idx`` on ``work``."""
-    obs = work.survey_info.obstable
-    raw_ps = obs["pixel_scale"]
-    ps = float(raw_ps) if isinstance(raw_ps, int | float | np.floating) else float(raw_ps.iloc[obs_idx])
-    rot = float(obs["rotation"].iloc[obs_idx]) if "rotation" in obs else 0.0
-    vc = VisitContext(
-        obs_idx=obs_idx,
-        mjd=float(obs["time"].iloc[obs_idx]),
-        filter=str(obs["filter"].iloc[obs_idx]),
-        pixel_scale=ps,
-        rotation=rot,
-        psf_sigma=None,
-        sigma_f=None,
-    )
-    work._set_visit(vc)
 
 
 def _make_targets(
@@ -84,20 +69,6 @@ def _make_targets(
     )
 
 
-class _SpyEstimatedPSFModel(GaussianPSFModel):
-    """Gaussian PSF wrapper recording accesses to ``.estimated``."""
-
-    def __init__(self, obs: Any, calls: list[str]) -> None:
-        super().__init__(obs)
-        self._calls = calls
-
-    @property
-    def estimated(self) -> GaussianPSFModel:
-        """Record ``'psf.estimated'`` access before returning ``self``."""
-        self._calls.append("psf.estimated")
-        return self
-
-
 def _mutate_stored_empty_forced(work: Workspace, stage_idx: int) -> None:
     """Mutate the live stored ``forced`` DataFrame in place via a read-write stage scope."""
     with work._stage_scope(
@@ -106,31 +77,6 @@ def _mutate_stored_empty_forced(work: Workspace, stage_idx: int) -> None:
         stored = work["forced"]
         stored.loc[0, "scene_id"] = 999
         stored["extra_col"] = 1.0
-
-
-def _register_spy_producer(
-    work: Workspace, product_name: str, *, stage_index: int, calls: list[str], value: Any = None
-) -> None:
-    """Register a visit-scoped ``on_demand`` spy producer recording reads of ``product_name``."""
-
-    class _SpyStage(Stage):
-        scope = "visit"
-        on_demand = True
-        writes = (product_name,)
-
-        def run(self, w: Workspace) -> None:
-            calls.append(product_name)
-            w[product_name] = value
-
-    work._register_on_demand(
-        product_name,
-        stage_index=stage_index,
-        stage=_SpyStage(),
-        reads=frozenset(),
-        writes=frozenset({product_name}),
-        nested_specs={},
-        scope="visit",
-    )
 
 
 def _assert_canonical_empty_forced(df: pd.DataFrame, *, include_science_flux: bool) -> None:
@@ -192,11 +138,11 @@ def test_pixel_forced_empty_targets_and_none_diff_short_circuit_on_demand(
 
     # Case 1: empty forced_targets never reads psf.estimated, difference_image, or science_image.
     work_empty = make_workspace(survey_info=info, stamp_size=51)
-    _set_visit(work_empty, 0)
+    set_visit(work_empty, 0)
     calls_empty: list[str] = []
-    write_product(work_empty, 0, "psf", _SpyEstimatedPSFModel(obs, calls_empty))
-    _register_spy_producer(work_empty, "difference_image", stage_index=1, calls=calls_empty)
-    _register_spy_producer(work_empty, "science_image", stage_index=2, calls=calls_empty)
+    write_product(work_empty, 0, "psf", SpyEstimatedPSFModel(obs, calls_empty))
+    register_spy_producer(work_empty, "difference_image", stage_index=1, calls=calls_empty)
+    register_spy_producer(work_empty, "science_image", stage_index=2, calls=calls_empty)
     write_product(work_empty, 3, "forced_targets", empty_forced_targets_frame())
 
     run_stage_in_workspace(work_empty, stage, stage_idx=4)
@@ -213,11 +159,11 @@ def test_pixel_forced_empty_targets_and_none_diff_short_circuit_on_demand(
 
     # Case 2: non-empty forced_targets with difference_image=None never reads psf.estimated or science_image.
     work_none = make_workspace(survey_info=info, stamp_size=51)
-    _set_visit(work_none, 0)
+    set_visit(work_none, 0)
     calls_none: list[str] = []
-    write_product(work_none, 0, "psf", _SpyEstimatedPSFModel(obs, calls_none))
-    _register_spy_producer(work_none, "difference_image", stage_index=1, calls=calls_none, value=None)
-    _register_spy_producer(work_none, "science_image", stage_index=2, calls=calls_none)
+    write_product(work_none, 0, "psf", SpyEstimatedPSFModel(obs, calls_none))
+    register_spy_producer(work_none, "difference_image", stage_index=1, calls=calls_none, value=None)
+    register_spy_producer(work_none, "science_image", stage_index=2, calls=calls_none)
     targets = _make_targets([0], [0], [7], [180.0], [0.0])
     write_product(work_none, 3, "forced_targets", targets)
 
@@ -273,7 +219,7 @@ def test_pixel_forced_zero_template_identity_and_include_science_opt_out(
         seed=13,
     )
     run_stage_in_workspace(work, StaticLightStage(), stage_idx=0)
-    _set_visit(work, 1)
+    set_visit(work, 1)
     run_stage_in_workspace(work, PerfectTemplates(), stage_idx=1)
     run_stage_in_workspace(work, ScienceAndDifference(), stage_idx=2)
     write_product(work, 3, "forced_targets", targets)
@@ -313,7 +259,7 @@ def test_pixel_forced_zero_template_identity_and_include_science_opt_out(
             seed=13,
         )
         write_product(work_gal, 0, "static_light", make_gaussian_galaxy(grid, sigma=0.8, peak=5e4))
-        _set_visit(work_gal, 1)
+        set_visit(work_gal, 1)
         run_stage_in_workspace(work_gal, PerfectTemplates(), stage_idx=1)
         run_stage_in_workspace(work_gal, ScienceAndDifference(), stage_idx=2)
         gal_targets = _make_targets([0], [1], [0], [180.0], [0.0])
@@ -391,7 +337,7 @@ def test_pixel_forced_uses_estimated_psf_and_handles_off_plane_or_nan_targets(
 
     work = make_workspace(survey_info=info, stamp_size=51)
     write_product(work, 0, "psf", dual_psf)
-    _set_visit(work, 0)
+    set_visit(work, 0)
     write_product(work, 1, "difference_image", diff_plane)
     write_product(work, 2, "science_image", sci_plane)
     write_product(work, 3, "forced_targets", targets)
@@ -483,7 +429,7 @@ def test_pixel_forced_box2d_valid_footprint_edges(
     monkeypatch.setattr(ImagePlane, "sky_to_pixel", lambda self, ra, dec: (xs.copy(), ys.copy()))
 
     work = make_workspace(survey_info=info, stamp_size=51)
-    _set_visit(work, 0)
+    set_visit(work, 0)
     write_product(work, 1, "difference_image", diff_plane)
     write_product(work, 2, "science_image", sci_plane)
     targets = _make_targets(
