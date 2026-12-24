@@ -248,14 +248,40 @@ def test_images_lazy_import_boundary() -> None:
 
 
 def test_lsst_lazy_import_boundary() -> None:
-    """Importing emulynx.surveys.lsst never eagerly loads emulynx.images.* or pixel_measurement."""
+    """Importing emulynx.surveys.lsst never eagerly loads images.*, pixel_measurement, or image_preset."""
     code = (
         "import sys\n"
         "import emulynx.surveys.lsst as lsst\n"
         "img_mods = sorted(m for m in sys.modules if m.startswith('emulynx.images.'))\n"
         "assert not img_mods, f'emulynx.surveys.lsst loaded emulynx.images.* on import: {img_mods}'\n"
         "assert 'emulynx.surveys.lsst.pixel_measurement' not in sys.modules\n"
+        "assert 'emulynx.surveys.lsst.image_preset' not in sys.modules\n"
         "assert 'PixelMeasurement' in lsst.__all__ and 'PixelMeasurement' in dir(lsst)\n"
+        "assert 'LSSTImageAlertEmulator' in lsst.__all__ and 'LSSTImageAlertEmulator' in dir(lsst)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_lsst_image_preset_lazy_import_without_images_extra() -> None:
+    """Accessing lsst.LSSTImageAlertEmulator works with all optional [images] packages blocked."""
+    code = "\n".join(
+        [
+            f"import sys; _BLOCKED = set({_IMAGES_OPTIONAL_PACKAGES!r})",
+            "class _Block:",
+            "    def find_spec(self, fullname, path=None, target=None):",
+            "        if fullname.split('.')[0] in _BLOCKED:",
+            "            raise ModuleNotFoundError(fullname, name=fullname)",
+            "sys.meta_path.insert(0, _Block())",
+            "import emulynx.surveys.lsst as lsst",
+            "assert 'LSSTImageAlertEmulator' in lsst.__all__ and 'LSSTImageAlertEmulator' in dir(lsst)",
+            "assert 'emulynx.surveys.lsst.image_preset' not in sys.modules",
+            "assert not [m for m in sys.modules if m.startswith('emulynx.images.')]",
+            "from emulynx.surveys.lsst import LSSTImageAlertEmulator",
+            "assert 'emulynx.surveys.lsst.image_preset' in sys.modules",
+            "assert lsst.LSSTImageAlertEmulator is LSSTImageAlertEmulator",
+            "assert not any(pkg in sys.modules for pkg in _BLOCKED)",
+        ]
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr

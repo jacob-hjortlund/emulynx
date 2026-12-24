@@ -15,12 +15,14 @@ from .summaries import expand_object_state
 from .vetting import ReliabilityStep
 
 if TYPE_CHECKING:
+    from .image_preset import LSSTImageAlertEmulator as LSSTImageAlertEmulator
     from .pixel_detection import PixelDetection as PixelDetection
     from .pixel_measurement import PixelMeasurement as PixelMeasurement
     from .science_and_difference import ScienceAndDifference as ScienceAndDifference
     from .templates import Templates as Templates
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "LSSTImageAlertEmulator": (".image_preset", "LSSTImageAlertEmulator"),
     "PixelDetection": (".pixel_detection", "PixelDetection"),
     "PixelMeasurement": (".pixel_measurement", "PixelMeasurement"),
     "ScienceAndDifference": (".science_and_difference", "ScienceAndDifference"),
@@ -32,6 +34,7 @@ __all__ = [
     "Extendedness",
     "ForcedSelection",
     "LSSTAlertEmulator",
+    "LSSTImageAlertEmulator",
     "NearestNeighbourAssociation",
     "ObjectUpdate",
     "PixelDetection",
