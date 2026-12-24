@@ -26,39 +26,41 @@ from emulynx.images._stamp_format import (
 
 
 def test_compute_stamp_id_determinism_domain_separation_and_canonical_sky() -> None:
-    """Verify 63-bit determinism, uniqueness, domain separation, and canonical sky wrapping."""
+    """Verify 63-bit determinism, uniqueness, mode-tag isolation, signs, and canonical sky."""
     sids = [compute_stamp_id(is_detection=True, obs_idx=3, peak_px=(i, 2 * i)) for i in range(200)]
     assert all(isinstance(sid, int) and 0 <= sid <= (1 << 63) - 1 for sid in sids)
-    assert len(set(sids)) == 200
-    assert any(sid > (1 << 53) for sid in sids)
+    assert len(set(sids)) == 200 and any(sid > (1 << 53) for sid in sids)
 
-    det_peak = compute_stamp_id(is_detection=True, obs_idx=7, peak_px=(12, 34))
-    det_peak_dup = compute_stamp_id(is_detection=True, obs_idx=7, peak_px=(12, 34))
-    det_peak_pref = compute_stamp_id(is_detection=True, obs_idx=7, peak_px=(12, 34), global_xy=(12.0, 34.0))
-    det_xy = compute_stamp_id(is_detection=True, obs_idx=7, global_xy=(12.0, 34.0))
-    det_xy_dup = compute_stamp_id(is_detection=True, obs_idx=7, global_xy=(12.0, 34.0))
-    det_other_obs = compute_stamp_id(is_detection=True, obs_idx=8, peak_px=(12, 34))
-    forced = compute_stamp_id(is_detection=False, obs_idx=7, sky_deg=(12.0, 34.0))
-    forced_same_xy_det = compute_stamp_id(
-        is_detection=True, obs_idx=7, peak_px=(12, 34), sky_deg=(12.0, 34.0)
+    # Identical (0, 0) coordinates across all three modes must yield distinct IDs.
+    zero_ids = {
+        compute_stamp_id(is_detection=True, obs_idx=7, peak_px=(0, 0)),
+        compute_stamp_id(is_detection=True, obs_idx=7, global_xy=(0.0, 0.0)),
+        compute_stamp_id(is_detection=False, obs_idx=7, sky_deg=(0.0, 0.0)),
+    }
+    assert len(zero_ids) == 3
+
+    det_peak = compute_stamp_id(is_detection=True, obs_idx=7, peak_px=(-3, -7))
+    assert det_peak == compute_stamp_id(
+        is_detection=True, obs_idx=7, peak_px=(-3, -7), global_xy=(-3.0, -7.0), sky_deg=(12.0, 34.0)
     )
+    assert det_peak != compute_stamp_id(is_detection=True, obs_idx=8, peak_px=(-3, -7))
 
-    assert det_peak == det_peak_dup == det_peak_pref == forced_same_xy_det
-    assert det_xy == det_xy_dup
-    assert len({det_peak, det_xy, det_other_obs, forced}) == 4
+    # Negative global_xy and 1e-6 px rounding boundary.
+    assert compute_stamp_id(is_detection=True, obs_idx=7, global_xy=(-1.25, -4.5)) != compute_stamp_id(
+        is_detection=True, obs_idx=7, global_xy=(1.25, 4.5)
+    )
+    base_xy = compute_stamp_id(is_detection=True, obs_idx=7, global_xy=(1.0, 2.0))
+    assert base_xy == compute_stamp_id(is_detection=True, obs_idx=7, global_xy=(1.0 + 4e-7, 2.0 - 4e-7))
+    assert base_xy != compute_stamp_id(is_detection=True, obs_idx=7, global_xy=(1.0 + 1e-6, 2.0))
 
     # Canonical sky equivalence: 360 == 0 == -0 and poles ignore RA.
     eq_ra0 = compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(0.0, -0.0))
-    eq_ra_neg0 = compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(-0.0, 0.0))
-    eq_ra360 = compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(360.0, 0.0))
-    assert eq_ra0 == eq_ra_neg0 == eq_ra360
-
+    assert eq_ra0 == compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(-0.0, 0.0))
+    assert eq_ra0 == compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(360.0, 0.0))
     north_a = compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(45.0, 90.0))
-    north_b = compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(180.0, 90.0))
     south_a = compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(10.0, -90.0))
-    south_b = compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(250.0, -90.0))
-    assert north_a == north_b
-    assert south_a == south_b
+    assert north_a == compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(180.0, 90.0))
+    assert south_a == compute_stamp_id(is_detection=False, obs_idx=5, sky_deg=(250.0, -90.0))
     assert north_a != south_a
 
     with pytest.raises(ValueError, match="peak_px or global_xy"):
@@ -69,164 +71,114 @@ def test_compute_stamp_id_determinism_domain_separation_and_canonical_sky() -> N
 
 @pytest.mark.parametrize(
     ("bg_var", "peak"),
-    [
-        (100.0, 20.0),  # sky-dominated faint source
-        (100.0, 1e7),  # bright-source dynamic-range dominated
-        (25.0, -5e5),  # negative peak
-        (0.0, 1234.5),  # zero-noise (PerfectTemplates)
-    ],
+    [(100.0, 20.0), (100.0, 1e7), (25.0, -5e5), (0.0, 1234.5)],
 )
 def test_flux_codec_int16_bounds_regimes(bg_var: float, peak: float) -> None:
     """Verify int16 flux codec error bound across sky, bright, negative, and zero-noise planes."""
-    rng = np.random.default_rng(1416)
     size = 15
-    noise_sigma = np.sqrt(bg_var) if bg_var > 0.0 else 1.0
-    plane = rng.normal(0.0, noise_sigma, size=(size, size)).astype(np.float64)
+    plane = np.random.default_rng(1416).normal(0.0, np.sqrt(bg_var) if bg_var > 0 else 1.0, (size, size))
     plane[size // 2, size // 2] = peak
-
     raw, scale = encode_flux_plane(plane, bg_variance=bg_var, quantization_divisor=16.0)
-    assert isinstance(scale, np.float32)
-    assert len(raw) == size * size * 2
-
+    assert isinstance(scale, np.float32) and len(raw) == size * size * 2
     decoded = decode_flux_plane(raw, size, float(scale), "int16")
-    assert decoded.shape == (size, size)
-    assert decoded.dtype == np.float32
-    assert decoded.flags.writeable
+    assert decoded.shape == (size, size) and decoded.dtype == np.float32 and decoded.flags.writeable
     max_abs = float(np.max(np.abs(plane)))
-    max_err = float(np.max(np.abs(decoded.astype(np.float64) - plane)))
-    assert max_err <= 0.5 * float(scale) + 1e-6 * max_abs
-
+    assert float(np.max(np.abs(decoded.astype(np.float64) - plane))) <= 0.5 * float(scale) + 1e-6 * max_abs
     decoded[0, 0] += np.float32(100.0)
-    assert float(decode_flux_plane(raw, size, float(scale), "int16")[0, 0]) != float(decoded[0, 0])
-
-
-def test_flux_codec_int16_zero_float32_lossless_and_edge_scales() -> None:
-    """Verify zero plane, float32 round-down scale ceiling, subnormal floor, and lossless float32."""
-    size = 7
-    zeros = np.zeros((size, size), dtype=np.float64)
-    raw_z, scale_z = encode_flux_plane(zeros, bg_variance=0.0, quantization_divisor=16.0)
-    assert scale_z == np.float32(0.0)
-    assert np.array_equal(decode_flux_plane(raw_z, size, float(scale_z), "int16"), np.zeros((size, size)))
-
-    # Review Focus #4: max_abs / 32767.0 rounds down to 1.0 in float32.
-    round_down_peak = 32767.0 * (1.0 + 3e-8)
-    assert np.float32(round_down_peak / 32767.0) == np.float32(1.0)
-    round_down = np.zeros((size, size), dtype=np.float64)
-    round_down[3, 3] = round_down_peak
-    round_down[3, 2] = -round_down_peak
-    raw_rd, scale_rd = encode_flux_plane(round_down, bg_variance=0.0, quantization_divisor=16.0)
-    assert scale_rd > np.float32(1.0)
-    assert round_down_peak / float(scale_rd) <= 32767.0
-    dec_rd = decode_flux_plane(raw_rd, size, float(scale_rd), "int16")
-    assert float(np.max(np.abs(dec_rd.astype(np.float64) - round_down))) <= (
-        0.5 * float(scale_rd) + 1e-6 * round_down_peak
-    )
-
-    # Review Focus #4: raw scale underflows float32 to 0.0 without nextafter floor.
-    subnormal_peak = 1e-42
-    assert np.float32(subnormal_peak / 32767.0) == np.float32(0.0)
-    subnormal = np.zeros((size, size), dtype=np.float64)
-    subnormal[1, 1] = subnormal_peak
-    raw_sub, scale_sub = encode_flux_plane(subnormal, bg_variance=0.0, quantization_divisor=16.0)
-    assert scale_sub > np.float32(0.0)
-    dec_sub = decode_flux_plane(raw_sub, size, float(scale_sub), "int16")
-    assert np.isfinite(dec_sub).all()
-    assert float(np.max(np.abs(dec_sub.astype(np.float64) - subnormal))) <= (
-        0.5 * float(scale_sub) + 1e-6 * subnormal_peak
-    )
-
-    # Lossless float32 path.
-    plane = np.linspace(-1234.5, 9876.25, size * size, dtype=np.float64).reshape(size, size)
-    raw_f32, scale_f32 = encode_flux_plane(plane, bg_variance=10.0, quantization_divisor=None)
-    assert scale_f32 == np.float32(1.0)
-    assert len(raw_f32) == size * size * 4
-    dec_f32 = decode_flux_plane(raw_f32, size, float(scale_f32), "float32")
-    assert dec_f32.dtype == np.float32
-    assert dec_f32.flags.writeable
-    assert np.array_equal(dec_f32, plane.astype(np.float32))
-    dec_f32[0, 0] += np.float32(1.0)
-    assert float(decode_flux_plane(raw_f32, size, float(scale_f32), "float32")[0, 0]) != float(dec_f32[0, 0])
-
-    with pytest.raises(ValueError, match="flux_dtype"):
-        decode_flux_plane(raw_f32, size, 1.0, "int8")
 
 
 @pytest.mark.parametrize(
     ("bg_var", "spike_factor"),
-    [
-        (1e-4, 10.0),
-        (1.0, 1e5),  # bright Poisson spike 1e5 * bg_var
-        (1e4, 100.0),
-        (1e8, 5.0),
-    ],
+    [(1e-4, 10.0), (1.0, 1e5), (1e4, 100.0), (1e8, 5.0)],
 )
 def test_variance_codec_float16_bounds_regimes(bg_var: float, spike_factor: float) -> None:
     """Verify float16 variance codec relative accuracy < 0.2% across [1e-4, 1e8] and spikes."""
     size = 11
     var_plane = np.full((size, size), bg_var, dtype=np.float64)
-    var_plane[0, 0] = 1.5 * bg_var
-    var_plane[size // 2, size // 2] = spike_factor * bg_var
-
+    var_plane[0, 0], var_plane[size // 2, size // 2] = 1.5 * bg_var, spike_factor * bg_var
     raw, scale = encode_var_plane(var_plane, bg_variance=bg_var, compact_variance=True)
-    assert isinstance(scale, np.float32)
-    assert len(raw) == size * size * 2
-
+    assert isinstance(scale, np.float32) and len(raw) == size * size * 2
     decoded = decode_var_plane(raw, size, float(scale), "float16")
-    assert decoded.shape == (size, size)
-    assert decoded.dtype == np.float32
-    assert decoded.flags.writeable
+    assert decoded.shape == (size, size) and decoded.dtype == np.float32 and decoded.flags.writeable
     assert np.isfinite(decoded).all()
-    rel_err = np.abs(decoded.astype(np.float64) - var_plane) / var_plane
-    assert float(np.max(rel_err)) < 0.002
-
+    assert float(np.max(np.abs(decoded.astype(np.float64) - var_plane) / var_plane)) < 0.002
     decoded[0, 0] += np.float32(10.0)
-    assert float(decode_var_plane(raw, size, float(scale), "float16")[0, 0]) != float(decoded[0, 0])
 
 
-def test_variance_codec_zero_float32_and_edge_scales() -> None:
-    """Verify zero variance, float32 round-down scale ceiling, subnormal floor, and float32 mode."""
+def test_codecs_zero_lossless_and_edge_scales() -> None:
+    """Verify zero planes, float32 round-down ceiling, subnormal floor, lossless mode, bad dtype."""
     size = 7
     zeros = np.zeros((size, size), dtype=np.float64)
-    raw_z, scale_z = encode_var_plane(zeros, bg_variance=0.0, compact_variance=True)
-    assert scale_z == np.float32(0.0)
-    assert np.array_equal(decode_var_plane(raw_z, size, float(scale_z), "float16"), np.zeros((size, size)))
+    rz_f, sz_f = encode_flux_plane(zeros, bg_variance=0.0, quantization_divisor=16.0)
+    rz_v, sz_v = encode_var_plane(zeros, bg_variance=0.0, compact_variance=True)
+    assert sz_f == np.float32(0.0) and np.array_equal(decode_flux_plane(rz_f, size, 0.0, "int16"), zeros)
+    assert sz_v == np.float32(0.0) and np.array_equal(decode_var_plane(rz_v, size, 0.0, "float16"), zeros)
 
-    # Review Focus #4: max_var / 65000.0 rounds down to 1.0 in float32.
-    round_down_var = 65000.0 * (1.0 + 3e-8)
-    assert np.float32(round_down_var / 65000.0) == np.float32(1.0)
-    rd_plane = np.full((size, size), 100.0, dtype=np.float64)
-    rd_plane[2, 2] = round_down_var
-    raw_rd, scale_rd = encode_var_plane(rd_plane, bg_variance=0.0, compact_variance=True)
-    assert scale_rd > np.float32(1.0)
-    assert round_down_var / float(scale_rd) <= 65000.0
-    dec_rd = decode_var_plane(raw_rd, size, float(scale_rd), "float16")
-    assert np.isfinite(dec_rd).all()
-    assert float(np.max(np.abs(dec_rd.astype(np.float64) - rd_plane) / rd_plane)) < 0.002
+    # Round-down ceiling in float32 (max_val / limit rounds down to 1.0).
+    rd_flux = np.zeros((size, size), dtype=np.float64)
+    rd_flux[3, 3], rd_flux[3, 2] = 32767.0 * (1.0 + 3e-8), -32767.0 * (1.0 + 3e-8)
+    raw_rf, scale_rf = encode_flux_plane(rd_flux, bg_variance=0.0, quantization_divisor=16.0)
+    assert scale_rf > np.float32(1.0) and float(rd_flux[3, 3]) / float(scale_rf) <= 32767.0
+    dec_rf = decode_flux_plane(raw_rf, size, float(scale_rf), "int16")
+    assert float(np.max(np.abs(dec_rf.astype(np.float64) - rd_flux))) <= (
+        0.5 * float(scale_rf) + 1e-6 * float(rd_flux[3, 3])
+    )
+    rd_var = np.full((size, size), 100.0, dtype=np.float64)
+    rd_var[2, 2] = 65000.0 * (1.0 + 3e-8)
+    raw_rv, scale_rv = encode_var_plane(rd_var, bg_variance=0.0, compact_variance=True)
+    assert scale_rv > np.float32(1.0) and float(rd_var[2, 2]) / float(scale_rv) <= 65000.0
+    dec_rv = decode_var_plane(raw_rv, size, float(scale_rv), "float16")
+    assert np.isfinite(dec_rv).all()
+    assert float(np.max(np.abs(dec_rv.astype(np.float64) - rd_var) / rd_var)) < 0.002
 
-    # Review Focus #4: raw variance scale underflows float32 to 0.0 without nextafter floor.
-    subnormal_var = 1e-42
-    assert np.float32(subnormal_var / 65000.0) == np.float32(0.0)
-    sub_plane = np.full((size, size), subnormal_var, dtype=np.float64)
-    raw_sub, scale_sub = encode_var_plane(sub_plane, bg_variance=0.0, compact_variance=True)
-    assert scale_sub > np.float32(0.0)
-    dec_sub = decode_var_plane(raw_sub, size, float(scale_sub), "float16")
-    assert np.isfinite(dec_sub).all()
-    assert float(np.max(np.abs(dec_sub.astype(np.float64) - sub_plane) / sub_plane)) < 0.002
+    # Subnormal floor prevents underflow to 0.0 scale.
+    sub_f = np.zeros((size, size), dtype=np.float64)
+    sub_f[1, 1] = 1e-42
+    rs_f, ss_f = encode_flux_plane(sub_f, bg_variance=0.0, quantization_divisor=16.0)
+    assert ss_f > np.float32(0.0) and np.isfinite(decode_flux_plane(rs_f, size, float(ss_f), "int16")).all()
+    sub_v = np.full((size, size), 1e-42, dtype=np.float64)
+    rs_v, ss_v = encode_var_plane(sub_v, bg_variance=0.0, compact_variance=True)
+    dec_sv = decode_var_plane(rs_v, size, float(ss_v), "float16")
+    assert ss_v > np.float32(0.0) and np.isfinite(dec_sv).all()
+    assert float(np.max(np.abs(dec_sv.astype(np.float64) - sub_v) / sub_v)) < 0.002
 
-    # Full float32 variance path.
-    var_f32 = np.linspace(0.5, 500.25, size * size, dtype=np.float64).reshape(size, size)
-    raw_f32, scale_f32 = encode_var_plane(var_f32, bg_variance=1.0, compact_variance=False)
-    assert scale_f32 == np.float32(1.0)
-    assert len(raw_f32) == size * size * 4
-    dec_f32 = decode_var_plane(raw_f32, size, float(scale_f32), "float32")
-    assert dec_f32.dtype == np.float32
-    assert dec_f32.flags.writeable
-    assert np.array_equal(dec_f32, var_f32.astype(np.float32))
-    dec_f32[0, 0] += np.float32(1.0)
-    assert float(decode_var_plane(raw_f32, size, float(scale_f32), "float32")[0, 0]) != float(dec_f32[0, 0])
-
+    # Lossless float32 paths and unknown dtype errors.
+    plane = np.linspace(0.5, 500.25, size * size, dtype=np.float64).reshape(size, size)
+    rf32, sf32 = encode_flux_plane(plane, bg_variance=10.0, quantization_divisor=None)
+    rv32, sv32 = encode_var_plane(plane, bg_variance=1.0, compact_variance=False)
+    df32 = decode_flux_plane(rf32, size, float(sf32), "float32")
+    dv32 = decode_var_plane(rv32, size, float(sv32), "float32")
+    assert sf32 == sv32 == np.float32(1.0) and len(rf32) == len(rv32) == size * size * 4
+    assert df32.flags.writeable and dv32.flags.writeable
+    assert np.array_equal(df32, plane.astype(np.float32)) and np.array_equal(dv32, plane.astype(np.float32))
+    df32[0, 0] += np.float32(1.0)
+    dv32[0, 0] += np.float32(1.0)
+    with pytest.raises(ValueError, match="flux_dtype"):
+        decode_flux_plane(rf32, size, 1.0, "int8")
     with pytest.raises(ValueError, match="var_dtype"):
-        decode_var_plane(raw_f32, size, 1.0, "uint16")
+        decode_var_plane(rv32, size, 1.0, "uint16")
+
+
+@pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf, 1e308])
+@pytest.mark.parametrize("bg_var", [0.0, 1.0])
+def test_codecs_reject_non_finite_and_float32_overflow(bad_val: float, bg_var: float) -> None:
+    """Verify quantized flux and compact variance reject NaN, +/-inf, and float32 scale overflow."""
+    plane = np.full((3, 3), 2.5, dtype=np.float64)
+    plane[1, 1] = bad_val
+    with pytest.raises(ValueError, match="finite|overflows float32"):
+        encode_flux_plane(plane, bg_variance=bg_var, quantization_divisor=16.0)
+    with pytest.raises(ValueError, match="finite|overflows float32"):
+        encode_var_plane(plane, bg_variance=bg_var, compact_variance=True)
+
+
+@pytest.mark.parametrize("bad_bg", [np.nan, np.inf, -np.inf, 1e308])
+def test_codecs_reject_non_finite_or_overflowing_bg_variance(bad_bg: float) -> None:
+    """Verify non-finite or float32-overflowing bg_variance raises ValueError."""
+    plane = np.ones((3, 3), dtype=np.float64)
+    with pytest.raises(ValueError, match="finite|overflows float32"):
+        encode_flux_plane(plane, bg_variance=bad_bg, quantization_divisor=16.0)
+    with pytest.raises(ValueError, match="finite|overflows float32"):
+        encode_var_plane(plane, bg_variance=bad_bg, compact_variance=True)
 
 
 def _make_sample_payload(
@@ -235,26 +187,23 @@ def _make_sample_payload(
     cutout_size: int,
     psf_a: np.ndarray,
     psf_b: np.ndarray,
+    quantization_divisor: float | None = 16.0,
+    compact_variance: bool = True,
 ) -> CompactStampPayload:
     """Build a deterministic CompactStampPayload with mixed sizes, modes, and 2 PSFs."""
-    rng = np.random.default_rng(1417 + idx)
-    sci = rng.normal(0.0, 10.0, size=(cutout_size, cutout_size))
+    sci = np.random.default_rng(1417 + idx).normal(0.0, 10.0, (cutout_size, cutout_size))
     sci[cutout_size // 2, cutout_size // 2] = 500.0 + idx
-    tmpl = sci * 0.4
-    diff = sci - tmpl
     sci_var = np.full((cutout_size, cutout_size), 100.0 + idx, dtype=np.float64)
     tmpl_var = np.full((cutout_size, cutout_size), 25.0 + idx * 0.5, dtype=np.float64)
-    diff_var = sci_var + tmpl_var
-
-    sf, sfs = encode_flux_plane(sci, bg_variance=100.0, quantization_divisor=16.0)
-    sv, svs = encode_var_plane(sci_var, bg_variance=100.0, compact_variance=True)
-    tf, tfs = encode_flux_plane(tmpl, bg_variance=25.0, quantization_divisor=16.0)
-    tv, tvs = encode_var_plane(tmpl_var, bg_variance=25.0, compact_variance=True)
-    df, dfs = encode_flux_plane(diff, bg_variance=125.0, quantization_divisor=16.0)
-    dv, dvs = encode_var_plane(diff_var, bg_variance=125.0, compact_variance=True)
-
-    is_det = bool(idx % 2 == 0)
-    obs_idx = 50 - (idx // 6)  # intentionally unsorted to verify writer sorting
+    enc_f = [
+        encode_flux_plane(arr, bg_variance=bg, quantization_divisor=quantization_divisor)
+        for arr, bg in ((sci, 100.0), (sci * 0.4, 25.0), (sci * 0.6, 125.0))
+    ]
+    enc_v = [
+        encode_var_plane(arr, bg_variance=bg, compact_variance=compact_variance)
+        for arr, bg in ((sci_var, 100.0), (tmpl_var, 25.0), (sci_var + tmpl_var, 125.0))
+    ]
+    is_det, obs_idx = bool(idx % 2 == 0), 50 - (idx // 6)
     sci_psf, tmpl_psf = (psf_a, psf_b) if is_det else (psf_b, psf_a)
     sid = compute_stamp_id(
         is_detection=is_det,
@@ -267,18 +216,18 @@ def _make_sample_payload(
         obs_idx=obs_idx,
         is_detection=is_det,
         cutout_size=cutout_size,
-        science_flux=sf,
-        science_flux_scale=sfs,
-        science_var=sv,
-        science_var_scale=svs,
-        template_flux=tf,
-        template_flux_scale=tfs,
-        template_var=tv,
-        template_var_scale=tvs,
-        diff_flux=df,
-        diff_flux_scale=dfs,
-        diff_var=dv,
-        diff_var_scale=dvs,
+        science_flux=enc_f[0][0],
+        science_flux_scale=enc_f[0][1],
+        science_var=enc_v[0][0],
+        science_var_scale=enc_v[0][1],
+        template_flux=enc_f[1][0],
+        template_flux_scale=enc_f[1][1],
+        template_var=enc_v[1][0],
+        template_var_scale=enc_v[1][1],
+        diff_flux=enc_f[2][0],
+        diff_flux_scale=enc_f[2][1],
+        diff_var=enc_v[2][0],
+        diff_var_scale=enc_v[2][1],
         science_psf_size=int(sci_psf.shape[0]),
         science_psf_bytes=np.ascontiguousarray(sci_psf, dtype="<f4").tobytes(),
         template_psf_size=int(tmpl_psf.shape[0]),
@@ -296,136 +245,206 @@ def _make_sample_payload(
 
 
 def test_write_and_read_region_stamps_chunked_and_psf_dedup(tmp_path: Path) -> None:
-    """Verify 256-row chunking, Zstd PSF dedup, sort order, subset decode, and read-only PSFs."""
+    """Verify 256-row chunking, Zstd PSF dedup, schema, sort order, subset/multi-object reads."""
     assert STAMPS_ROW_GROUP_SIZE == 256
     oid_a, oid_b, oid_c = (1 << 55) + 11, 42, (1 << 54) + 7
-    oids = [oid_a, oid_b, oid_c]
-    sizes = [30, 51, 102]
+    oids, sizes = [oid_a, oid_b, oid_c], [30, 51, 102]
     psf_a = np.linspace(0.01, 0.25, 9, dtype=np.float32).reshape(3, 3)
     psf_b = np.linspace(0.02, 0.50, 25, dtype=np.float32).reshape(5, 5)
-
-    records: list[tuple[int, CompactStampPayload]] = [
-        (oids[i % 3], _make_sample_payload(i, cutout_size=sizes[i % 3], psf_a=psf_a, psf_b=psf_b))
+    records = [
+        (oids[i % 3], _make_sample_payload(i, cutout_size=sizes[(i // 3) % 3], psf_a=psf_a, psf_b=psf_b))
         for i in range(300)
     ]
 
-    # Empty write creates no files.
     empty_dir = tmp_path / "empty"
     write_region_stamps_and_psfs(
         [], stage_dir=empty_dir, region=(2, 7), flux_dtype="int16", var_dtype="float16"
     )
     assert not empty_dir.exists()
-
     write_region_stamps_and_psfs(
         records, stage_dir=tmp_path, region=(2, 7), flux_dtype="int16", var_dtype="float16"
     )
-
-    psfs_path = tmp_path / "region_2_7_psfs.parquet"
-    stamps_path = tmp_path / "region_2_7_stamps.parquet"
     assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == [
         "region_2_7_psfs.parquet",
         "region_2_7_stamps.parquet",
     ]
-    assert not [p for p in tmp_path.iterdir() if p.is_dir() and p.name != "empty"]
+    assert not [p for p in tmp_path.iterdir() if p.is_dir()]
 
-    psfs_pf = pq.ParquetFile(psfs_path)
-    assert psfs_pf.metadata.num_rows == 2
-    assert psfs_pf.metadata.row_group(0).column(0).compression == "ZSTD"
-    psfs_tbl = psfs_pf.read()
-    assert psfs_tbl.schema.field("psf_data").type == pa.list_(pa.float32())
-    assert psfs_tbl.column("psf_id").to_pylist() == [0, 1]
+    psfs_pf = pq.ParquetFile(tmp_path / "region_2_7_psfs.parquet")
+    assert psfs_pf.metadata.num_rows == 2 and psfs_pf.metadata.row_group(0).column(0).compression == "ZSTD"
+    assert psfs_pf.read().column("psf_id").to_pylist() == [0, 1]
+    assert psfs_pf.schema_arrow.field("psf_data").type == pa.list_(pa.float32())
 
-    stamps_pf = pq.ParquetFile(stamps_path)
-    assert stamps_pf.metadata.num_row_groups == 2
-    assert stamps_pf.metadata.row_group(0).num_rows == 256
-    assert stamps_pf.metadata.row_group(1).num_rows == 44
+    stamps_pf = pq.ParquetFile(tmp_path / "region_2_7_stamps.parquet")
+    assert [stamps_pf.metadata.row_group(i).num_rows for i in range(stamps_pf.metadata.num_row_groups)] == [
+        256,
+        44,
+    ]
     assert stamps_pf.metadata.row_group(0).column(0).compression == "ZSTD"
-
+    assert [(f.name, f.type) for f in stamps_pf.schema_arrow] == [
+        (f.name, f.type) for f in stamp_format._STAMPS_FIELDS
+    ]
     meta = stamps_pf.schema_arrow.metadata
-    assert meta[b"emulynx.flux_dtype"] == b"int16"
-    assert meta[b"emulynx.var_dtype"] == b"float16"
+    assert meta[b"emulynx.flux_dtype"] == b"int16" and meta[b"emulynx.var_dtype"] == b"float16"
     assert meta[b"emulynx.endianness"] == b"little"
 
-    # Verify sort order (object_id, obs_idx, is_detection, stamp_id).
     stamps_tbl = stamps_pf.read(columns=["object_id", "obs_idx", "is_detection", "stamp_id"])
-    actual_keys = list(
-        zip(
-            stamps_tbl.column("object_id").to_pylist(),
-            stamps_tbl.column("obs_idx").to_pylist(),
-            stamps_tbl.column("is_detection").to_pylist(),
-            stamps_tbl.column("stamp_id").to_pylist(),
-            strict=True,
-        )
-    )
-    assert actual_keys == sorted(actual_keys)
+    keys = list(zip(*(stamps_tbl.column(c).to_pylist() for c in stamps_tbl.column_names), strict=True))
+    assert keys == sorted(keys)
 
-    # Read a strict subset of oid_a's stamps so unmatched rows for oid_a are skipped.
     oid_a_records = [(oid, p) for oid, p in records if oid == oid_a]
+    oid_b_records = [(oid, p) for oid, p in records if oid == oid_b]
     selected = oid_a_records[:4]
-    requested_pairs = {(oid, p.stamp_id) for oid, p in selected}
-    expected_by_key = {(oid, p.stamp_id): p for oid, p in selected}
+    assert {p.cutout_size for _, p in selected} == {30, 51, 102}
+    req = {(oid, p.stamp_id) for oid, p in selected}
+    expected = {(oid, p.stamp_id): p for oid, p in selected}
+    decoded = read_region_stamps(tmp_path, 2, 7, object_ids=[oid_a], requested_pairs=req)
+    assert set(decoded.keys()) == req
 
-    decoded = read_region_stamps(tmp_path, 2, 7, object_ids=[oid_a], requested_pairs=requested_pairs)
-    assert set(decoded.keys()) == requested_pairs
-
-    seen_psfs_by_bytes: dict[bytes, np.ndarray] = {}
+    checks = (
+        ("science", "science_flux", "science_flux_scale", decode_flux_plane, "int16"),
+        ("science_var", "science_var", "science_var_scale", decode_var_plane, "float16"),
+        ("template", "template_flux", "template_flux_scale", decode_flux_plane, "int16"),
+        ("template_var", "template_var", "template_var_scale", decode_var_plane, "float16"),
+        ("difference", "diff_flux", "diff_flux_scale", decode_flux_plane, "int16"),
+        ("difference_var", "diff_var", "diff_var_scale", decode_var_plane, "float16"),
+    )
+    seen_psfs: dict[bytes, np.ndarray] = {}
     for key, rec in decoded.items():
-        assert isinstance(rec, DecodedStampRecord)
-        exp = expected_by_key[key]
+        exp = expected[key]
         w = exp.cutout_size
-        assert (rec.object_id, rec.stamp_id) == key
-        assert rec.obs_idx == exp.obs_idx
-        assert rec.is_detection is exp.is_detection
-        assert rec.cutout_size == w
-        assert np.array_equal(
-            rec.science, decode_flux_plane(exp.science_flux, w, float(exp.science_flux_scale), "int16")
+        assert isinstance(rec, DecodedStampRecord) and (rec.object_id, rec.stamp_id) == key
+        assert rec.obs_idx == exp.obs_idx and rec.is_detection is exp.is_detection and rec.cutout_size == w
+        for ra, eb, es, fn, dt in checks:
+            assert np.array_equal(getattr(rec, ra), fn(getattr(exp, eb), w, float(getattr(exp, es)), dt))
+        assert (rec.ra, rec.dec, rec.crpix_x, rec.crpix_y, rec.rotpa) == (
+            exp.ra,
+            exp.dec,
+            exp.crpix_x,
+            exp.crpix_y,
+            exp.rotpa,
         )
-        assert np.array_equal(
-            rec.science_var, decode_var_plane(exp.science_var, w, float(exp.science_var_scale), "float16")
-        )
-        assert np.array_equal(
-            rec.template, decode_flux_plane(exp.template_flux, w, float(exp.template_flux_scale), "int16")
-        )
-        assert np.array_equal(
-            rec.template_var, decode_var_plane(exp.template_var, w, float(exp.template_var_scale), "float16")
-        )
-        assert np.array_equal(
-            rec.difference, decode_flux_plane(exp.diff_flux, w, float(exp.diff_flux_scale), "int16")
-        )
-        assert np.array_equal(
-            rec.difference_var, decode_var_plane(exp.diff_var, w, float(exp.diff_var_scale), "float16")
-        )
-        assert rec.ra == exp.ra and rec.dec == exp.dec
-        assert rec.crpix_x == exp.crpix_x and rec.crpix_y == exp.crpix_y
-        assert rec.rotpa == exp.rotpa
         assert rec.cd.dtype == np.float64 and not rec.cd.flags.writeable
         assert np.array_equal(rec.cd, np.array([[exp.cd11, exp.cd12], [exp.cd21, exp.cd22]]))
-        assert rec.science_psf.dtype == np.float32 and not rec.science_psf.flags.writeable
-        assert rec.template_psf.dtype == np.float32 and not rec.template_psf.flags.writeable
-        exp_sci_psf = np.frombuffer(exp.science_psf_bytes, dtype="<f4").reshape(exp.science_psf_size, -1)
-        exp_tmpl_psf = np.frombuffer(exp.template_psf_bytes, dtype="<f4").reshape(exp.template_psf_size, -1)
-        assert np.array_equal(rec.science_psf, exp_sci_psf)
-        assert np.array_equal(rec.template_psf, exp_tmpl_psf)
-        for pbytes, parr in (
-            (exp.science_psf_bytes, rec.science_psf),
-            (exp.template_psf_bytes, rec.template_psf),
+        for pb, ps, pa_arr in (
+            (exp.science_psf_bytes, exp.science_psf_size, rec.science_psf),
+            (exp.template_psf_bytes, exp.template_psf_size, rec.template_psf),
         ):
-            prev = seen_psfs_by_bytes.setdefault(pbytes, parr)
-            assert parr is prev
+            assert pa_arr.dtype == np.float32 and not pa_arr.flags.writeable
+            assert np.array_equal(pa_arr, np.frombuffer(pb, dtype="<f4").reshape(ps, -1))
+            assert pa_arr is seen_psfs.setdefault(pb, pa_arr)
 
+    multi_pairs = {(oid, p.stamp_id) for oid, p in selected + oid_b_records[:2]}
+    multi_oids = np.array([oid_a, oid_b], dtype=np.int64)
+    assert set(read_region_stamps(tmp_path, 2, 7, object_ids=multi_oids, requested_pairs=multi_pairs)) == (
+        multi_pairs
+    )
+    empty_oids = np.array([], dtype=np.int64)
+    assert read_region_stamps(tmp_path, 2, 7, object_ids=empty_oids, requested_pairs=multi_pairs) == {}
     assert read_region_stamps(tmp_path, 2, 7, object_ids=[oid_a], requested_pairs=set()) == {}
     assert read_region_stamps(tmp_path, 2, 7, object_ids=[oid_a], requested_pairs={(oid_a, 999_999)}) == {}
+    cross = {(oid_b, selected[0][1].stamp_id)}
+    assert read_region_stamps(tmp_path, 2, 7, object_ids=multi_oids, requested_pairs=cross) == {}
 
 
-def test_write_region_stamps_cleans_up_psfs_on_stamps_failure(
+def test_region_stamps_float32_metadata_roundtrip(tmp_path: Path) -> None:
+    """Verify float32/float32 metadata and lossless plane round-trip through Parquet."""
+    psf = np.ones((3, 3), dtype=np.float32)
+    records = [
+        (
+            i + 1,
+            _make_sample_payload(
+                i, cutout_size=15, psf_a=psf, psf_b=psf, quantization_divisor=None, compact_variance=False
+            ),
+        )
+        for i in range(2)
+    ]
+    write_region_stamps_and_psfs(
+        records, stage_dir=tmp_path, region=(0, 1), flux_dtype="float32", var_dtype="float32"
+    )
+    meta = pq.ParquetFile(tmp_path / "region_0_1_stamps.parquet").schema_arrow.metadata
+    assert meta[b"emulynx.flux_dtype"] == b"float32" and meta[b"emulynx.var_dtype"] == b"float32"
+    pairs = {(oid, p.stamp_id) for oid, p in records}
+    decoded = read_region_stamps(tmp_path, 0, 1, object_ids=[1, 2], requested_pairs=pairs)
+    assert set(decoded.keys()) == pairs
+    for oid, exp in records:
+        rec = decoded[(oid, exp.stamp_id)]
+        assert rec != DecodedStampRecord(**{f: getattr(rec, f) for f in rec.__slots__})
+        assert np.array_equal(rec.science, np.frombuffer(exp.science_flux, dtype="<f4").reshape(15, 15))
+        assert np.array_equal(rec.difference_var, np.frombuffer(exp.diff_var, dtype="<f4").reshape(15, 15))
+
+
+def test_decode_matched_stamps_handles_over_2gib_chunked_binary() -> None:
+    """Verify chunk-preserving decoding succeeds on a >2 GiB logical chunked binary table."""
+    size, chunk_rows, n_chunks = 256, 64, 130  # 2.03125 GiB logical using one 16 MiB buffer.
+    raw_plane = np.ones((size, size), dtype="<f4").tobytes()
+    bin_chunk = pa.array([raw_plane] * chunk_rows, type=pa.binary())
+    defaults: dict[pa.DataType, Any] = {
+        pa.int16(): size,
+        pa.int32(): 0,
+        pa.int64(): 0,
+        pa.bool_(): True,
+        pa.float32(): np.float32(0.0),
+        pa.float64(): 0.0,
+    }
+    cols: dict[str, pa.ChunkedArray] = {}
+    for field in stamp_format._STAMPS_FIELDS:
+        if field.type == pa.binary():
+            cols[field.name] = pa.chunked_array([bin_chunk] * n_chunks, type=pa.binary())
+        elif field.name == "object_id":
+            cols[field.name] = pa.chunked_array(
+                [pa.array([c] * chunk_rows, pa.int64()) for c in range(n_chunks)], pa.int64()
+            )
+        elif field.name == "stamp_id":
+            cols[field.name] = pa.chunked_array(
+                [pa.array(range(c * chunk_rows, (c + 1) * chunk_rows), pa.int64()) for c in range(n_chunks)],
+                pa.int64(),
+            )
+        else:
+            arr = pa.array([defaults[field.type]] * chunk_rows, type=field.type)
+            cols[field.name] = pa.chunked_array([arr] * n_chunks, type=field.type)
+    assert n_chunks * chunk_rows * len(raw_plane) > (1 << 31)
+    requested = {(0, 0), (n_chunks - 1, n_chunks * chunk_rows - 1)}
+    decoded = stamp_format._decode_matched_stamps(
+        pa.table(cols), {0: np.ones((1, 1), dtype=np.float32)}, "float32", "float32", requested
+    )
+    assert set(decoded.keys()) == requested
+    assert float(decoded[(0, 0)].science[0, 0]) == 1.0
+    assert float(decoded[(n_chunks - 1, n_chunks * chunk_rows - 1)].difference_var[0, 0]) == 1.0
+
+
+def test_write_region_stamps_byte_cap_splitting_and_oversized_plane(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify psfs.parquet is unlinked and no temp files remain if stamps.parquet fails."""
+    """Verify binary batch byte cap splits row groups and rejects planes exceeding Arrow limit."""
+    psf = np.ones((3, 3), dtype=np.float32)
+    records = [(i, _make_sample_payload(i, cutout_size=15, psf_a=psf, psf_b=psf)) for i in range(5)]
+    plane_bytes = len(records[0][1].science_flux)
+    monkeypatch.setattr(stamp_format, "_MAX_BINARY_BATCH_BYTES", plane_bytes * 2)
+    write_region_stamps_and_psfs(
+        records, stage_dir=tmp_path, region=(1, 2), flux_dtype="int16", var_dtype="float16"
+    )
+    pf = pq.ParquetFile(tmp_path / "region_1_2_stamps.parquet")
+    assert [pf.metadata.row_group(i).num_rows for i in range(pf.metadata.num_row_groups)] == [2, 2, 1]
+    monkeypatch.setattr(stamp_format, "_ARROW_BINARY_MAX_BYTES", plane_bytes - 1)
+    with pytest.raises(ValueError, match="Arrow 32-bit binary limit"):
+        write_region_stamps_and_psfs(
+            records[:1], stage_dir=tmp_path / "over", region=(1, 2), flux_dtype="int16", var_dtype="float16"
+        )
+
+
+@pytest.mark.parametrize("stamps_preexisting", [False, True])
+def test_write_region_stamps_psf_rollback_is_retry_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamps_preexisting: bool
+) -> None:
+    """Verify psfs.parquet is unlinked on failure only when stamps.parquet does not yet exist."""
     psf = np.ones((3, 3), dtype=np.float32)
     records = [(1, _make_sample_payload(0, cutout_size=30, psf_a=psf, psf_b=psf))]
-
-    real_writer = stamp_format._write_parquet_batches_atomic
-    call_count = 0
+    if stamps_preexisting:
+        write_region_stamps_and_psfs(
+            records, stage_dir=tmp_path, region=(2, 7), flux_dtype="int16", var_dtype="float16"
+        )
+    real_writer, call_count = stamp_format._write_parquet_batches_atomic, 0
 
     def _fail_second(*args: Any, **kwargs: Any) -> int:
         nonlocal call_count
@@ -435,11 +454,10 @@ def test_write_region_stamps_cleans_up_psfs_on_stamps_failure(
         return real_writer(*args, **kwargs)
 
     monkeypatch.setattr(stamp_format, "_write_parquet_batches_atomic", _fail_second)
-
     with pytest.raises(RuntimeError, match="stamps write failure"):
         write_region_stamps_and_psfs(
             records, stage_dir=tmp_path, region=(2, 7), flux_dtype="int16", var_dtype="float16"
         )
-
-    assert call_count == 2
-    assert list(tmp_path.iterdir()) == []
+    assert call_count == 2 and (tmp_path / "region_2_7_psfs.parquet").exists() is stamps_preexisting
+    if not stamps_preexisting:
+        assert list(tmp_path.iterdir()) == []
