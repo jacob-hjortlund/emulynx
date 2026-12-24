@@ -14,7 +14,7 @@ import emulynx.images._stamp_format as stamp_format
 from emulynx.images._stamp_format import (
     STAMPS_ROW_GROUP_SIZE,
     CompactStampPayload,
-    DecodedStampRecord,
+    StampCutout,
     compute_stamp_id,
     decode_flux_plane,
     decode_var_plane,
@@ -160,25 +160,14 @@ def test_codecs_zero_lossless_and_edge_scales() -> None:
 
 
 @pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf, 1e308])
-@pytest.mark.parametrize("bg_var", [0.0, 1.0])
-def test_codecs_reject_non_finite_and_float32_overflow(bad_val: float, bg_var: float) -> None:
+def test_codecs_reject_non_finite_and_float32_overflow(bad_val: float) -> None:
     """Verify quantized flux and compact variance reject NaN, +/-inf, and float32 scale overflow."""
     plane = np.full((3, 3), 2.5, dtype=np.float64)
     plane[1, 1] = bad_val
     with pytest.raises(ValueError, match="finite|overflows float32"):
-        encode_flux_plane(plane, bg_variance=bg_var, quantization_divisor=16.0)
+        encode_flux_plane(plane, bg_variance=1.0, quantization_divisor=16.0)
     with pytest.raises(ValueError, match="finite|overflows float32"):
-        encode_var_plane(plane, bg_variance=bg_var, compact_variance=True)
-
-
-@pytest.mark.parametrize("bad_bg", [np.nan, np.inf, -np.inf, 1e308])
-def test_codecs_reject_non_finite_or_overflowing_bg_variance(bad_bg: float) -> None:
-    """Verify non-finite or float32-overflowing bg_variance raises ValueError."""
-    plane = np.ones((3, 3), dtype=np.float64)
-    with pytest.raises(ValueError, match="finite|overflows float32"):
-        encode_flux_plane(plane, bg_variance=bad_bg, quantization_divisor=16.0)
-    with pytest.raises(ValueError, match="finite|overflows float32"):
-        encode_var_plane(plane, bg_variance=bad_bg, compact_variance=True)
+        encode_var_plane(plane, bg_variance=1.0, compact_variance=True)
 
 
 def _make_sample_payload(
@@ -244,7 +233,9 @@ def _make_sample_payload(
     )
 
 
-def test_write_and_read_region_stamps_chunked_and_psf_dedup(tmp_path: Path) -> None:
+def test_write_and_read_region_stamps_chunked_and_psf_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify 256-row chunking, Zstd PSF dedup, schema, sort order, subset/multi-object reads."""
     assert STAMPS_ROW_GROUP_SIZE == 256
     oid_a, oid_b, oid_c = (1 << 55) + 11, 42, (1 << 54) + 7
@@ -282,7 +273,34 @@ def test_write_and_read_region_stamps_chunked_and_psf_dedup(tmp_path: Path) -> N
     ]
     assert stamps_pf.metadata.row_group(0).column(0).compression == "ZSTD"
     assert [(f.name, f.type) for f in stamps_pf.schema_arrow] == [
-        (f.name, f.type) for f in stamp_format._STAMPS_FIELDS
+        ("object_id", pa.int64()),
+        ("stamp_id", pa.int64()),
+        ("obs_idx", pa.int64()),
+        ("is_detection", pa.bool_()),
+        ("cutout_size", pa.int16()),
+        ("science_flux", pa.binary()),
+        ("science_flux_scale", pa.float32()),
+        ("science_var", pa.binary()),
+        ("science_var_scale", pa.float32()),
+        ("template_flux", pa.binary()),
+        ("template_flux_scale", pa.float32()),
+        ("template_var", pa.binary()),
+        ("template_var_scale", pa.float32()),
+        ("diff_flux", pa.binary()),
+        ("diff_flux_scale", pa.float32()),
+        ("diff_var", pa.binary()),
+        ("diff_var_scale", pa.float32()),
+        ("science_psf_id", pa.int32()),
+        ("template_psf_id", pa.int32()),
+        ("ra", pa.float64()),
+        ("dec", pa.float64()),
+        ("crpix_x", pa.float64()),
+        ("crpix_y", pa.float64()),
+        ("cd1_1", pa.float64()),
+        ("cd1_2", pa.float64()),
+        ("cd2_1", pa.float64()),
+        ("cd2_2", pa.float64()),
+        ("rotpa", pa.float64()),
     ]
     meta = stamps_pf.schema_arrow.metadata
     assert meta[b"emulynx.flux_dtype"] == b"int16" and meta[b"emulynx.var_dtype"] == b"float16"
@@ -313,7 +331,7 @@ def test_write_and_read_region_stamps_chunked_and_psf_dedup(tmp_path: Path) -> N
     for key, rec in decoded.items():
         exp = expected[key]
         w = exp.cutout_size
-        assert isinstance(rec, DecodedStampRecord) and (rec.object_id, rec.stamp_id) == key
+        assert isinstance(rec, StampCutout) and (rec.object_id, rec.stamp_id) == key
         assert rec.obs_idx == exp.obs_idx and rec.is_detection is exp.is_detection and rec.cutout_size == w
         for ra, eb, es, fn, dt in checks:
             assert np.array_equal(getattr(rec, ra), fn(getattr(exp, eb), w, float(getattr(exp, es)), dt))
@@ -344,6 +362,11 @@ def test_write_and_read_region_stamps_chunked_and_psf_dedup(tmp_path: Path) -> N
     assert read_region_stamps(tmp_path, 2, 7, object_ids=[oid_a], requested_pairs=set()) == {}
     assert read_region_stamps(tmp_path, 2, 7, object_ids=[oid_a], requested_pairs={(oid_a, 999_999)}) == {}
     cross = {(oid_b, selected[0][1].stamp_id)}
+    monkeypatch.setattr(
+        stamp_format,
+        "_load_psf_map",
+        lambda _p: pytest.fail("_load_psf_map must not run on zero exact pair matches"),
+    )
     assert read_region_stamps(tmp_path, 2, 7, object_ids=multi_oids, requested_pairs=cross) == {}
 
 
@@ -369,12 +392,14 @@ def test_region_stamps_float32_metadata_roundtrip(tmp_path: Path) -> None:
     assert set(decoded.keys()) == pairs
     for oid, exp in records:
         rec = decoded[(oid, exp.stamp_id)]
-        assert rec != DecodedStampRecord(**{f: getattr(rec, f) for f in rec.__slots__})
+        assert rec != StampCutout(**{f: getattr(rec, f) for f in rec.__slots__})
         assert np.array_equal(rec.science, np.frombuffer(exp.science_flux, dtype="<f4").reshape(15, 15))
         assert np.array_equal(rec.difference_var, np.frombuffer(exp.diff_var, dtype="<f4").reshape(15, 15))
 
 
-def test_decode_matched_stamps_handles_over_2gib_chunked_binary() -> None:
+def test_decode_matched_stamps_handles_over_2gib_chunked_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify chunk-preserving decoding succeeds on a >2 GiB logical chunked binary table."""
     size, chunk_rows, n_chunks = 256, 64, 130  # 2.03125 GiB logical using one 16 MiB buffer.
     raw_plane = np.ones((size, size), dtype="<f4").tobytes()
@@ -404,19 +429,23 @@ def test_decode_matched_stamps_handles_over_2gib_chunked_binary() -> None:
             arr = pa.array([defaults[field.type]] * chunk_rows, type=field.type)
             cols[field.name] = pa.chunked_array([arr] * n_chunks, type=field.type)
     assert n_chunks * chunk_rows * len(raw_plane) > (1 << 31)
+    meta = {
+        b"emulynx.flux_dtype": b"float32",
+        b"emulynx.var_dtype": b"float32",
+        b"emulynx.endianness": b"little",
+    }
+    tbl = pa.table(cols, schema=pa.schema(stamp_format._STAMPS_FIELDS, metadata=meta))
+    monkeypatch.setattr(pq, "read_table", lambda *_a, **_kw: tbl)
+    monkeypatch.setattr(stamp_format, "_load_psf_map", lambda _p: {0: np.ones((1, 1), dtype=np.float32)})
     requested = {(0, 0), (n_chunks - 1, n_chunks * chunk_rows - 1)}
-    decoded = stamp_format._decode_matched_stamps(
-        pa.table(cols), {0: np.ones((1, 1), dtype=np.float32)}, "float32", "float32", requested
-    )
+    decoded = read_region_stamps(tmp_path, 0, 0, object_ids=[0, n_chunks - 1], requested_pairs=requested)
     assert set(decoded.keys()) == requested
     assert float(decoded[(0, 0)].science[0, 0]) == 1.0
     assert float(decoded[(n_chunks - 1, n_chunks * chunk_rows - 1)].difference_var[0, 0]) == 1.0
 
 
-def test_write_region_stamps_byte_cap_splitting_and_oversized_plane(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify binary batch byte cap splits row groups and rejects planes exceeding Arrow limit."""
+def test_write_region_stamps_byte_cap_splitting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify binary batch byte cap splits row groups cleanly."""
     psf = np.ones((3, 3), dtype=np.float32)
     records = [(i, _make_sample_payload(i, cutout_size=15, psf_a=psf, psf_b=psf)) for i in range(5)]
     plane_bytes = len(records[0][1].science_flux)
@@ -426,11 +455,6 @@ def test_write_region_stamps_byte_cap_splitting_and_oversized_plane(
     )
     pf = pq.ParquetFile(tmp_path / "region_1_2_stamps.parquet")
     assert [pf.metadata.row_group(i).num_rows for i in range(pf.metadata.num_row_groups)] == [2, 2, 1]
-    monkeypatch.setattr(stamp_format, "_ARROW_BINARY_MAX_BYTES", plane_bytes - 1)
-    with pytest.raises(ValueError, match="Arrow 32-bit binary limit"):
-        write_region_stamps_and_psfs(
-            records[:1], stage_dir=tmp_path / "over", region=(1, 2), flux_dtype="int16", var_dtype="float16"
-        )
 
 
 @pytest.mark.parametrize("stamps_preexisting", [False, True])

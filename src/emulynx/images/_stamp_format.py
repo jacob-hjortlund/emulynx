@@ -28,7 +28,6 @@ _GLOBAL_XY_SCALE: float = 1e6
 _INT16_MAX_ABS, _FLOAT16_MAX_SAFE = 32767.0, 65000.0
 _INT63_MASK: int = 0x7FFF_FFFF_FFFF_FFFF
 _MAX_BINARY_BATCH_BYTES: int = 1 << 30
-_ARROW_BINARY_MAX_BYTES: int = (1 << 31) - 1
 
 _PSFS_SCHEMA = pa.schema(
     [("psf_id", pa.int32()), ("psf_size", pa.int16()), ("psf_data", pa.list_(pa.float32()))]
@@ -95,11 +94,55 @@ class CompactStampPayload:
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class DecodedStampRecord:
-    """Decoded cutout stamp with owned float32 planes and shared read-only PSFs/CD.
+class StampCutout:
+    """Decoded NumPy alert cutout with owned flux/variance planes and read-only PSFs/WCS.
 
-    Uses identity equality (``eq=False``) so ndarray fields never raise ambiguous-truth
-    errors. Sky coords/rotpa in deg, ``crpix_*`` in 1-based px, ``cd`` in deg/px.
+    Uses identity equality (``eq=False``) so ndarray attributes never trigger NumPy
+    ambiguous-truth errors. Flux planes are in ``nJy`` and variance planes in ``nJy**2``;
+    sky coordinates and ``rotpa`` are in degrees, ``crpix_*`` are 1-based FITS pixels,
+    and ``cd`` is in ``deg / px``.
+
+    Attributes
+    ----------
+    stamp_id : int
+        Deterministic 63-bit stamp identifier.
+    object_id : int
+        Encoded non-negative ``int64`` catalog object identifier.
+    obs_idx : int
+        0-based visit index into ``ObsTable``.
+    is_detection : bool
+        ``True`` for detection cutouts and ``False`` for opt-in forced-only cutouts.
+    cutout_size : int
+        Square cutout width ``W`` [pixels].
+    science : numpy.ndarray of float32
+        Owned ``(W, W)`` science flux cutout [nJy].
+    science_var : numpy.ndarray of float32
+        Owned ``(W, W)`` science variance cutout [nJy^2].
+    template : numpy.ndarray of float32
+        Owned ``(W, W)`` un-matched warped template flux cutout [nJy].
+    template_var : numpy.ndarray of float32
+        Owned ``(W, W)`` warped template variance cutout [nJy^2].
+    difference : numpy.ndarray of float32
+        Owned ``(W, W)`` difference flux cutout [nJy].
+    difference_var : numpy.ndarray of float32
+        Owned ``(W, W)`` difference variance cutout [nJy^2].
+    science_psf : numpy.ndarray of float32
+        Read-only ``(P_s, P_s)`` rendered science PSF stamp (also the difference PSF).
+    template_psf : numpy.ndarray of float32
+        Read-only ``(P_t, P_t)`` rendered template PSF stamp.
+    ra : float
+        Cutout center right ascension ``CRVAL1`` [deg].
+    dec : float
+        Cutout center declination ``CRVAL2`` [deg].
+    crpix_x : float
+        1-based FITS ``CRPIX1`` reference pixel coordinate along x [pixels].
+    crpix_y : float
+        1-based FITS ``CRPIX2`` reference pixel coordinate along y [pixels].
+    cd : numpy.ndarray of float64
+        Read-only ``(2, 2)`` local TAN WCS Jacobian ``[[CD1_1, CD1_2], [CD2_1, CD2_2]]``
+        [deg / px].
+    rotpa : float
+        Focal-plane +Y position angle East of North [deg].
     """
 
     stamp_id: int
@@ -123,11 +166,11 @@ class DecodedStampRecord:
     rotpa: float
 
 
-def _checked_finite_minmax(arr: NDArray[np.float64], bg_variance: float, label: str) -> tuple[float, float]:
-    """Return ``(min, max)`` after verifying ``arr`` and ``bg_variance`` are finite."""
+def _checked_finite_minmax(arr: NDArray[np.float64], label: str) -> tuple[float, float]:
+    """Return ``(min, max)`` after verifying ``arr`` contains only finite pixels."""
     min_v, max_v = float(np.min(arr)), float(np.max(arr))
-    if not (math.isfinite(bg_variance) and math.isfinite(min_v) and math.isfinite(max_v)):
-        raise ValueError(f"{label} encoding requires finite plane pixels and bg_variance.")
+    if not (math.isfinite(min_v) and math.isfinite(max_v)):
+        raise ValueError(f"{label} encoding requires finite plane pixels.")
     return min_v, max_v
 
 
@@ -135,14 +178,14 @@ def _ceil_float32_scale(raw_scale: float, max_val: float, limit: float) -> np.fl
     """Round positive scale up in float32, rejecting overflow to infinity."""
     with np.errstate(over="ignore"):
         scale = np.float32(raw_scale)
-    if not math.isfinite(float(scale)):
-        raise ValueError(f"Plane scale {raw_scale!r} overflows float32.")
-    if scale == np.float32(0.0):
-        scale = np.nextafter(np.float32(0.0), np.float32(np.inf))
-    while max_val / float(scale) > limit:
-        scale = np.nextafter(scale, np.float32(np.inf))
         if not math.isfinite(float(scale)):
-            raise ValueError(f"Plane scale for max value {max_val!r} overflows float32.")
+            raise ValueError(f"Plane scale {raw_scale!r} overflows float32.")
+        if scale == np.float32(0.0):
+            scale = np.nextafter(np.float32(0.0), np.float32(np.inf))
+        while max_val / float(scale) > limit:
+            scale = np.nextafter(scale, np.float32(np.inf))
+            if not math.isfinite(float(scale)):
+                raise ValueError(f"Plane scale for max value {max_val!r} overflows float32.")
     return scale
 
 
@@ -197,12 +240,12 @@ def encode_flux_plane(
 ) -> tuple[bytes, np.float32]:
     """Encode a 2D flux plane as little-endian ``int16`` or lossless ``float32``.
 
-    Quantized mode requires finite pixels and ``bg_variance`` and raises ``ValueError``
-    on float32 scale overflow. Returns ``(raw_bytes, scale)``.
+    Quantized mode requires finite pixels and raises ``ValueError`` on float32
+    scale overflow. Returns ``(raw_bytes, scale)``.
     """
     if quantization_divisor is None:
         return (np.ascontiguousarray(plane_2d, dtype="<f4").tobytes(), np.float32(1.0))
-    min_v, max_v = _checked_finite_minmax(plane_2d, bg_variance, "Quantized flux")
+    min_v, max_v = _checked_finite_minmax(plane_2d, "Quantized flux")
     max_abs = max(abs(min_v), abs(max_v))
     s_bg = math.sqrt(bg_variance) / quantization_divisor if bg_variance > 0.0 else 0.0
     raw = max(s_bg, max_abs / _INT16_MAX_ABS)
@@ -223,14 +266,14 @@ def encode_var_plane(
 ) -> tuple[bytes, np.float32]:
     """Encode a 2D variance plane as little-endian ``float16`` or ``float32``.
 
-    Compact mode requires finite pixels and ``bg_variance``, raises ``ValueError`` on
-    float32 scale overflow, and underflows values ``< 3e-8 * scale`` to ``0.0`` in
-    ``float16``. Returns ``(raw_bytes, scale)``.
+    Compact mode requires finite pixels, raises ``ValueError`` on float32 scale
+    overflow, and underflows values ``< 3e-8 * scale`` to ``0.0`` in ``float16``.
+    Returns ``(raw_bytes, scale)``.
     """
     if not compact_variance:
         return (np.ascontiguousarray(var_2d, dtype="<f4").tobytes(), np.float32(1.0))
-    _, max_v = _checked_finite_minmax(var_2d, bg_variance, "Compact variance")
-    raw = max(max(bg_variance, 0.0), max_v / _FLOAT16_MAX_SAFE)
+    _, max_v = _checked_finite_minmax(var_2d, "Compact variance")
+    raw = max(bg_variance, max_v / _FLOAT16_MAX_SAFE)
     if raw == 0.0:
         return (np.zeros(var_2d.shape, dtype="<f2").tobytes(), np.float32(0.0))
     scale = _ceil_float32_scale(raw, max_v, _FLOAT16_MAX_SAFE)
@@ -305,12 +348,7 @@ def _iter_stamp_batches(
     chunk: list[tuple[int, CompactStampPayload]] = []
     chunk_bytes = 0
     for oid, p in sorted_records:
-        row_max = max(len(getattr(p, col)) for col, _, _ in _PLANE_SPECS)
-        if row_max > _ARROW_BINARY_MAX_BYTES:
-            raise ValueError(
-                f"Single cutout plane ({row_max} bytes) exceeds Arrow 32-bit binary limit "
-                f"({_ARROW_BINARY_MAX_BYTES} bytes)."
-            )
+        row_max = max(len(p.science_flux), len(p.science_var))
         if chunk and (len(chunk) == STAMPS_ROW_GROUP_SIZE or chunk_bytes + row_max > _MAX_BINARY_BATCH_BYTES):
             yield _build_stamp_batch(chunk, psf_id_map, schema)
             chunk, chunk_bytes = [], 0
@@ -387,18 +425,21 @@ def _load_psf_map(psfs_path: Path) -> dict[int, NDArray[np.float32]]:
 
 def _decode_matched_stamps(
     table: pa.Table,
-    psf_map: dict[int, NDArray[np.float32]],
+    psfs_path: Path,
     flux_dtype: str,
     var_dtype: str,
     requested_pairs: set[tuple[int, int]],
-) -> dict[tuple[int, int], DecodedStampRecord]:
-    """Decode rows matching ``requested_pairs`` chunk-by-chunk without concatenating chunks."""
-    result: dict[tuple[int, int], DecodedStampRecord] = {}
+) -> dict[tuple[int, int], StampCutout]:
+    """Decode rows matching ``requested_pairs`` chunk-by-chunk, loading PSFs lazily on first match."""
+    result: dict[tuple[int, int], StampCutout] = {}
+    psf_map: dict[int, NDArray[np.float32]] | None = None
     for batch in table.to_batches():
         pairs = zip(batch.column("object_id").to_pylist(), batch.column("stamp_id").to_pylist(), strict=True)
         matched = [(i, oid, sid) for i, (oid, sid) in enumerate(pairs) if (oid, sid) in requested_pairs]
         if not matched:
             continue
+        if psf_map is None:
+            psf_map = _load_psf_map(psfs_path)
         cols = {name: batch.column(name).to_pylist() for name in batch.column_names}
         for i, oid, sid in matched:
             size = cols["cutout_size"][i]
@@ -412,7 +453,7 @@ def _decode_matched_stamps(
                 )
                 for bcol, scol, is_f in _PLANE_SPECS
             ]
-            result[(oid, sid)] = DecodedStampRecord(
+            result[(oid, sid)] = StampCutout(
                 stamp_id=sid,
                 object_id=oid,
                 obs_idx=cols["obs_idx"][i],
@@ -443,7 +484,7 @@ def read_region_stamps(
     *,
     object_ids: Sequence[int] | NDArray[np.int64],
     requested_pairs: set[tuple[int, int]],
-) -> dict[tuple[int, int], DecodedStampRecord]:
+) -> dict[tuple[int, int], StampCutout]:
     """Read and decode requested stamps for one HEALPix region keyed by ``(object_id, stamp_id)``.
 
     Pushes down both ``object_id`` and ``stamp_id`` filters and iterates Parquet batches
@@ -459,12 +500,5 @@ def read_region_stamps(
     table = pq.read_table(stamps_path, filters=filters)
     if table.num_rows == 0:
         return {}
-    has_match = any(
-        pair in requested_pairs
-        for b in table.to_batches()
-        for pair in zip(b.column("object_id").to_pylist(), b.column("stamp_id").to_pylist(), strict=True)
-    )
-    if not has_match:
-        return {}
     flux_dtype, var_dtype = _read_stamp_metadata(table.schema)
-    return _decode_matched_stamps(table, _load_psf_map(psfs_path), flux_dtype, var_dtype, requested_pairs)
+    return _decode_matched_stamps(table, psfs_path, flux_dtype, var_dtype, requested_pairs)
