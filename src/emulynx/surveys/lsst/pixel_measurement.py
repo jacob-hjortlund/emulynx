@@ -42,38 +42,22 @@ _STAGE_COLUMNS: tuple[ColumnSpec, ...] = (
 
 _INTERNAL_CENTROID_COLUMNS: tuple[str, ...] = ("_centroid_x_g", "_centroid_y_g")
 
-_FLOAT_OUT_COLUMNS: tuple[str, ...] = (
-    "ra",
-    "dec",
-    "ra_err",
-    "dec_err",
-    "ra_dec_cov",
-    "flux",
-    "fluxerr",
-    "psf_chi2",
-    "science_flux",
-    "science_fluxerr",
-    "template_flux",
-    "template_fluxerr",
-    "ap_flux",
-    "ap_fluxerr",
-    "ixx",
-    "iyy",
-    "ixy",
-    "_centroid_x_g",
-    "_centroid_y_g",
-)
-
 _PIXEL_MEASUREMENT_COLUMN_DTYPES: dict[str, Any] = {
     **dict.fromkeys(_DETECTION_FLOAT_COLUMNS, np.dtype(np.float64)),
     **{spec.name: spec.dtype for spec in _STAGE_COLUMNS},
     **dict.fromkeys(_INTERNAL_CENTROID_COLUMNS, np.dtype(np.float64)),
 }
 
-_EMPTY_PIXEL_MEAS_TEMPLATE: pd.DataFrame = pd.DataFrame(
-    {col: pd.Series([], dtype=dtype) for col, dtype in _PIXEL_MEASUREMENT_COLUMN_DTYPES.items()},
-    index=pd.RangeIndex(0),
+_NON_LOOP_COLUMNS: frozenset[str] = frozenset(
+    {"snr", "ixx_psf", "iyy_psf", "ixy_psf", "bbox_size", "psf_ndata"}
 )
+_FLOAT_OUT_COLUMNS: tuple[str, ...] = tuple(
+    col for col in _PIXEL_MEASUREMENT_COLUMN_DTYPES if col not in _NON_LOOP_COLUMNS
+)
+
+_EMPTY_PIXEL_MEAS_COLS: dict[str, pd.Series] = {
+    col: pd.Series([], dtype=dtype) for col, dtype in _PIXEL_MEASUREMENT_COLUMN_DTYPES.items()
+}
 
 
 def _compute_bbox_size(
@@ -178,16 +162,7 @@ def _resolve_initial_peaks_and_polarity(
 
 def _empty_pixel_measurement_frame(dets: pd.DataFrame) -> pd.DataFrame:
     """Return a fresh 0-row measurement frame preserving ``dets`` columns and exact dtypes."""
-    cols: dict[str, pd.Series] = {}
-    for col in dets.columns:
-        if col in _PIXEL_MEASUREMENT_COLUMN_DTYPES:
-            cols[col] = _EMPTY_PIXEL_MEAS_TEMPLATE[col]
-        else:
-            cols[col] = dets[col].take([]).reset_index(drop=True)
-    for col in _EMPTY_PIXEL_MEAS_TEMPLATE.columns:
-        if col not in cols:
-            cols[col] = _EMPTY_PIXEL_MEAS_TEMPLATE[col]
-    return pd.DataFrame(cols, index=pd.RangeIndex(0), copy=True)
+    return _replace_frame_columns(dets.iloc[:0], _EMPTY_PIXEL_MEAS_COLS, target_index=pd.RangeIndex(0))
 
 
 def _extract_fp_bounds(
@@ -296,10 +271,9 @@ def _measure_visit_rows(
         floats["ap_flux"][k], floats["ap_fluxerr"][k] = naive_circular_aperture_flux(
             diff_plane, x_c, y_c, aperture_radius
         )
-        ixx_k, iyy_k, ixy_k = _measure_object_moments_sky(
+        floats["ixx"][k], floats["iyy"][k], floats["ixy"][k] = _measure_object_moments_sky(
             diff_plane, x_c, y_c, half_width=half_width, psf_sigma_px=psf_sigma_px, negate=f_k < 0.0
         )
-        floats["ixx"][k], floats["iyy"][k], floats["ixy"][k] = ixx_k, iyy_k, ixy_k
         if fp_bounds is not None:
             bbox_vals[k] = _compute_bbox_size(x_g, y_g, *fp_bounds)
             bbox_mask[k] = False

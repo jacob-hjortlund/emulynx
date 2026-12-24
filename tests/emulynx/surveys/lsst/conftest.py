@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from _image_fixtures import make_test_plane
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
 from nested_pandas import NestedFrame
@@ -159,24 +160,6 @@ def _make_lsst_detections(
     return pd.DataFrame(data, index=idx)
 
 
-def _make_lsst_plane(
-    data: NDArray[np.float64],
-    variance: NDArray[np.float64] | None,
-    *,
-    ra0: float = 180.0,
-    dec0: float = 0.0,
-    rotation: float = 0.0,
-    pixel_scale: float = 0.2,
-    origin_i: int = 0,
-    origin_j: int = 0,
-    valid_bounds: tuple[int, int, int, int] | None = None,
-) -> ImagePlane:
-    """Build a lightweight ``ImagePlane`` for LSST pixel-stage unit tests."""
-    return ImagePlane(
-        data, variance, ra0, dec0, rotation, pixel_scale, origin_i, origin_j, valid_bounds=valid_bounds
-    )
-
-
 def _make_gaussian_kernel(half_width: int, sigma_px: float) -> NDArray[np.float64]:
     """Return a unit-sum odd circular Gaussian kernel of size ``(2 * half_width + 1)``."""
     u = np.arange(-half_width, half_width + 1, dtype=np.float64)
@@ -195,7 +178,7 @@ def make_gaussian_kernel() -> Callable[[int, float], NDArray[np.float64]]:
 @pytest.fixture
 def make_lsst_plane() -> Callable[..., ImagePlane]:
     """Return a factory constructing lightweight ``ImagePlane`` instances for LSST tests."""
-    return _make_lsst_plane
+    return make_test_plane
 
 
 @pytest.fixture

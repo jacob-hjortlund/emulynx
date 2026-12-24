@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from _image_fixtures import read_product, write_product
 from _psf_fixtures import EllipticalPSFModel, NoisyEstimatedPSFModel
 from lightcurvelynx.obstable.obs_table import ObsTable
 from lightcurvelynx.survey_info import SurveyInfo
@@ -384,18 +385,6 @@ _INTERNAL_DTYPES = {
 }
 
 
-def _put(work: Workspace, idx: int, name: str, val: Any) -> None:
-    """Write ``val`` to ``work[name]`` in a write-only stage scope."""
-    with work._stage_scope(idx, Stage(), reads=frozenset(), writes=frozenset({name}), nested_specs={}):
-        work[name] = val
-
-
-def _get(work: Workspace, name: str, idx: int = 4) -> Any:
-    """Read ``work[name]`` in a read-only stage scope."""
-    with work._stage_scope(idx, Stage(), reads=frozenset({name}), writes=frozenset(), nested_specs={}):
-        return work[name]
-
-
 def _make_cands(ra: list[float], dec: list[float]) -> pd.DataFrame:
     """Build a minimal canonical ``candidates`` frame."""
     z, n = np.zeros(len(ra), dtype=np.int64), len(ra)
@@ -426,11 +415,11 @@ def _run_pd(
     """Run ``PixelDetection`` on ``work`` and return ``detections``."""
     work._set_visit(VisitContext(0, 60000.0, "r", 0.2, rot, None, None))
     if psf is not None:
-        _put(work, 0, "psf", psf)
-    _put(work, 1, "difference_image", plane)
-    _put(work, 2, "candidates", cands)
+        write_product(work, 0, "psf", psf)
+    write_product(work, 1, "difference_image", plane)
+    write_product(work, 2, "candidates", cands)
     run_stage(work, stage, stage_idx=3)
-    return _get(work, "detections")
+    return read_product(work, "detections", stage_idx=4)
 
 
 def test_pixel_detection_config_validation_and_interaction_radius(
@@ -493,7 +482,7 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
         work = make_workspace(survey_info=info, stamp_size=51)
         calls: list[str] = []
         work._set_visit(VisitContext(0, 60000.0, "r", 0.2, 0.0, None, None))
-        _put(work, 0, "psf", _SpyPSF(info.obstable, calls))
+        write_product(work, 0, "psf", _SpyPSF(info.obstable, calls))
 
         class _DiffSpy(Stage):
             scope, on_demand, writes, log = "visit", True, ("difference_image",), calls
@@ -511,15 +500,15 @@ def test_pixel_detection_empty_candidates_and_none_diff_skip_on_demand(
             nested_specs={},
             scope="visit",
         )
-        _put(work, 2, "candidates", cands)
+        write_product(work, 2, "candidates", cands)
         run_stage_in_workspace(work, st, stage_idx=3)
-        _assert_empty_dets(_get(work, "detections"))
+        _assert_empty_dets(read_product(work, "detections", stage_idx=4))
         assert calls == exp
         det_rw = frozenset({"detections"})
         with work._stage_scope(5, Stage(), reads=det_rw, writes=det_rw, nested_specs={}):
             work["detections"].loc[0, "scene_id"], work["detections"]["extra"] = 99, 1.0
         run_stage_in_workspace(work, st, stage_idx=3)
-        _assert_empty_dets(_get(work, "detections"))
+        _assert_empty_dets(read_product(work, "detections", stage_idx=4))
         assert calls == exp
 
     work_m, spike = make_workspace(survey_info=info, stamp_size=51), np.zeros((45, 45))
@@ -571,7 +560,7 @@ def test_pixel_detection_bipolar_candidate_filter_and_deblend(
     np.testing.assert_allclose(dets["ra"], exp_ra, rtol=0.0, atol=1e-13)
     np.testing.assert_allclose(dets["dec"], exp_dec, rtol=0.0, atol=1e-13)
     run_stage_in_workspace(work, VettingStage([ReliabilityStep()]), stage_idx=4)
-    assert np.array_equal(_get(work, "detections", idx=5)["score"].to_numpy(float), [1.0, 1.0])
+    assert np.array_equal(read_product(work, "detections", stage_idx=5)["score"].to_numpy(float), [1.0, 1.0])
 
     # Overlapping bipolar peaks: deblend=False vs deblend=True vs max_deblend_footprint_area cap.
     blend = np.zeros((60, 60))

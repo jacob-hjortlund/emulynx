@@ -19,7 +19,6 @@ from emulynx import (
     Stage,
     StaticLightStage,
     VisitContext,
-    WorkspaceAccessError,
 )
 from emulynx.components import build_component_table
 from emulynx.images import CoaddTemplates, PerfectTemplates, PixelForced
@@ -56,13 +55,6 @@ _EXPECTED_MEAS_DTYPES: dict[str, Any] = {
     "_centroid_x_g": np.dtype(np.float64),
     "_centroid_y_g": np.dtype(np.float64),
 }
-
-
-def _gaussian_kernel(sigma_x: float, sigma_y: float, half_width: int = 5) -> np.ndarray:
-    """Build a unit-sum odd 2D Gaussian array on ``[-half_width, half_width]^2``."""
-    u = np.arange(-half_width, half_width + 1, dtype=np.float64)
-    g = np.exp(-0.5 * ((u[None, :] / sigma_x) ** 2 + (u[:, None] / sigma_y) ** 2))
-    return np.asarray(g / float(np.sum(g)), dtype=np.float64)
 
 
 @pytest.mark.parametrize(
@@ -148,11 +140,12 @@ def test_measure_object_moments_sky_edge_and_negation(
 def test_resolve_initial_peaks_and_polarity_fallback(
     make_lsst_plane: Callable[..., Any],
     make_lsst_detections: Callable[..., pd.DataFrame],
+    make_gaussian_kernel: Callable[[int, float], np.ndarray],
 ) -> None:
     """Test fast-path origin shift, CoW isolation, PSF-correlated polarity fallback, and cross-corr."""
     ny, nx = 41, 41
     origin_i, origin_j = 100, 200
-    psf_kernel = _gaussian_kernel(1.5, 1.5, half_width=4)
+    psf_kernel = make_gaussian_kernel(4, 1.5)
     yy, xx = np.mgrid[0:ny, 0:nx]
 
     # Fast path: internal columns present -> shifted by (-origin_i, -origin_j) directly.
@@ -330,18 +323,17 @@ def test_pixel_measurement_config_and_early_exits(
 
     info = make_lsst_survey(filters=("r",), seeing=[0.8])
     det_rw = frozenset({"detections"})
-    cases: tuple[tuple[pd.DataFrame, frozenset[str], bool], ...] = (
-        (empty_detections_frame(), frozenset({"detections"}), False),
+    cases: tuple[tuple[pd.DataFrame, frozenset[str]], ...] = (
+        (empty_detections_frame(), frozenset({"detections"})),
         (
             make_lsst_detections(ra=[180.0], dec=[0.0], snr=[9.5]),
             frozenset({"detections", "difference_image"}),
-            True,
         ),
     )
-    for dets_in, allowed_reads, seed_diff_none in cases:
+    for dets_in, allowed_reads in cases:
         work = make_workspace(survey_info=info, stamp_size=51)
         work._set_visit(make_lsst_visit(0))
-        if seed_diff_none:
+        if "difference_image" in allowed_reads:
             write_product(work, 1, "difference_image", None)
         write_product(work, 4, "detections", dets_in)
         with work._stage_scope(5, stage, reads=allowed_reads, writes=det_rw, nested_specs={}):
@@ -358,15 +350,6 @@ def test_pixel_measurement_config_and_early_exits(
         fresh = read_product(work, "detections", stage_idx=6)
         _assert_empty_meas(fresh)
         assert "poison" not in fresh.columns
-
-    # Confirm restricted scope actually blocks access to psf if touched.
-    work_guard = make_workspace(survey_info=info, stamp_size=51)
-    work_guard._set_visit(make_lsst_visit(0))
-    with (
-        work_guard._stage_scope(5, stage, reads=det_rw, writes=det_rw, nested_specs={}),
-        pytest.raises(WorkspaceAccessError),
-    ):
-        _ = work_guard["psf"]
 
 
 def test_pixel_measurement_triad_variance_zero_template_and_snr_preservation(

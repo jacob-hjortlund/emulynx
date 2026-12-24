@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from _image_fixtures import make_test_plane
 
 from emulynx import GaussianPSFModel, PSFModel
-from emulynx.images import ImagePlane
 from emulynx.images._photometry import (
     evaluate_psf_photometry,
     naive_circular_aperture_flux,
@@ -18,28 +18,6 @@ from emulynx.images._photometry import (
 from emulynx.images.psf import psf_native_half_width, render_native_psf_stamp
 
 from .conftest import DipolePSFModel, EllipticalPSFModel, _make_seeing_obstable
-
-
-def _make_plane(
-    data: np.ndarray,
-    variance: np.ndarray | None,
-    *,
-    pixel_scale: float = 0.2,
-    rotation: float = 0.0,
-    valid_bounds: tuple[int, int, int, int] | None = None,
-) -> ImagePlane:
-    """Build an ``ImagePlane`` with fixed tangent point for photometry unit tests."""
-    return ImagePlane(
-        data=data,
-        variance=variance,
-        ra0=180.0,
-        dec0=0.0,
-        rotation=rotation,
-        pixel_scale=pixel_scale,
-        origin_i=0,
-        origin_j=0,
-        valid_bounds=valid_bounds,
-    )
 
 
 def _make_psf_model(kind: str, *, pixel_scale: float = 0.2) -> tuple[PSFModel, float]:
@@ -83,7 +61,7 @@ def test_psf_photometry_subpixel_recovery_and_reused_stamp(kind: str) -> None:
     data[iy - h : iy + h + 1, ix - h : ix + h + 1] = true_flux * true_stamp
     rng = np.random.default_rng(101)
     var = rng.uniform(4.0, 25.0, size=(ny, nx))
-    plane = _make_plane(data, var, pixel_scale=pixel_scale, rotation=rotation)
+    plane = make_test_plane(data, var, pixel_scale=pixel_scale, rotation=rotation)
 
     placement = prepare_psf_stamp(psf, 0, plane, x_c, y_c)
     assert placement.ndata == (2 * h + 1) ** 2
@@ -104,7 +82,7 @@ def test_psf_photometry_subpixel_recovery_and_reused_stamp(kind: str) -> None:
         pert_var = var.copy()
         pert_var[iy, ix] = 100.0
         pert_var[iy, ix + 1] = 1.0
-        pert_plane = _make_plane(pert_data, pert_var, pixel_scale=pixel_scale, rotation=rotation)
+        pert_plane = make_test_plane(pert_data, pert_var, pixel_scale=pixel_scale, rotation=rotation)
         d_pert = pert_data[placement.j0 : placement.j1, placement.i0 : placement.i1]
         v_pert = pert_var[placement.j0 : placement.j1, placement.i0 : placement.i1]
         exp_flux = float(np.sum(d_pert * p_clip)) / float(np.sum(p_clip * p_clip))
@@ -128,7 +106,7 @@ def test_psf_photometry_subpixel_recovery_and_reused_stamp(kind: str) -> None:
     assert err_no_chi2 == fluxerr
     assert type(chi2_omitted) is float and math.isnan(chi2_omitted)
 
-    scaled_plane = _make_plane(2.5 * data, var, pixel_scale=pixel_scale, rotation=rotation)
+    scaled_plane = make_test_plane(2.5 * data, var, pixel_scale=pixel_scale, rotation=rotation)
     s_flux, s_err, s_chi2 = evaluate_psf_photometry(scaled_plane, placement, compute_chi2=True)
     assert s_flux == pytest.approx(2.5 * true_flux, rel=1e-12)
     assert s_err == pytest.approx(expected_err, rel=1e-12)
@@ -154,7 +132,7 @@ def test_psf_photometry_fixed_centroid_mc_chi2_oracle() -> None:
     signal = np.zeros((ny, nx), dtype=np.float64)
     signal[iy - h : iy + h + 1, ix - h : ix + h + 1] = true_flux * true_stamp
 
-    base_plane = _make_plane(signal, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
+    base_plane = make_test_plane(signal, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
     placement = prepare_psf_stamp(psf, 0, base_plane, x_c, y_c)
     assert placement.ndata == (2 * h + 1) ** 2
 
@@ -165,7 +143,7 @@ def test_psf_photometry_fixed_centroid_mc_chi2_oracle() -> None:
     chi2s = np.empty(n_trials, dtype=np.float64)
     for k in range(n_trials):
         noisy = signal + rng.normal(0.0, sigma_bg, size=(ny, nx))
-        plane = _make_plane(noisy, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
+        plane = make_test_plane(noisy, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
         fluxes[k], fluxerrs[k], chi2s[k] = evaluate_psf_photometry(plane, placement, compute_chi2=True)
 
     expected_err = float(fluxerrs[0])
@@ -200,7 +178,7 @@ def test_psf_photometry_clipping_and_variance_policies() -> None:
     data[j0:j1, i0:i1] = true_flux * full_stamp[pj0:pj1, pi0:pi1]
     var = np.full((ny, nx), 4.0, dtype=np.float64)
 
-    clipped_plane = _make_plane(data, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
+    clipped_plane = make_test_plane(data, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
     clipped_placement = prepare_psf_stamp(psf, 0, clipped_plane, x_c, y_c)
     assert 0 < clipped_placement.ndata < (2 * h + 1) ** 2
     c_flux, c_err, c_chi2 = evaluate_psf_photometry(clipped_plane, clipped_placement, compute_chi2=True)
@@ -225,7 +203,9 @@ def test_psf_photometry_clipping_and_variance_policies() -> None:
         assert render_spy.call_count == 0
 
     # Zero variance everywhere (PerfectTemplates policy): finite flux, fluxerr == 0.0, chi2 is NaN.
-    zero_var_plane = _make_plane(data, np.zeros_like(var), pixel_scale=pixel_scale, valid_bounds=valid_bounds)
+    zero_var_plane = make_test_plane(
+        data, np.zeros_like(var), pixel_scale=pixel_scale, valid_bounds=valid_bounds
+    )
     z_flux, z_err, z_chi2 = evaluate_psf_photometry(zero_var_plane, clipped_placement, compute_chi2=True)
     assert z_flux == pytest.approx(true_flux, rel=1e-12)
     assert z_err == 0.0
@@ -234,7 +214,7 @@ def test_psf_photometry_clipping_and_variance_policies() -> None:
     # Partial zero variance: finite flux and fluxerr > 0, chi2 is NaN.
     partial_var = var.copy()
     partial_var[j0, i0] = 0.0
-    partial_plane = _make_plane(data, partial_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
+    partial_plane = make_test_plane(data, partial_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
     p_flux, p_err, p_chi2 = evaluate_psf_photometry(partial_plane, clipped_placement, compute_chi2=True)
     exp_p_err = math.sqrt(float(np.sum(p_clip**2 * partial_var[j0:j1, i0:i1]))) / float(np.sum(p_clip**2))
     assert p_flux == pytest.approx(true_flux, rel=1e-12)
@@ -249,15 +229,15 @@ def test_psf_photometry_clipping_and_variance_policies() -> None:
     inf_var = var.copy()
     inf_var[j0, i0] = np.inf
     for bad_plane in (
-        _make_plane(data, neg_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
-        _make_plane(nan_data, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
-        _make_plane(data, inf_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
+        make_test_plane(data, neg_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
+        make_test_plane(nan_data, var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
+        make_test_plane(data, inf_var, pixel_scale=pixel_scale, valid_bounds=valid_bounds),
     ):
         out = evaluate_psf_photometry(bad_plane, clipped_placement, compute_chi2=True)
         assert all(type(v) is float and math.isnan(v) for v in out)
 
     # Missing variance always raises ValueError (even for empty placement).
-    no_var_plane = _make_plane(data, None, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
+    no_var_plane = make_test_plane(data, None, pixel_scale=pixel_scale, valid_bounds=valid_bounds)
     empty_placement = prepare_psf_stamp(psf, 0, clipped_plane, -100.0, 25.0)
     with pytest.raises(ValueError, match="variance"):
         evaluate_psf_photometry(no_var_plane, clipped_placement)
@@ -275,7 +255,7 @@ def test_naive_circular_aperture_flux_exact_and_truncation() -> None:
     var = np.full((ny, nx), -99.0, dtype=np.float64)
     data[j_lo:j_hi, i_lo:i_hi] = rng.normal(10.0, 3.0, size=(j_hi - j_lo, i_hi - i_lo))
     var[j_lo:j_hi, i_lo:i_hi] = rng.uniform(1.0, 16.0, size=(j_hi - j_lo, i_hi - i_lo))
-    plane = _make_plane(data, var, valid_bounds=valid_bounds)
+    plane = make_test_plane(data, var, valid_bounds=valid_bounds)
     radius = 12.0
 
     def _brute_force(xc: float, yc: float) -> tuple[float, float]:
@@ -321,7 +301,7 @@ def test_naive_circular_aperture_flux_exact_and_truncation() -> None:
     # Negative variance outside the circle (corner of bbox) must not reject the aperture.
     corner_neg_var = var.copy()
     corner_neg_var[25 - 12, 25 - 12] = -5.0
-    corner_plane = _make_plane(data, corner_neg_var, valid_bounds=valid_bounds)
+    corner_plane = make_test_plane(data, corner_neg_var, valid_bounds=valid_bounds)
     exp_f, exp_err = _brute_force(25.0, 25.0)
     got_f, got_err = naive_circular_aperture_flux(corner_plane, 25.0, 25.0, radius)
     assert got_f == pytest.approx(exp_f, rel=1e-13)
@@ -335,19 +315,19 @@ def test_naive_circular_aperture_flux_exact_and_truncation() -> None:
     inf_var = var.copy()
     inf_var[25, 25] = np.inf
     for bad_plane in (
-        _make_plane(data, neg_var, valid_bounds=valid_bounds),
-        _make_plane(nan_data, var, valid_bounds=valid_bounds),
-        _make_plane(data, inf_var, valid_bounds=valid_bounds),
+        make_test_plane(data, neg_var, valid_bounds=valid_bounds),
+        make_test_plane(nan_data, var, valid_bounds=valid_bounds),
+        make_test_plane(data, inf_var, valid_bounds=valid_bounds),
     ):
         got_f, got_err = naive_circular_aperture_flux(bad_plane, 25.0, 25.0, radius)
         assert math.isnan(got_f) and math.isnan(got_err)
 
     # Zero variance inside valid circle produces finite flux and zero error.
-    zero_plane = _make_plane(data, np.zeros_like(var), valid_bounds=valid_bounds)
+    zero_plane = make_test_plane(data, np.zeros_like(var), valid_bounds=valid_bounds)
     zf, zerr = naive_circular_aperture_flux(zero_plane, 25.0, 25.0, radius)
     assert zf == pytest.approx(exp_f, rel=1e-13) and zerr == 0.0
 
     # Missing variance raises ValueError.
-    no_var_plane = _make_plane(data, None, valid_bounds=valid_bounds)
+    no_var_plane = make_test_plane(data, None, valid_bounds=valid_bounds)
     with pytest.raises(ValueError, match="variance"):
         naive_circular_aperture_flux(no_var_plane, 25.0, 25.0, radius)

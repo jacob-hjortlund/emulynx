@@ -5,12 +5,19 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
-from emulynx.images import SceneGrid
+from emulynx.images import ImagePlane, SceneGrid
 from emulynx.stages import Stage
 from emulynx.workspace import Workspace
 
-__all__ = ["FakeStaticLightPlane", "make_gaussian_galaxy", "read_product", "write_product"]
+__all__ = [
+    "FakeStaticLightPlane",
+    "make_gaussian_galaxy",
+    "make_test_plane",
+    "read_product",
+    "write_product",
+]
 
 
 class FakeStaticLightPlane:
@@ -35,6 +42,24 @@ def read_product(work: Workspace, name: str, *, stage_idx: int = 5) -> Any:
     """Read a single workspace product inside a minimal read-only stage scope."""
     with work._stage_scope(stage_idx, Stage(), reads=frozenset({name}), writes=frozenset(), nested_specs={}):
         return work[name]
+
+
+def make_test_plane(
+    data: NDArray[np.float64],
+    variance: NDArray[np.float64] | None,
+    *,
+    ra0: float = 180.0,
+    dec0: float = 0.0,
+    rotation: float = 0.0,
+    pixel_scale: float = 0.2,
+    origin_i: int = 0,
+    origin_j: int = 0,
+    valid_bounds: tuple[int, int, int, int] | None = None,
+) -> ImagePlane:
+    """Build a lightweight ``ImagePlane`` for image and survey pixel-stage unit tests."""
+    return ImagePlane(
+        data, variance, ra0, dec0, rotation, pixel_scale, origin_i, origin_j, valid_bounds=valid_bounds
+    )
 
 
 def make_gaussian_galaxy(
