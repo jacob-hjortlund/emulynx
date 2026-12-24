@@ -445,7 +445,7 @@ def test_pixel_forced_box2d_valid_footprint_edges(
     """Enforce half-open Box2D valid_slices bounds exactly across all four edges."""
     obs = make_noise_obstable(n_visits=1, seeing=0.8, rotation=35.0, pixel_scale=0.2)
     info = make_survey_from_obstable(obs)
-    i_lo, i_hi, j_lo, j_hi = 5, 50, 5, 50
+    i_lo, i_hi, j_lo, j_hi = 5, 50, 8, 47
     diff_plane = ImagePlane(
         np.full((55, 55), 10.0),
         np.full((55, 55), 9.0),
