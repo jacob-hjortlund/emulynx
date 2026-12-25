@@ -618,6 +618,17 @@ def _build_object_lightcurve_rows(
     return _ObjectLightcurve(mjd_arr, obs_arr, d_idx_arr, f_idx_arr, ora_arr, odec_arr), det_map
 
 
+def _det_forced_row_masks(
+    lc: _ObjectLightcurve, has_det: bool, has_forced: bool
+) -> tuple[NDArray[np.bool_] | None, NDArray[np.bool_] | None]:
+    """Return ``(use_det, use_forced)`` boolean row masks enforcing detection-over-forced precedence."""
+    use_det = (lc.det_idx >= 0) if has_det else None
+    if not has_forced:
+        return use_det, None
+    use_for = (lc.forced_idx >= 0) if use_det is None else ((~use_det) & (lc.forced_idx >= 0))
+    return use_det, use_for
+
+
 def _resolve_row_truth_widths(
     ctx: _SceneAssemblyCtx,
     lc: _ObjectLightcurve,
@@ -628,13 +639,11 @@ def _resolve_row_truth_widths(
     if det_cs_arr is None and for_cs_arr is None:
         return None
     cs = np.full(lc.obs_idx.size, np.nan, dtype=np.float64)
-    use_d = (lc.det_idx >= 0) if ctx.has_det_cutout_size else None
+    use_d, use_f = _det_forced_row_masks(lc, ctx.has_det_cutout_size, for_cs_arr is not None)
     if det_cs_arr is not None and use_d is not None and bool(np.any(use_d)):
         cs[use_d] = det_cs_arr[lc.det_idx[use_d]]
-    if for_cs_arr is not None:
-        use_f = (lc.forced_idx >= 0) if use_d is None else ((~use_d) & (lc.forced_idx >= 0))
-        if bool(np.any(use_f)):
-            cs[use_f] = for_cs_arr[lc.forced_idx[use_f]]
+    if for_cs_arr is not None and use_f is not None and bool(np.any(use_f)):
+        cs[use_f] = for_cs_arr[lc.forced_idx[use_f]]
     np.fmax(cs, float(ctx.stamp_size), out=cs)
     return cs
 
@@ -1209,12 +1218,7 @@ def _lc_col_sources(
 ) -> list[tuple[pd.Series, NDArray[np.int64], NDArray[np.bool_]]]:
     """Return active ``(series, row_indices, lc_mask)`` sources for one object with ``det`` precedence."""
     lc = obj.lc
-    use_det = (lc.det_idx >= 0) if has_det else None
-    use_for = (
-        (lc.forced_idx >= 0 if use_det is None else ((~use_det) & (lc.forced_idx >= 0)))
-        if has_forced
-        else None
-    )
+    use_det, use_for = _det_forced_row_masks(lc, has_det, has_forced)
     out: list[tuple[pd.Series, NDArray[np.int64], NDArray[np.bool_]]] = []
     for tbl, idx_arr, mask in ((obj.ctx.det, lc.det_idx, use_det), (obj.ctx.forced, lc.forced_idx, use_for)):
         if (
