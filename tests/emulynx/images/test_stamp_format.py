@@ -316,7 +316,7 @@ def test_write_and_read_region_stamps_chunked_and_psf_dedup(
     assert {p.cutout_size for _, p in selected} == {30, 51, 102}
     req = {(oid, p.stamp_id) for oid, p in selected}
     expected = {(oid, p.stamp_id): p for oid, p in selected}
-    decoded = read_region_stamps(tmp_path, 2, 7, object_ids=[oid_a], requested_pairs=req)
+    decoded = read_region_stamps(tmp_path, 2, 7, requested_pairs=req)
     assert set(decoded.keys()) == req
 
     checks = (
@@ -353,21 +353,16 @@ def test_write_and_read_region_stamps_chunked_and_psf_dedup(
             assert pa_arr is seen_psfs.setdefault(pb, pa_arr)
 
     multi_pairs = {(oid, p.stamp_id) for oid, p in selected + oid_b_records[:2]}
-    multi_oids = np.array([oid_a, oid_b], dtype=np.int64)
-    assert set(read_region_stamps(tmp_path, 2, 7, object_ids=multi_oids, requested_pairs=multi_pairs)) == (
-        multi_pairs
-    )
-    empty_oids = np.array([], dtype=np.int64)
-    assert read_region_stamps(tmp_path, 2, 7, object_ids=empty_oids, requested_pairs=multi_pairs) == {}
-    assert read_region_stamps(tmp_path, 2, 7, object_ids=[oid_a], requested_pairs=set()) == {}
-    assert read_region_stamps(tmp_path, 2, 7, object_ids=[oid_a], requested_pairs={(oid_a, 999_999)}) == {}
-    cross = {(oid_b, selected[0][1].stamp_id)}
+    assert set(read_region_stamps(tmp_path, 2, 7, requested_pairs=multi_pairs)) == multi_pairs
+    assert read_region_stamps(tmp_path, 2, 7, requested_pairs=set()) == {}
+    assert read_region_stamps(tmp_path, 2, 7, requested_pairs={(oid_a, 999_999)}) == {}
+    cross = {(oid_b, selected[0][1].stamp_id), (oid_a, oid_b_records[0][1].stamp_id)}
     monkeypatch.setattr(
         stamp_format,
         "_load_psf_map",
         lambda _p: pytest.fail("_load_psf_map must not run on zero exact pair matches"),
     )
-    assert read_region_stamps(tmp_path, 2, 7, object_ids=multi_oids, requested_pairs=cross) == {}
+    assert read_region_stamps(tmp_path, 2, 7, requested_pairs=cross) == {}
 
 
 def test_region_stamps_float32_metadata_roundtrip(tmp_path: Path) -> None:
@@ -388,7 +383,7 @@ def test_region_stamps_float32_metadata_roundtrip(tmp_path: Path) -> None:
     meta = pq.ParquetFile(tmp_path / "region_0_1_stamps.parquet").schema_arrow.metadata
     assert meta[b"emulynx.flux_dtype"] == b"float32" and meta[b"emulynx.var_dtype"] == b"float32"
     pairs = {(oid, p.stamp_id) for oid, p in records}
-    decoded = read_region_stamps(tmp_path, 0, 1, object_ids=[1, 2], requested_pairs=pairs)
+    decoded = read_region_stamps(tmp_path, 0, 1, requested_pairs=pairs)
     assert set(decoded.keys()) == pairs
     for oid, exp in records:
         rec = decoded[(oid, exp.stamp_id)]
@@ -438,7 +433,7 @@ def test_decode_matched_stamps_handles_over_2gib_chunked_binary(
     monkeypatch.setattr(pq, "read_table", lambda *_a, **_kw: tbl)
     monkeypatch.setattr(stamp_format, "_load_psf_map", lambda _p: {0: np.ones((1, 1), dtype=np.float32)})
     requested = {(0, 0), (n_chunks - 1, n_chunks * chunk_rows - 1)}
-    decoded = read_region_stamps(tmp_path, 0, 0, object_ids=[0, n_chunks - 1], requested_pairs=requested)
+    decoded = read_region_stamps(tmp_path, 0, 0, requested_pairs=requested)
     assert set(decoded.keys()) == requested
     assert float(decoded[(0, 0)].science[0, 0]) == 1.0
     assert float(decoded[(n_chunks - 1, n_chunks * chunk_rows - 1)].difference_var[0, 0]) == 1.0

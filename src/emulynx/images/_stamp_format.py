@@ -482,7 +482,6 @@ def read_region_stamps(
     order: int,
     pixel: int,
     *,
-    object_ids: Sequence[int] | NDArray[np.int64],
     requested_pairs: set[tuple[int, int]],
 ) -> dict[tuple[int, int], StampCutout]:
     """Read and decode requested stamps for one HEALPix region keyed by ``(object_id, stamp_id)``.
@@ -490,11 +489,11 @@ def read_region_stamps(
     Pushes down both ``object_id`` and ``stamp_id`` filters and iterates Parquet batches
     without concatenating binary columns, returning ``{}`` when no exact pairs match.
     """
-    if len(object_ids) == 0 or not requested_pairs:
+    if not requested_pairs:
         return {}
     psfs_path, stamps_path = _region_stamp_paths(stage_dir, order, pixel)
     filters = [
-        ("object_id", "in", sorted({int(o) for o in object_ids})),
+        ("object_id", "in", sorted({int(o) for o, _ in requested_pairs})),
         ("stamp_id", "in", sorted({int(s) for _, s in requested_pairs})),
     ]
     table = pq.read_table(stamps_path, filters=filters)
