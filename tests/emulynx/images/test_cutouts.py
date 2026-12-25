@@ -429,7 +429,7 @@ def test_cutouts_cuts_unmatched_warped_template_not_matched_template(
     work._resolve_visit_detection_payloads(1, out, 0)
     payload = work._finalize_scene_payloads()[0].payload
     stage.finalize_region([em.ResolvedPayload("stamps", 101, 1, payload)], stage_dir=tmp_path, region=(0, 0))
-    dec = sf.read_region_stamps(tmp_path, 0, 0, object_ids=[101], requested_pairs={(101, sid)})[(101, sid)]
+    dec = sf.read_region_stamps(tmp_path, 0, 0, requested_pairs={(101, sid)})[(101, sid)]
     err_w = float(np.max(np.abs(dec.template - warped.data[j_sl, i_sl])))
     err_m = float(np.max(np.abs(dec.template - matched.data[j_sl, i_sl])))
     tol = 0.5 * float(payload.template_flux_scale) + 1e-5 * float(np.max(np.abs(warped.data[j_sl, i_sl])))
@@ -563,5 +563,5 @@ def test_cutouts_include_forced_non_duplication_and_psf_dedup(
     st_path = next(aniso_aux.glob("*_stamps.parquet"))
     st_tbl, (order, pixel) = pq.read_table(st_path), (int(p) for p in st_path.stem.split("_")[1:3])
     oid0, sid0 = int(st_tbl["object_id"][0].as_py()), int(st_tbl["stamp_id"][0].as_py())
-    st_map = sf.read_region_stamps(aniso_aux, order, pixel, object_ids=[oid0], requested_pairs={(oid0, sid0)})
+    st_map = sf.read_region_stamps(aniso_aux, order, pixel, requested_pairs={(oid0, sid0)})
     np.testing.assert_array_equal(st_map[(oid0, sid0)].template_psf, real_rot(aniso_k, 30.0).astype("<f4"))

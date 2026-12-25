@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +58,7 @@ _FORCED_COLUMNS: tuple[ColumnSpec, ...] = (
 _PlaneTriplet = tuple["ImagePlane", "ImagePlane", "ImagePlane"]
 _VisitPSFs = tuple[int, bytes, int, bytes]
 _PSFProvider = Callable[[], _VisitPSFs]
+_CutoutRowSpec = tuple[int, float, float, int, int, DetectionRowRef | ObjectRowRef]
 
 
 def _resolve_cutout_size(raw_size: Any, *, min_cutout_size: int, max_cutout_size: int) -> int:
@@ -211,11 +212,13 @@ def _resolve_detection_centers(
     return x_c, y_c, x_g, y_g
 
 
-def _unshadowed_forced_rows(dets: pd.DataFrame, forced: pd.DataFrame) -> tuple[list[int], NDArray[np.int64]]:
+def _unshadowed_forced_rows(
+    dets: pd.DataFrame, forced: pd.DataFrame
+) -> tuple[NDArray[np.intp], NDArray[np.int64]]:
     """Return positional indices and ``local_object_id`` values for unshadowed forced rows."""
     forced_oids = series_to_int64(forced["local_object_id"], name="forced.local_object_id")
     det_oids, _ = _extract_nonnull_int64(dets["local_object_id"], name="detections.local_object_id")
-    return np.flatnonzero(~np.isin(forced_oids, det_oids)).tolist(), forced_oids
+    return np.flatnonzero(~np.isin(forced_oids, det_oids)), forced_oids
 
 
 class Cutouts(Stage):
@@ -366,16 +369,14 @@ class Cutouts(Stage):
         planes: _PlaneTriplet,
         obs_idx: int,
         get_psfs: _PSFProvider,
-        rows: Iterable[tuple[int, float, float, int]],
-        id_ref_fn: Callable[[int], tuple[int, DetectionRowRef | ObjectRowRef]],
+        rows: Iterable[_CutoutRowSpec],
         *,
         is_detection: bool,
     ) -> pd.DataFrame:
         """Extract and defer interior cutouts for ``rows`` of ``df`` and attach columns."""
         n, q, cv = len(df), self._quantization_divisor, self._compact_variance
         sids, szs, na_mask = np.zeros(n, np.int64), np.zeros(n, np.int16), np.ones(n, np.bool_)
-        for k, xk, yk, w in rows:
-            sid, row_ref = id_ref_fn(k)
+        for k, xk, yk, w, sid, row_ref in rows:
             payload = _extract_compact_cutout(
                 planes,
                 x_c=xk,
@@ -396,59 +397,56 @@ class Cutouts(Stage):
 
     def _det_specs(
         self, dets: pd.DataFrame, diff_plane: ImagePlane, obs_idx: int
-    ) -> tuple[list[tuple[int, float, float, int]], Callable[[int], tuple[int, DetectionRowRef]]]:
-        """Build ``(row_idx, x_c, y_c, width)`` tuples and stamp-ID factory for ``dets``."""
+    ) -> Iterator[_CutoutRowSpec]:
+        """Yield ``(row_idx, x_c, y_c, width, stamp_id, row_ref)`` specs for finite ``dets`` rows."""
         x_c, y_c, x_g, y_g = _resolve_detection_centers(dets, diff_plane)
         has_peaks = "_peak_px_i" in dets.columns and "_peak_px_j" in dets.columns
         peak_i = series_to_int64(dets["_peak_px_i"], name="_peak_px_i") if has_peaks else None
         peak_j = series_to_int64(dets["_peak_px_j"], name="_peak_px_j") if has_peaks else None
-        lo, hi, n = self._min_cutout_size, self._max_cutout_size, len(dets)
+        lo, hi = self._min_cutout_size, self._max_cutout_size
         raw_sz = None if self._size_col is None else dets[self._size_col].tolist()
-        ws = (
-            [lo] * n
-            if raw_sz is None
-            else [_resolve_cutout_size(v, min_cutout_size=lo, max_cutout_size=hi) for v in raw_sz]
-        )
-        valid = np.flatnonzero(np.isfinite(x_c) & np.isfinite(y_c)).tolist()
-        rows = [(k, float(x_c[k]), float(y_c[k]), ws[k]) for k in valid]
-
-        def _id_ref(k: int) -> tuple[int, DetectionRowRef]:
+        for k in np.flatnonzero(np.isfinite(x_c) & np.isfinite(y_c)).tolist():
+            w = (
+                lo
+                if raw_sz is None
+                else _resolve_cutout_size(raw_sz[k], min_cutout_size=lo, max_cutout_size=hi)
+            )
             pk = (int(peak_i[k]), int(peak_j[k])) if peak_i is not None and peak_j is not None else None
             gxy = None if pk is not None else (float(x_g[k]), float(y_g[k]))
             sid = compute_stamp_id(is_detection=True, obs_idx=obs_idx, peak_px=pk, global_xy=gxy)
-            return sid, DetectionRowRef(obs_idx, column="stamp_id", value=sid)
-
-        return rows, _id_ref
+            yield (
+                k,
+                float(x_c[k]),
+                float(y_c[k]),
+                w,
+                sid,
+                DetectionRowRef(obs_idx, column="stamp_id", value=sid),
+            )
 
     def _forced_specs(
         self,
         forced: pd.DataFrame,
-        unshadowed: list[int],
+        unshadowed: NDArray[np.intp],
         forced_oids: NDArray[np.int64],
         diff_plane: ImagePlane,
         obs_idx: int,
-    ) -> tuple[list[tuple[int, float, float, int]], Callable[[int], tuple[int, ObjectRowRef]]]:
-        """Build projected ``(row_idx, x_c, y_c, width)`` tuples and stamp-ID factory for ``forced``."""
+    ) -> Iterator[_CutoutRowSpec]:
+        """Yield ``(row_idx, x_c, y_c, width, stamp_id, row_ref)`` specs for unshadowed ``forced`` rows."""
+        if unshadowed.size == 0:
+            return
         f_ra = forced["obj_ra"].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
         f_dec = forced["obj_dec"].to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
-        u_idx = np.asarray(unshadowed, dtype=np.intp)
-        u_ra, u_dec = f_ra[u_idx], f_dec[u_idx]
+        u_ra, u_dec = f_ra[unshadowed], f_dec[unshadowed]
         u_valid = np.isfinite(u_ra) & np.isfinite(u_dec)
-        rows: list[tuple[int, float, float, int]] = []
-        if bool(np.any(u_valid)):
-            px, py = diff_plane.sky_to_pixel(u_ra[u_valid], u_dec[u_valid])
-            rows = [
-                (k, float(px[pos]), float(py[pos]), self._forced_cutout_size)
-                for pos, k in enumerate(u_idx[u_valid].tolist())
-            ]
-
-        def _id_ref(k: int) -> tuple[int, ObjectRowRef]:
+        if not bool(np.any(u_valid)):
+            return
+        px, py = diff_plane.sky_to_pixel(u_ra[u_valid], u_dec[u_valid])
+        for pos, k in enumerate(unshadowed[u_valid].tolist()):
             sid = compute_stamp_id(
                 is_detection=False, obs_idx=obs_idx, sky_deg=(float(f_ra[k]), float(f_dec[k]))
             )
-            return sid, ObjectRowRef(int(forced_oids[k]), obs_idx=obs_idx, skip_if_detected=True)
-
-        return rows, _id_ref
+            ref = ObjectRowRef(int(forced_oids[k]), obs_idx=obs_idx, skip_if_detected=True)
+            yield (k, float(px[pos]), float(py[pos]), self._forced_cutout_size, sid, ref)
 
     def run(self, work: Workspace) -> None:
         """Extract and defer compact cutout payloads for surviving visit rows.
@@ -470,10 +468,10 @@ class Cutouts(Stage):
         unshadowed, forced_oids = (
             _unshadowed_forced_rows(dets, forced)
             if forced is not None and len(forced) > 0
-            else ([], np.empty(0, dtype=np.int64))
+            else (np.empty(0, dtype=np.intp), np.empty(0, dtype=np.int64))
         )
         sci_plane = tmpl_plane = diff_plane = None
-        if len(dets) > 0 or unshadowed:
+        if len(dets) > 0 or unshadowed.size > 0:
             sci_plane = work["science_image"]
             tmpl_plane = None if sci_plane is None else work["warped_template"]
             diff_plane = None if tmpl_plane is None else work["difference_image"]
@@ -502,14 +500,14 @@ class Cutouts(Stage):
             return psf_cache
 
         planes = (sci_plane, tmpl_plane, diff_plane)
-        d_rows, d_fn = self._det_specs(dets, diff_plane, obs_idx)
+        d_rows = self._det_specs(dets, diff_plane, obs_idx)
         work["detections"] = self._emit_cutouts(
-            work, dets, planes, obs_idx, _get_psfs, d_rows, d_fn, is_detection=True
+            work, dets, planes, obs_idx, _get_psfs, d_rows, is_detection=True
         )
         if forced is not None:
-            f_rows, f_fn = self._forced_specs(forced, unshadowed, forced_oids, diff_plane, obs_idx)
+            f_rows = self._forced_specs(forced, unshadowed, forced_oids, diff_plane, obs_idx)
             work["forced"] = self._emit_cutouts(
-                work, forced, planes, obs_idx, _get_psfs, f_rows, f_fn, is_detection=False
+                work, forced, planes, obs_idx, _get_psfs, f_rows, is_detection=False
             )
 
     def finalize_region(
