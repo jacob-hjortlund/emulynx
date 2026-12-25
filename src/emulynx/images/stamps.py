@@ -215,7 +215,6 @@ def _read_ordered_records(
     if not resolved_aux_dir.is_dir():
         raise FileNotFoundError(f"Stamp auxiliary directory not found: '{resolved_aux_dir}'.")
     oid_to_region: dict[int, tuple[int, int]] = {}
-    region_oids: dict[tuple[int, int], list[int]] = {}
     region_pairs: dict[tuple[int, int], set[tuple[int, int]]] = {}
     for oid, sid in ordered_pairs:
         reg = oid_to_region.get(oid)
@@ -223,19 +222,10 @@ def _read_ordered_records(
             order, pixel, _ = decode_object_id(oid)
             reg = (order, pixel)
             oid_to_region[oid] = reg
-            region_oids.setdefault(reg, []).append(oid)
         region_pairs.setdefault(reg, set()).add((oid, sid))
     records: dict[tuple[int, int], StampCutout] = {}
     for (order, pixel), pairs in region_pairs.items():
-        records.update(
-            read_region_stamps(
-                resolved_aux_dir,
-                order,
-                pixel,
-                object_ids=region_oids[(order, pixel)],
-                requested_pairs=pairs,
-            )
-        )
+        records.update(read_region_stamps(resolved_aux_dir, order, pixel, requested_pairs=pairs))
     missing = [pair for pair in ordered_pairs if pair not in records]
     if missing:
         suffix = "..." if len(missing) > 5 else ""
