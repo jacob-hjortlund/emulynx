@@ -370,9 +370,9 @@ def test_pixel_forced_uses_estimated_psf_and_handles_off_plane_or_nan_targets(
     # Offset by +1e-6 px because rotated TAN pixel_to_sky->sky_to_pixel roundtrips 49.5 down by ~8e-11 px.
     ra_upper_edge, dec_upper_edge = diff_plane.pixel_to_sky(49.5 + 1e-6, 26.8)
     targets = _make_targets(
-        [0] * 8,
-        [0] * 8,
-        [10, 11, 12, 13, 14, 15, 16, 17],
+        [0] * 7,
+        [0] * 7,
+        [10, 11, 12, 13, 14, 15, 16],
         [
             float(ra_in),
             float(ra_edge_in),
@@ -380,7 +380,6 @@ def test_pixel_forced_uses_estimated_psf_and_handles_off_plane_or_nan_targets(
             float(ra_near_off),
             float(ra_upper_edge),
             np.nan,
-            180.0,
             180.0,
         ],
         [
@@ -391,7 +390,6 @@ def test_pixel_forced_uses_estimated_psf_and_handles_off_plane_or_nan_targets(
             float(dec_upper_edge),
             0.0,
             np.nan,
-            95.0,
         ],
     )
 
@@ -435,6 +433,10 @@ def test_pixel_forced_uses_estimated_psf_and_handles_off_plane_or_nan_targets(
 
     for col in ("forced_flux", "forced_fluxerr", "forced_science_flux", "forced_science_fluxerr"):
         assert np.all(np.isnan(out[col].to_numpy(dtype=np.float64)[2:]))
+
+    write_product(work, 3, "forced_targets", _make_targets([0], [0], [17], [180.0], [95.0]))
+    with pytest.raises(ValueError, match="dec"):
+        run_stage_in_workspace(work, PixelForced(include_science_flux=True), stage_idx=4)
 
 
 def test_pixel_forced_box2d_valid_footprint_edges(

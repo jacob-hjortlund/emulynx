@@ -43,10 +43,10 @@ class PixelForced(ForcedPhotometryStage):
     canonical sky coordinates ``(obj_ra, obj_dec)`` [deg] on
     ``work["difference_image"]`` (and optionally on ``work["science_image"]``
     using the exact same prepared PSF stamp placement) with ``work["psf"].estimated``.
-    Rows whose coordinates are non-finite, outside ``[-90, 90]`` deg in declination,
-    or whose projected centers fall outside ``difference_image.valid_slices``'s pixel
-    footprint (``[i_lo - 0.5, i_hi - 0.5) x [j_lo - 0.5, j_hi - 0.5)``) are preserved
-    with ``NaN`` fluxes and uncertainties.
+    Rows whose coordinates are non-finite or whose projected centers fall outside
+    ``difference_image.valid_slices``'s pixel footprint
+    (``[i_lo - 0.5, i_hi - 0.5) x [j_lo - 0.5, j_hi - 0.5)``) are preserved with
+    ``NaN`` fluxes and uncertainties.
 
     Parameters
     ----------
@@ -96,8 +96,9 @@ class PixelForced(ForcedPhotometryStage):
         Raises
         ------
         ValueError
-            If a target plane has ``variance=None``, or if finite sky coordinates lie at
-            or beyond 90 deg from the tangent point (``sky_to_pixel``).
+            If a target plane has ``variance=None``, or if finite sky coordinates have
+            ``|dec| > 90`` deg or lie at or beyond 90 deg from the tangent point
+            (``sky_to_pixel``).
         """
         empty_tpl = _EMPTY_FORCED_WITH_SCI if self._include_science_flux else _EMPTY_FORCED_NO_SCI
         targets = work["forced_targets"]
@@ -119,7 +120,7 @@ class PixelForced(ForcedPhotometryStage):
         n = len(targets)
         ra = targets["obj_ra"].to_numpy(dtype=np.float64, copy=False)
         dec = targets["obj_dec"].to_numpy(dtype=np.float64, copy=False)
-        valid = np.isfinite(ra) & np.isfinite(dec) & (dec >= -90.0) & (dec <= 90.0)
+        valid = np.isfinite(ra) & np.isfinite(dec)
         x_arr = np.full(n, np.nan, dtype=np.float64)
         y_arr = np.full(n, np.nan, dtype=np.float64)
         if bool(np.any(valid)):
